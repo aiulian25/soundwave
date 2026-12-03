@@ -25,6 +25,7 @@ SYNC_SLOT = 'sync'
 JOB_SLOT = 'job'
 _SLOT_KEY = 'export_slot:{group}:{index}'
 _ORPHAN_SCRATCH_AGE_SECONDS = 6 * 60 * 60
+TOO_LARGE_MESSAGE = 'This export is too large. Choose fewer tracks or a smaller format.'
 
 
 class ExportRefused(Exception):
@@ -56,11 +57,18 @@ def scratch_root():
 
 
 def refuse_if_no_room(estimated_bytes):
+    """Admission from an estimate; refuse_if_over_cap holds the real output to the same cap."""
     if estimated_bytes > settings.EXPORT_MAX_BYTES:
-        raise ExportRefused(413, 'This export is too large. Choose fewer tracks or a smaller format.')
+        raise ExportRefused(413, TOO_LARGE_MESSAGE)
     free_bytes = shutil.disk_usage(scratch_root()).free
     if free_bytes < estimated_bytes + settings.EXPORT_MIN_FREE_BYTES:
         raise ExportRefused(507, 'There is not enough free space for this export right now.')
+
+
+def refuse_if_over_cap(actual_bytes):
+    """The finished file, converted and with tags and artwork embedded, must fit the cap too."""
+    if actual_bytes > settings.EXPORT_MAX_BYTES:
+        raise ExportRefused(413, TOO_LARGE_MESSAGE)
 
 
 def new_scratch_dir():
@@ -84,6 +92,11 @@ def take_slot(group, capacity, lifetime_seconds):
         if cache.add(key, True, timeout=lifetime_seconds):
             return key
     return None
+
+
+def slot_taken(group, capacity):
+    """Whether any of the group's slots is held right now."""
+    return any(cache.get(_SLOT_KEY.format(group=group, index=index)) is not None for index in range(capacity))
 
 
 def release_slot(key):

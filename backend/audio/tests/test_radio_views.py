@@ -13,12 +13,17 @@ The degradation path for a seed with no feature_vector lives in test_radio_sonic
 
 Run: python manage.py test audio --settings=config.settings_test
 """
-from django.test import TestCase
+import threading
+from unittest import mock, skipUnless
+
+from django.db import connection, connections
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from audio.models import Audio
-from audio.models_radio import RadioTrackFeedback
+from audio.models_radio import RadioSession, RadioTrackFeedback
+from audio.views_radio import RadioNextTrackView
 from audio.radio_features import HIGH_SKIP_THRESHOLD
 from user.models import Account
 
@@ -244,3 +249,65 @@ class AutoDjSkipFeedbackTests(TestCase):
             seen.add(response.json()['track']['youtube_id'])
 
         self.assertIn('SKIPPED', seen)
+
+
+class RadioHistoryTests(TestCase):
+    """AUD-04: a request holding an older copy of the session never erases newer history."""
+
+    def test_an_older_copy_adds_to_the_history_instead_of_replacing_it(self):
+        user = Account.objects.create_user('history_u', 'history@test.local', 'Radiopw_2026!')
+        session = RadioSession.objects.create(user=user, mode='track')
+        older_copy = RadioSession.objects.get(pk=session.pk)
+
+        session.add_to_history('PLAYED_FIRST')
+        older_copy.add_to_history('SKIPPED_LATER', was_skipped=True)
+
+        stored = RadioSession.objects.get(pk=session.pk)
+        self.assertEqual(stored.played_youtube_ids, ['PLAYED_FIRST'])
+        self.assertEqual(stored.skipped_youtube_ids, ['SKIPPED_LATER'])
+        self.assertEqual(stored.current_youtube_id, 'SKIPPED_LATER')
+        self.assertEqual(older_copy.played_youtube_ids, ['PLAYED_FIRST'])
+
+
+@skipUnless(connection.vendor == 'postgresql', 'SQLite has no row locks to race on')
+class ConcurrentNextTrackTests(TransactionTestCase):
+    """AUD-04: two simultaneous `next` requests get two different tracks, and both are remembered."""
+
+    # Long enough for both requests to have picked if nothing makes them take turns.
+    OVERLAP_WAIT_SECONDS = 2
+
+    def test_simultaneous_requests_get_different_tracks(self):
+        user = Account.objects.create_user('race_radio', 'race_radio@test.local', 'Radiopw_2026!')
+        make_audio(user, 'SEED')
+        for youtube_id in ('TRACK_A', 'TRACK_B', 'TRACK_C'):
+            make_audio(user, youtube_id)
+        RadioSession.objects.create(user=user, mode='track', seed_youtube_id='SEED')
+        both_picked = threading.Barrier(2)
+        returned = []
+
+        def first_eligible_then_wait_for_the_other(view, owner, session):
+            # A deterministic pick, so only the overlap decides whether both choose the same track.
+            track = (Audio.objects.filter(owner=owner).exclude(youtube_id__in=session.get_excluded_ids())
+                     .order_by('youtube_id').first())
+            try:
+                both_picked.wait(timeout=self.OVERLAP_WAIT_SECONDS)
+            except threading.BrokenBarrierError:
+                pass
+            return track, 'test pick'
+
+        def ask_for_next():
+            try:
+                client = APIClient()
+                client.force_authenticate(user=user)
+                returned.append(client.get('/api/radio/next/').json()['track']['youtube_id'])
+            finally:
+                connections.close_all()
+
+        with mock.patch.object(RadioNextTrackView, '_get_next_track', first_eligible_then_wait_for_the_other):
+            threads = [threading.Thread(target=ask_for_next) for _ in range(2)]
+            [thread.start() for thread in threads]
+            [thread.join() for thread in threads]
+
+        self.assertEqual(sorted(returned), ['TRACK_A', 'TRACK_B'])
+        self.assertEqual(sorted(RadioSession.objects.get(user=user).played_youtube_ids), ['TRACK_A', 'TRACK_B'])
+

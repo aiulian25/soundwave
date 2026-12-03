@@ -3,10 +3,12 @@
 Run: python manage.py test audio.tests.test_export_limits --settings=config.settings_test
 """
 import errno
+import json
 import os
 import tempfile
 import time
 import uuid
+import zipfile
 from collections import namedtuple
 from datetime import timedelta
 from pathlib import Path
@@ -19,7 +21,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from audio.export import ExportedTrack, ExportSourceUnavailable
+from audio.export import ExportedTrack, ExportSourceUnavailable, write_playlist_zip
 from audio.export_limits import (
     JOB_SLOT,
     SYNC_SLOT,
@@ -53,6 +55,15 @@ def fake_export(audio, target_format, quality, output_dir, *, filename=None, **o
     written = Path(output_dir) / (filename or f'{audio.youtube_id}.{target_format}')
     written.write_bytes(b'audio-' + audio.youtube_id.encode())
     return ExportedTrack(written)
+
+
+def export_with_real_sizes(sizes):
+    """An exporter whose output for each track is `sizes[youtube_id]` bytes, whatever was estimated."""
+    def export(audio, target_format, quality, output_dir, *, filename=None, **options):
+        written = Path(output_dir) / (filename or f'{audio.youtube_id}.{target_format}')
+        written.write_bytes(b'\0' * sizes[audio.youtube_id])
+        return ExportedTrack(written)
+    return export
 
 
 class ExportTestCase(TestCase):
@@ -424,7 +435,8 @@ class JobLifecycleTests(ExportTestCase):
         self.assertEqual(self._scratch_contents(), [])
 
     def test_growing_past_the_limit_stops_and_says_what_was_left_out(self):
-        with override_settings(EXPORT_MAX_BYTES=1):
+        self.exporter.side_effect = export_with_real_sizes({'J1': MEGABYTE, 'J2': MEGABYTE})
+        with override_settings(EXPORT_MAX_BYTES=int(1.5 * MEGABYTE)):
             self._run()
 
         self.assertEqual(self.job.status, STATUS_READY)
@@ -467,6 +479,76 @@ class JobLifecycleTests(ExportTestCase):
     def test_time_limit_outlasts_the_workers_default(self):
         self.assertGreater(build_playlist_export.soft_time_limit, 600)
         self.assertGreater(build_playlist_export.time_limit, build_playlist_export.soft_time_limit)
+
+
+class RealOutputSizeTests(ExportTestCase):
+    """AUD-05: the real output, not its estimate, is held to EXPORT_MAX_BYTES."""
+
+    CAP = 3 * MEGABYTE
+
+    def _short_track(self, youtube_id):
+        # One second: estimated at a few kilobytes, whatever the conversion really produces.
+        return self._track(youtube_id, duration=1)
+
+    def test_the_track_that_would_cross_the_cap_is_left_out_and_the_archive_stays_under_it(self):
+        tracks = [self._short_track(youtube_id) for youtube_id in ('FIT_1', 'FIT_2', 'LAST')]
+        self.exporter.side_effect = export_with_real_sizes({'FIT_1': MEGABYTE, 'FIT_2': MEGABYTE, 'LAST': 2 * MEGABYTE})
+        work_dir = Path(tempfile.mkdtemp(dir=self.media))
+
+        with override_settings(EXPORT_MAX_BYTES=self.CAP):
+            outcome = write_playlist_zip(tracks, OPTIONS, work_dir, 'Mix')
+
+        self.assertLessEqual(outcome.path.stat().st_size, self.CAP)
+        self.assertEqual(outcome.exported_count, 2)
+        self.assertEqual(outcome.omitted, [{'title': 'Track LAST', 'reason': 'too_large'}])
+        with zipfile.ZipFile(outcome.path) as archive:
+            summary = json.loads(archive.read('export-summary.json'))
+        self.assertEqual(summary['omitted'], outcome.omitted)
+        self.assertEqual(list((work_dir / 'tracks').iterdir()), [])
+
+    def test_a_job_whose_tracks_were_underestimated_stays_under_the_cap(self):
+        playlist = self._playlist(self._short_track('UNDER_1'), self._short_track('UNDER_2'))
+        job = self._job(playlist, tracks_total=2)
+        self.exporter.side_effect = export_with_real_sizes({'UNDER_1': 2 * MEGABYTE, 'UNDER_2': 2 * MEGABYTE})
+
+        with override_settings(EXPORT_MAX_BYTES=self.CAP):
+            build_playlist_export.apply(args=[str(job.pk)])
+        job.refresh_from_db()
+
+        self.assertEqual(job.status, STATUS_READY)
+        self.assertLessEqual(job.file_bytes, self.CAP)
+        self.assertEqual(job.summary['omitted'], [{'title': 'Track UNDER_2', 'reason': 'too_large'}])
+
+    def test_a_single_export_larger_than_its_estimate_is_refused_and_cleaned_up(self):
+        converted = self._short_track('GROWN')
+        copied = self._short_track('STALE_SIZE')
+        copied.file_path = 'STALE_SIZE.mp3'
+        copied.save()
+        (self.media / 'STALE_SIZE.mp3').write_bytes(b'source')
+        cases = {
+            'artwork and tags made the file bigger': (converted, {'format': 'mp3', 'quality': 'high'}),
+            'a copy whose stored size is out of date': (copied, {'format': 'mp3', 'quality': 'original'}),
+        }
+        self.exporter.side_effect = export_with_real_sizes({'GROWN': 2 * MEGABYTE, 'STALE_SIZE': 2 * MEGABYTE})
+
+        for case, (track, options) in cases.items():
+            with self.subTest(case), override_settings(EXPORT_MAX_BYTES=MEGABYTE):
+                response = self.client.post(f'/api/audio/{track.youtube_id}/export/', options, format='json')
+
+                self.assertEqual(response.status_code, 413)
+                self.assertEqual(self._scratch_contents(), [])
+                self.assertIsNotNone(take_slot(SYNC_SLOT, 2, 60))
+                cache.clear()
+
+    def test_a_single_export_within_the_cap_still_streams(self):
+        track = self._short_track('FITS')
+        self.exporter.side_effect = export_with_real_sizes({'FITS': MEGABYTE})
+
+        with override_settings(EXPORT_MAX_BYTES=MEGABYTE):
+            response = self.client.post(f'/api/audio/{track.youtube_id}/export/', {'format': 'mp3'}, format='json')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(b''.join(response.streaming_content)), MEGABYTE)
 
 
 class JobApiTests(ExportTestCase):
@@ -577,8 +659,9 @@ class SweepTests(ExportTestCase):
     def test_jobs_a_dead_worker_left_are_failed_and_freed(self):
         leftover = self.scratch / 'leftover'
         leftover.mkdir(parents=True)
-        job = self._job(self.playlist, status=STATUS_RUNNING, scratch_dir=str(leftover))
-        ExportJob.objects.filter(pk=job.pk).update(created_at=timezone.now() - timedelta(hours=3))
+        started_long_ago = timezone.now() - timedelta(hours=3)
+        job = self._job(self.playlist, status=STATUS_RUNNING, scratch_dir=str(leftover), started_at=started_long_ago)
+        ExportJob.objects.filter(pk=job.pk).update(created_at=started_long_ago)
 
         sweep_export_scratch()
 
@@ -593,6 +676,76 @@ class SweepTests(ExportTestCase):
 
         job.refresh_from_db()
         self.assertEqual(job.status, STATUS_RUNNING)
+
+    def _created_ago(self, job, waited):
+        ExportJob.objects.filter(pk=job.pk).update(created_at=timezone.now() - waited)
+
+    def _sweep_watching_resends(self):
+        with mock.patch('audio.tasks.build_playlist_export.delay') as resend:
+            sweep_export_scratch()
+        return resend
+
+    def test_a_job_that_waited_long_but_started_recently_keeps_running(self):
+        job = self._job(self.playlist, status=STATUS_RUNNING, started_at=timezone.now() - timedelta(minutes=10))
+        self._created_ago(job, timedelta(hours=3))
+
+        sweep_export_scratch()
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, STATUS_RUNNING)
+
+    def test_a_queued_job_behind_a_running_export_keeps_waiting(self):
+        job = self._job(self.playlist)
+        self._created_ago(job, timedelta(hours=3))
+        take_slot(JOB_SLOT, 1, 60)
+
+        resend = self._sweep_watching_resends()
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, STATUS_QUEUED)
+        resend.assert_not_called()
+
+    def test_a_queued_job_whose_task_was_lost_is_sent_again(self):
+        job = self._job(self.playlist)
+        self._created_ago(job, timedelta(hours=3))
+
+        resend = self._sweep_watching_resends()
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, STATUS_QUEUED)
+        resend.assert_called_once_with(str(job.pk))
+
+    def test_a_recently_queued_job_is_neither_sent_again_nor_failed(self):
+        job = self._job(self.playlist)
+        self._created_ago(job, timedelta(minutes=5))
+
+        resend = self._sweep_watching_resends()
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, STATUS_QUEUED)
+        resend.assert_not_called()
+
+    def test_a_job_still_not_started_after_a_day_is_given_up(self):
+        job = self._job(self.playlist)
+        self._created_ago(job, timedelta(hours=25))
+
+        resend = self._sweep_watching_resends()
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, STATUS_FAILED)
+        self.assertEqual(job.error_message, 'This export waited too long to start.')
+        resend.assert_not_called()
+
+    def test_a_job_sent_again_runs_once_the_slot_is_free(self):
+        job = self._job(self.playlist)
+        self._created_ago(job, timedelta(hours=3))
+
+        with mock.patch('audio.tasks.build_playlist_export.delay',
+                        side_effect=lambda job_id: build_playlist_export.apply(args=[job_id])):
+            sweep_export_scratch()
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, STATUS_READY)
 
     def test_old_stray_folders_go_and_recent_ones_stay(self):
         old = self.scratch / 'old'

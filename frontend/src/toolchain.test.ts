@@ -110,6 +110,15 @@ describe('background workers', () => {
   });
 });
 
+describe('container user', () => {
+  const dockerfile = repositoryFile('Dockerfile');
+  const imageUser = `${dockerfile.match(/ARG APP_UID=(\d+)/)?.[1]}:${dockerfile.match(/ARG APP_GID=(\d+)/)?.[1]}`;
+
+  it.each(['docker-compose.prod.yml', 'docker-compose.yml'])('%s runs as the user the image names', (compose) => {
+    expect(repositoryFile(compose)).toContain(`user: "${imageUser}"`);
+  });
+});
+
 describe('installed app', () => {
   const manifest = JSON.parse(repositoryFile('frontend/public/manifest.json'));
 

@@ -16,10 +16,10 @@ from audio.export_limits import (
     release_slot,
     remove_scratch_dir,
     removable_orphan_dirs,
+    slot_taken,
     take_slot,
 )
 from audio.models_export import (
-    ACTIVE_STATUSES,
     STATUS_EXPIRED,
     STATUS_FAILED,
     STATUS_QUEUED,
@@ -32,12 +32,19 @@ logger = logging.getLogger(__name__)
 
 SLOT_RETRY_SECONDS = 30
 RESULT_LIFETIME = timedelta(hours=1)
-# Well past the task's own hard limit, so only a killed worker leaves a job this old.
+# Running this long is well past the task's own hard limit, so only a killed worker leaves a job so.
 ABANDONED_AFTER = timedelta(hours=2)
+# Queued this long with the export slot free means its task was lost: a live one starts within
+# SLOT_RETRY_SECONDS of the slot freeing. The sweeper sends it again.
+QUEUED_RESEND_AFTER = timedelta(minutes=30)
+# A job that has not started after this long is given up, so it cannot hold the owner's one
+# active export forever.
+QUEUED_GIVE_UP_AFTER = timedelta(hours=24)
 NO_SPACE_MESSAGE = 'The server ran out of space during this export.'
 TOO_LONG_MESSAGE = 'This export took too long.'
 NOTHING_EXPORTED_MESSAGE = 'No tracks could be exported.'
 FAILED_MESSAGE = 'This export failed.'
+WAITED_TOO_LONG_MESSAGE = 'This export waited too long to start.'
 
 
 def _finish(job_id, **fields):
@@ -120,9 +127,34 @@ def build_playlist_export(self, job_id):
         release_slot(slot)
 
 
+def _give_up(jobs, message):
+    for job in jobs:
+        if job.scratch_dir:
+            remove_scratch_dir(job.scratch_dir)
+        ExportJob.objects.filter(pk=job.pk, status=job.status).update(
+            status=STATUS_FAILED, error_message=message, scratch_dir='',
+        )
+
+
+def _resend_lost_queued_jobs(now):
+    """A queued job waiting behind a running export is fine; with the slot free, its task was lost."""
+    if slot_taken(JOB_SLOT, 1):
+        return []
+    lost = list(ExportJob.objects.filter(
+        status=STATUS_QUEUED, created_at__lte=now - QUEUED_RESEND_AFTER, created_at__gt=now - QUEUED_GIVE_UP_AFTER,
+    ))
+    for job in lost:
+        build_playlist_export.delay(str(job.pk))
+    return lost
+
+
 @shared_task(name='audio.sweep_export_scratch')
 def sweep_export_scratch():
-    """Frees finished exports past their expiry, jobs a dead worker left, and stray folders."""
+    """Frees finished exports past their expiry, jobs a dead worker left, and stray folders.
+
+    A running job is judged by when it started; a queued one only by how long it has waited,
+    and it is sent again, not failed, while there is still time for it to start.
+    """
     now = timezone.now()
 
     expired = ExportJob.objects.filter(status=STATUS_READY, expires_at__lte=now)
@@ -131,18 +163,17 @@ def sweep_export_scratch():
             remove_scratch_dir(job.scratch_dir)
         ExportJob.objects.filter(pk=job.pk).update(status=STATUS_EXPIRED, scratch_dir='')
 
-    abandoned = ExportJob.objects.filter(status__in=ACTIVE_STATUSES, created_at__lte=now - ABANDONED_AFTER)
-    for job in abandoned:
-        if job.scratch_dir:
-            remove_scratch_dir(job.scratch_dir)
-        ExportJob.objects.filter(pk=job.pk).update(
-            status=STATUS_FAILED, error_message=FAILED_MESSAGE, scratch_dir='',
-        )
+    abandoned = list(ExportJob.objects.filter(status=STATUS_RUNNING, started_at__lte=now - ABANDONED_AFTER))
+    _give_up(abandoned, FAILED_MESSAGE)
+    never_started = list(ExportJob.objects.filter(status=STATUS_QUEUED, created_at__lte=now - QUEUED_GIVE_UP_AFTER))
+    _give_up(never_started, WAITED_TOO_LONG_MESSAGE)
+    resent = _resend_lost_queued_jobs(now)
 
     known_dirs = set(ExportJob.objects.exclude(scratch_dir='').values_list('scratch_dir', flat=True))
     for orphan in removable_orphan_dirs(known_dirs):
         remove_scratch_dir(orphan)
 
-    return f'{len(expired)} expired, {len(abandoned)} abandoned'
+    return (f'{len(expired)} expired, {len(abandoned)} abandoned, '
+            f'{len(never_started)} never started, {len(resent)} resent')
 
 

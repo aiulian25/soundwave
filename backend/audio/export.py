@@ -34,6 +34,15 @@ _FFMPEG_TIMEOUT_SECONDS = 300
 _ARTWORK_FETCH_TIMEOUT_SECONDS = 10
 _MAX_SAFE_TITLE_LENGTH = 100
 _EXPORT_SUMMARY_NAME = 'export-summary.json'
+# Upper bounds from the ZIP format, ZIP64 extras included: one stored entry's local header and
+# central-directory record (its name counted separately), and the end-of-archive records.
+_ZIP_ENTRY_FIXED_BYTES = 124
+_ZIP_END_BYTES = 98
+# Room kept for the summary: each track adds at most one entry, and a 500-character title stays
+# under this even with every character escaped.
+_SUMMARY_BYTES_PER_TRACK = 4096
+_SUMMARY_BASE_BYTES = 256
+OMITTED_TOO_LARGE = 'too_large'
 
 
 @dataclass(frozen=True)
@@ -236,11 +245,23 @@ def _unique_zip_arcname(audio, target_format, used_names):
     return candidate
 
 
+def _zip_entry_bytes(arcname, data_bytes):
+    return _ZIP_ENTRY_FIXED_BYTES + 2 * len(arcname.encode('utf-8')) + data_bytes
+
+
+def _reserved_zip_bytes(track_count):
+    """What the archive needs whatever is added: its end records and room for the summary."""
+    summary_bytes = _SUMMARY_BASE_BYTES + track_count * _SUMMARY_BYTES_PER_TRACK
+    return _ZIP_END_BYTES + _zip_entry_bytes(_EXPORT_SUMMARY_NAME, summary_bytes)
+
+
 def write_playlist_zip(tracks, options, work_dir, title, *, still_wanted=None, report_progress=None):
     """Build one ZIP in work_dir, keeping scratch small by removing each track as it is added.
 
     The file also records anything left out. Stops early, with what it has, if the export stops
-    being wanted or grows past the limit. An OSError such as a full disk reaches the caller.
+    being wanted or the next converted track would take it past the limit; the finished archive,
+    summary included, never exceeds EXPORT_MAX_BYTES. An OSError such as a full disk reaches the
+    caller.
     """
     work_dir = Path(work_dir)
     tracks_dir = work_dir / 'tracks'
@@ -249,13 +270,11 @@ def write_playlist_zip(tracks, options, work_dir, title, *, still_wanted=None, r
     outcome = ZipOutcome(work_dir / f'{zip_base}.zip')
     target_format = options['format']
     used_names = set()
+    committed_bytes = _reserved_zip_bytes(len(tracks))
 
     with zipfile.ZipFile(outcome.path, 'w', zipfile.ZIP_STORED) as archive:
         for done, audio in enumerate(tracks):
             if still_wanted and not still_wanted():
-                break
-            if outcome.path.stat().st_size > settings.EXPORT_MAX_BYTES:
-                outcome.omitted.extend({'title': track.title, 'reason': 'too_large'} for track in tracks[done:])
                 break
 
             arcname = _unique_zip_arcname(audio, target_format, used_names)
@@ -273,7 +292,14 @@ def write_playlist_zip(tracks, options, work_dir, title, *, still_wanted=None, r
                 logger.warning("[PlaylistExport] Skipping '%s': %s", audio.title, error)
                 outcome.omitted.append({'title': audio.title, 'reason': type(error).__name__})
             else:
+                # Measured after conversion and embedding: estimates only decided whether to start.
+                entry_bytes = _zip_entry_bytes(arcname, exported.path.stat().st_size)
+                if committed_bytes + entry_bytes > settings.EXPORT_MAX_BYTES:
+                    exported.path.unlink(missing_ok=True)
+                    outcome.omitted.extend({'title': track.title, 'reason': OMITTED_TOO_LARGE} for track in tracks[done:])
+                    break
                 archive.write(exported.path, arcname=arcname)
+                committed_bytes += entry_bytes
                 exported.path.unlink(missing_ok=True)
                 outcome.exported_count += 1
                 if exported.warnings:

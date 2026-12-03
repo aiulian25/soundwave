@@ -1,5 +1,6 @@
 """Smart Radio / Auto-DJ API views"""
 
+from django.db import transaction
 from django.db.models import Count, Q, F
 from django.db.models.functions import Abs
 from django.utils import timezone
@@ -225,26 +226,29 @@ class RadioNextTrackView(ApiBaseView):
     """Get the next track for the radio"""
     
     def get(self, request):
-        try:
-            session = RadioSession.objects.get(user=request.user, is_active=True)
-        except RadioSession.DoesNotExist:
-            return Response(
-                {'error': 'No active radio session'},
-                status=status.HTTP_404_NOT_FOUND
-            )
-        
-        # Get next track based on mode and learning
-        next_track, reason = self._get_next_track(request.user, session)
-        
-        if not next_track:
-            return Response(
-                {'error': 'No more tracks available', 'suggestion': 'Download more music or reset radio'},
-                status=status.HTTP_404_NOT_FOUND
-            )
-        
-        # Update session
-        session.add_to_history(next_track.youtube_id, was_skipped=False)
-        
+        # The session stays locked from the pick until it is recorded, so simultaneous requests
+        # take turns and each one excludes the track the one before it chose.
+        with transaction.atomic():
+            try:
+                session = RadioSession.objects.select_for_update().get(user=request.user, is_active=True)
+            except RadioSession.DoesNotExist:
+                return Response(
+                    {'error': 'No active radio session'},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+
+            # Get next track based on mode and learning
+            next_track, reason = self._get_next_track(request.user, session)
+
+            if not next_track:
+                return Response(
+                    {'error': 'No more tracks available', 'suggestion': 'Download more music or reset radio'},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+
+            # Update session
+            session.add_to_history(next_track.youtube_id, was_skipped=False)
+
         return Response({
             'track': AudioSerializer(next_track).data,
             'queue_position': len(session.played_youtube_ids),

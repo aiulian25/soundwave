@@ -44,8 +44,12 @@ FROM denoland/deno:bin-2.9.7 AS deno
 # Final stage - runtime only
 FROM python:3.11-slim
 
-# Create a non-root user and group
-RUN groupadd -r appgroup && useradd --no-log-init -r -g appgroup -d /app -s /sbin/nologin -c "Docker image user" appuser
+# Create a non-root user and group with the IDs Compose runs the container as (`user: "1000:1000"`).
+# Without a name for those IDs, Celery cannot look the group up and warns on every start.
+ARG APP_UID=1000
+ARG APP_GID=1000
+RUN groupadd -r -g "$APP_GID" appgroup \
+    && useradd --no-log-init -r -u "$APP_UID" -g appgroup -d /app -s /sbin/nologin -c "Docker image user" appuser
 
 # Install only runtime dependencies (no build-essential).
 # --no-install-recommends keeps the image minimal; apt-get upgrade applies the latest

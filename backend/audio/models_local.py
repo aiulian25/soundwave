@@ -1,10 +1,37 @@
 """Models for user-uploaded local audio files"""
 
-from django.db import models
+from django.conf import settings
+from django.db import models, transaction
 from django.contrib.auth import get_user_model
+import logging
 import os
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
+
+
+def remove_local_files(paths):
+    """Remove these files; one already gone is not an error, so this is safe to run again.
+
+    Returns `(removed_count, errors)`, each error naming the file by its place in the media folder.
+    """
+    removed_count = 0
+    errors = []
+    for path in paths:
+        try:
+            os.remove(path)
+            removed_count += 1
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            errors.append(f'Could not delete {os.path.relpath(path, settings.MEDIA_ROOT)}: {error.strerror}')
+    return removed_count, errors
+
+
+def _remove_logging_failure(paths):
+    _removed_count, errors = remove_local_files(paths)
+    for error in errors:
+        logger.warning(error)
 
 
 class LocalAudio(models.Model):
@@ -81,19 +108,16 @@ class LocalAudio(models.Model):
         seconds = self.duration % 60
         return f"{minutes:02d}:{seconds:02d}"
     
+    def stored_file_paths(self):
+        """Where this upload's audio and cover art are on disk."""
+        return [field.path for field in (self.file, self.cover_art) if field]
+
     def delete(self, *args, **kwargs):
-        """Override delete to remove files"""
-        # Delete the audio file
-        if self.file:
-            if os.path.isfile(self.file.path):
-                os.remove(self.file.path)
-        
-        # Delete cover art
-        if self.cover_art:
-            if os.path.isfile(self.cover_art.path):
-                os.remove(self.cover_art.path)
-        
-        super().delete(*args, **kwargs)
+        """A rolled-back transaction can restore the row but never the bytes, so those go last."""
+        paths = self.stored_file_paths()
+        result = super().delete(*args, **kwargs)
+        transaction.on_commit(lambda: _remove_logging_failure(paths))
+        return result
 
 
 class LocalAudioPlaylist(models.Model):

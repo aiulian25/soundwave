@@ -3,8 +3,10 @@
 import logging
 import os
 import mimetypes
+import secrets
 from pathlib import Path
 from django.contrib.auth import authenticate, login, logout
+from django.db import DatabaseError, transaction
 from django.http import HttpResponse, FileResponse
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import ensure_csrf_cookie
@@ -46,8 +48,54 @@ from django.conf import settings
 # Avatar storage location. Derives from DATA_DIR so it is writable in every
 # environment (prod default DATA_DIR=/app/data → /app/data/avatars, unchanged).
 AVATAR_DIR = Path(getattr(settings, 'DATA_DIR', '/app/data')) / 'avatars'
+PRESET_AVATAR_PREFIX = 'preset_'
+# Random part of an uploaded avatar's name, so two uploads in the same second never share a file.
+AVATAR_NAME_RANDOM_BYTES = 8
 
 audit_log = logging.getLogger('security.audit')
+logger = logging.getLogger(__name__)
+
+
+def _custom_avatar_file(avatar_value, avatar_dir):
+    """The file a stored avatar value names, or None for no avatar or a preset."""
+    if not avatar_value or avatar_value.startswith(PRESET_AVATAR_PREFIX):
+        return None
+    return avatar_dir / avatar_value.split('/')[-1]
+
+
+def _remove_avatar_file(path):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        logger.warning('Could not delete avatar %s: %s', path.name, error.strerror)
+
+
+def _write_avatar_durably(path, data):
+    """The whole image is on disk before anything points at it; a failed write leaves nothing."""
+    with open(path, 'xb') as destination:
+        try:
+            destination.write(data)
+            destination.flush()
+            os.fsync(destination.fileno())
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
+
+
+def _point_avatar_at(user, avatar_value, avatar_dir):
+    """Save the account's avatar; the custom image it replaces is removed only once that commits.
+
+    The row lock makes concurrent changes take turns, so each one removes the image the
+    previous one saved and none is left missing or orphaned.
+    """
+    with transaction.atomic():
+        account = Account.objects.select_for_update().get(pk=user.pk)
+        replaced_file = _custom_avatar_file(account.avatar, avatar_dir)
+        account.avatar = avatar_value
+        account.save(update_fields=['avatar'])
+        if replaced_file is not None and replaced_file != _custom_avatar_file(avatar_value, avatar_dir):
+            transaction.on_commit(lambda: _remove_avatar_file(replaced_file))
+    user.avatar = avatar_value
 
 
 @method_decorator(ensure_csrf_cookie, name='dispatch')
@@ -927,25 +975,20 @@ class AvatarUploadView(APIView):
         # Create avatars directory if it doesn't exist
         self.AVATAR_DIR.mkdir(parents=True, exist_ok=True)
 
-        # Generate safe filename: <sanitized-username>_timestamp.ext
+        # Generate safe filename: <sanitized-username>_timestamp_random.ext
         safe_username = _re.sub(r'[^A-Za-z0-9_-]', '_', request.user.username) or 'user'
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f"{safe_username}_{timestamp}{ext}"
+        filename = f"{safe_username}_{timestamp}_{secrets.token_hex(AVATAR_NAME_RANDOM_BYTES)}{ext}"
         filepath = self.AVATAR_DIR / filename
 
-        # Remove old avatar file if it exists and is not a preset
-        if request.user.avatar and not request.user.avatar.startswith('preset_'):
-            old_path = self.AVATAR_DIR / request.user.avatar.split('/')[-1]
-            if old_path.exists():
-                old_path.unlink()
-
-        # Write the re-encoded bytes (never the original upload).
-        with open(filepath, 'wb') as destination:
-            destination.write(data)
-
-        # Update user model
-        request.user.avatar = f"avatars/{filename}"
-        request.user.save()
+        # Write the re-encoded bytes (never the original upload), then point the account at
+        # them. The previous image stays until that has committed.
+        _write_avatar_durably(filepath, data)
+        try:
+            _point_avatar_at(request.user, f"avatars/{filename}", self.AVATAR_DIR)
+        except DatabaseError:
+            _remove_avatar_file(filepath)
+            raise
 
         return Response({
             'message': 'Avatar uploaded successfully',
@@ -954,17 +997,8 @@ class AvatarUploadView(APIView):
     
     def delete(self, request):
         """Remove custom avatar and reset to default"""
-        user = request.user
-        
-        # Remove file if it exists and is not a preset
-        if user.avatar and not user.avatar.startswith('preset_'):
-            filepath = self.AVATAR_DIR / user.avatar.split('/')[-1]
-            if filepath.exists():
-                filepath.unlink()
-        
-        user.avatar = None
-        user.save()
-        
+        _point_avatar_at(request.user, None, self.AVATAR_DIR)
+
         return Response({
             'message': 'Avatar removed successfully'
         })
@@ -990,21 +1024,11 @@ class AvatarPresetView(ApiBaseView):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        # Remove old custom avatar file if exists
-        user = request.user
-        if user.avatar and not user.avatar.startswith('preset_'):
-            avatar_dir = AVATAR_DIR
-            filepath = avatar_dir / user.avatar.split('/')[-1]
-            if filepath.exists():
-                filepath.unlink()
-        
-        # Set preset
-        user.avatar = f"preset_{preset_num}"
-        user.save()
-        
+        _point_avatar_at(request.user, f"{PRESET_AVATAR_PREFIX}{preset_num}", AVATAR_DIR)
+
         return Response({
             'message': 'Preset avatar set successfully',
-            'avatar': user.avatar
+            'avatar': request.user.avatar
         })
 
 

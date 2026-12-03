@@ -13,6 +13,9 @@ Security Features:
 import os
 import re
 import logging
+import secrets
+import time
+from dataclasses import dataclass
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import signing
@@ -161,10 +164,13 @@ def range_file_iterator(file_obj, offset=0, chunk_size=8192, length=None):
         yield data
 
 
-def stream_file_iterator(file_obj, offset=0, chunk_size=8192, length=None, on_close=None):
-    """Iterate file chunks and always run cleanup callback when streaming ends."""
+def stream_file_iterator(file_obj, offset=0, chunk_size=8192, length=None, on_close=None, on_chunk=None):
+    """Iterate file chunks, calling on_chunk before each, and always run cleanup when streaming ends."""
     try:
-        yield from range_file_iterator(file_obj, offset=offset, chunk_size=chunk_size, length=length)
+        for chunk in range_file_iterator(file_obj, offset=offset, chunk_size=chunk_size, length=length):
+            if on_chunk:
+                on_chunk()
+            yield chunk
     finally:
         try:
             file_obj.close()
@@ -177,55 +183,81 @@ def stream_file_iterator(file_obj, offset=0, chunk_size=8192, length=None, on_cl
                 pass
 
 
+_STREAM_SLOT_KEY = 'media_stream_slot:{scope}:{index}'
+_MIN_STREAM_SLOT_TTL_SECONDS = 30
+# How many times per slot lifetime a stream that is still sending renews its slot.
+_STREAM_SLOT_RENEWALS_PER_LIFETIME = 3
+_STREAM_SLOT_TOKEN_BYTES = 8
+
+
+@dataclass
+class _StreamSlot:
+    """One open stream's place in its user's or address's limit; only its owner frees it."""
+    key: str
+    token: str
+    ttl: int
+    renewed_at: float
+
+
 def _acquire_media_stream_slot(request, user):
-    """Acquire a concurrent media stream slot for the request scope."""
+    """Take a slot for this stream: `(slot, None)`, or `(None, reason)` when the limit is reached.
+
+    Each stream has its own expiring key, renewed while it sends, so a long stream keeps counting
+    and an old stream can never release a newer one's place.
+    """
     if not getattr(settings, 'MEDIA_RATE_LIMIT_ENABLED', True):
         return None, None
 
     if user and getattr(user, 'is_authenticated', False):
         limit = max(1, int(getattr(settings, 'MEDIA_MAX_CONCURRENT_STREAMS_USER', 20)))
-        counter_key = f"media_stream_active:user:{user.pk}"
+        scope = f"user:{user.pk}"
     else:
         client_ip = get_client_ip(request) or 'unknown'
         limit = max(1, int(getattr(settings, 'MEDIA_MAX_CONCURRENT_STREAMS_IP', 30)))
-        counter_key = f"media_stream_active:ip:{client_ip}"
+        scope = f"ip:{client_ip}"
 
-    ttl = max(30, int(getattr(settings, 'MEDIA_STREAM_SLOT_TTL', 300)))
+    ttl = max(_MIN_STREAM_SLOT_TTL_SECONDS, int(getattr(settings, 'MEDIA_STREAM_SLOT_TTL', 300)))
+    token = secrets.token_hex(_STREAM_SLOT_TOKEN_BYTES)
 
     try:
-        cache.add(counter_key, 0, timeout=ttl)
-        try:
-            active = cache.incr(counter_key)
-        except ValueError:
-            cache.set(counter_key, 1, timeout=ttl)
-            active = 1
-
-        if hasattr(cache, 'touch'):
-            cache.touch(counter_key, ttl)
-
-        if active > limit:
-            try:
-                cache.decr(counter_key)
-            except ValueError:
-                cache.set(counter_key, 0, timeout=ttl)
-            return None, f"Too many concurrent media streams (limit: {limit})"
-
-        return counter_key, None
+        for index in range(limit):
+            key = _STREAM_SLOT_KEY.format(scope=scope, index=index)
+            if cache.add(key, token, timeout=ttl):
+                return _StreamSlot(key, token, ttl, time.monotonic()), None
+        return None, f"Too many concurrent media streams (limit: {limit})"
     except Exception as exc:
         # Fail open if cache is unavailable so playback remains usable.
         logger.warning("Media rate-limit backend unavailable; allowing request: %s", exc)
         return None, None
 
 
-def _release_media_stream_slot(counter_key):
-    """Release a previously acquired concurrent media stream slot."""
-    if not counter_key:
+def _renew_media_stream_slot(slot):
+    """Keep a sending stream's slot alive; called per chunk, it reaches the cache only a few times per lifetime."""
+    if not slot:
         return
-
+    now = time.monotonic()
+    if now - slot.renewed_at < slot.ttl / _STREAM_SLOT_RENEWALS_PER_LIFETIME:
+        return
+    slot.renewed_at = now
     try:
-        cache.decr(counter_key)
-    except ValueError:
-        cache.set(counter_key, 0, timeout=max(30, int(getattr(settings, 'MEDIA_STREAM_SLOT_TTL', 300))))
+        if cache.get(slot.key) == slot.token:
+            cache.touch(slot.key, slot.ttl)
+        else:
+            # Expired while this stream was stalled: take the place back if it is still free.
+            cache.add(slot.key, slot.token, timeout=slot.ttl)
+    except Exception:
+        pass
+
+
+def _release_media_stream_slot(slot):
+    """Free this stream's slot, and only if it is still this stream's."""
+    if not slot:
+        return
+    try:
+        # ponytail: get-then-delete, not atomic; a slot expiring between the two could free a
+        # newer stream's place. Use a Redis compare-and-delete script if that window ever matters.
+        if cache.get(slot.key) == slot.token:
+            cache.delete(slot.key)
     except Exception:
         pass
 
@@ -300,7 +332,7 @@ def serve_media_with_range(request, path, document_root):
     file_size = full_path.stat().st_size
 
     # Limit concurrent media streaming requests per user/IP to reduce abuse.
-    stream_counter_key, stream_limit_error = _acquire_media_stream_slot(request, user)
+    stream_slot, stream_limit_error = _acquire_media_stream_slot(request, user)
     if stream_limit_error:
         logger.warning("Blocked media request for %s: %s", path, stream_limit_error)
         response = HttpResponse(stream_limit_error, status=429)
@@ -331,7 +363,7 @@ def serve_media_with_range(request, path, document_root):
     try:
         file_obj = open(full_path, 'rb')
     except OSError:
-        _release_media_stream_slot(stream_counter_key)
+        _release_media_stream_slot(stream_slot)
         raise Http404(f"Media file not found: {path}")
     
     # Handle Range request (for seeking)
@@ -343,7 +375,7 @@ def serve_media_with_range(request, path, document_root):
         # Validate range
         if start >= file_size or end >= file_size or start > end:
             file_obj.close()
-            _release_media_stream_slot(stream_counter_key)
+            _release_media_stream_slot(stream_slot)
             response = HttpResponse(status=416)  # Range Not Satisfiable
             response['Content-Range'] = f'bytes */{file_size}'
             return response
@@ -357,7 +389,8 @@ def serve_media_with_range(request, path, document_root):
                 file_obj,
                 offset=start,
                 length=length,
-                on_close=lambda: _release_media_stream_slot(stream_counter_key),
+                on_close=lambda: _release_media_stream_slot(stream_slot),
+                on_chunk=lambda: _renew_media_stream_slot(stream_slot),
             ),
             status=206,  # Partial Content
             content_type=content_type,
@@ -371,7 +404,8 @@ def serve_media_with_range(request, path, document_root):
         response = StreamingHttpResponse(
             stream_file_iterator(
                 file_obj,
-                on_close=lambda: _release_media_stream_slot(stream_counter_key),
+                on_close=lambda: _release_media_stream_slot(stream_slot),
+                on_chunk=lambda: _renew_media_stream_slot(stream_slot),
             ),
             content_type=content_type,
         )

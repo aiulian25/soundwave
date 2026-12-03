@@ -509,6 +509,7 @@ class AudioExportView(ApiBaseView):
             estimated_export_bytes,
             new_scratch_dir,
             refuse_if_no_room,
+            refuse_if_over_cap,
             release_slot,
             remove_scratch_dir,
             take_sync_slot,
@@ -568,6 +569,12 @@ class AudioExportView(ApiBaseView):
         except Exception:
             tidy_up()
             raise
+
+        try:
+            refuse_if_over_cap(exported.path.stat().st_size)
+        except ExportRefused as refused:
+            tidy_up()
+            return Response({'error': refused.message}, status=refused.status)
 
         response = ScratchFileResponse(
             open(exported.path, 'rb'),

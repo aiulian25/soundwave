@@ -14,6 +14,11 @@ callers can show a friendly "no tracklist" message instead of producing a bogus 
 
 import re
 
+SECONDS_PER_MINUTE = 60
+SECONDS_PER_HOUR = 3600
+LAST_VALID_SECOND = 59
+LAST_VALID_MINUTE_AFTER_HOURS = 59
+
 # A timestamped line: optional leading "1." / "1)" ordinal, optional [ / ( bracket,
 # then H:M:S or M:S, an optional separator, then the title.
 _TS_RE = re.compile(
@@ -28,8 +33,18 @@ _TS_RE = re.compile(
 
 
 def _to_seconds(h, m, s):
+    """Seconds for a timestamp, or None when a field is out of range ("0:99", "1:75:00").
+
+    Without hours, minutes may run past 59: long mixes are often written as "75:30".
+    """
+    minutes = int(m)
+    seconds = int(s)
+    if seconds > LAST_VALID_SECOND:
+        return None
+    if h and minutes > LAST_VALID_MINUTE_AFTER_HOURS:
+        return None
     hours = int(h[:-1]) if h else 0  # h captured as e.g. "1:"
-    return hours * 3600 + int(m) * 60 + int(s)
+    return hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds
 
 
 def parse_tracklist(description, duration):
@@ -52,6 +67,8 @@ def parse_tracklist(description, duration):
         if not match:
             continue
         start = _to_seconds(match.group('h'), match.group('m'), match.group('s'))
+        if start is None:
+            continue
         title = match.group('title').strip().strip('-–—:').strip()
         if not title:
             continue

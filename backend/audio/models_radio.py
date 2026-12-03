@@ -1,11 +1,14 @@
 """Smart Radio / Auto-DJ models for endless personalized playback"""
 
-from django.db import models
+from django.db import models, transaction
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 from datetime import timedelta
 
 User = get_user_model()
+
+# Recent skips matter most, so fewer are remembered than plays.
+SKIP_HISTORY_SIZE = 30
 
 
 class RadioSession(models.Model):
@@ -68,22 +71,33 @@ class RadioSession(models.Model):
         return f"{self.user.username}'s radio ({self.mode}) - {'Active' if self.is_active else 'Stopped'}"
     
     def add_to_history(self, youtube_id: str, was_skipped: bool = False):
-        """Add a track to the play/skip history"""
+        """Add a track to the play/skip history.
+
+        Applied to the row as it is now, under a lock, so this instance's older copy never
+        overwrites what another request recorded in between.
+        """
+        with transaction.atomic():
+            current = RadioSession.objects.select_for_update().get(pk=self.pk)
+            current._record(youtube_id, was_skipped)
+            current.save(update_fields=['played_youtube_ids', 'skipped_youtube_ids', 'current_youtube_id', 'updated_at'])
+        self.played_youtube_ids = current.played_youtube_ids
+        self.skipped_youtube_ids = current.skipped_youtube_ids
+        self.current_youtube_id = current.current_youtube_id
+
+    def _record(self, youtube_id, was_skipped):
         if was_skipped:
             if youtube_id not in self.skipped_youtube_ids:
                 self.skipped_youtube_ids.append(youtube_id)
-                # Keep skip history smaller (recent skips matter most)
-                if len(self.skipped_youtube_ids) > 30:
-                    self.skipped_youtube_ids = self.skipped_youtube_ids[-30:]
+                if len(self.skipped_youtube_ids) > SKIP_HISTORY_SIZE:
+                    self.skipped_youtube_ids = self.skipped_youtube_ids[-SKIP_HISTORY_SIZE:]
         else:
             if youtube_id not in self.played_youtube_ids:
                 self.played_youtube_ids.append(youtube_id)
                 # Trim history to max size
                 if len(self.played_youtube_ids) > self.max_history_size:
                     self.played_youtube_ids = self.played_youtube_ids[-self.max_history_size:]
-        
+
         self.current_youtube_id = youtube_id
-        self.save(update_fields=['played_youtube_ids', 'skipped_youtube_ids', 'current_youtube_id', 'updated_at'])
     
     def learn_from_channel(self, channel_id: str, positive: bool):
         """Learn channel preferences from user behavior"""
