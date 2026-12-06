@@ -26,7 +26,8 @@ env:
 
 jobs:
   # Everything an image must pass before it can be published. build-and-push needs these, so a
-  # failure anywhere here means nothing reaches the registry.
+  # failure anywhere here means nothing reaches the registry. The built image then has to pass
+  # a vulnerability scan of its own before any tag points at it (see build-and-push).
   verify-backend:
     runs-on: ubuntu-latest
     env:
@@ -136,14 +137,14 @@ jobs:
             type=semver,pattern={{major}}
             type=raw,value=latest,enable={{is_default_branch}}
 
-      # Build and push Docker image
-      - name: Build and push Docker image
+      # Build the image and push it by digest only. It gets no tag here, so nothing can pull it
+      # by name until the scan below has passed. A pull request builds without pushing.
+      - name: Build and push Docker image by digest
         id: build-and-push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0}/{1},push-by-digest=true,name-canonical=true,push=true', env.REGISTRY, env.IMAGE_NAME) || 'type=cacheonly' }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -162,7 +163,45 @@ jobs:
           # actually re-runs and pulls the latest OS security patches.
           no-cache: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 
-      # Record exactly what was published, and scan that digest rather than a tag that can move.
+      # The gate. A fixable CRITICAL or HIGH finding in the pushed digest fails the job here,
+      # before any tag points at the image. Same policy as the image gate in security-scan.yml.
+      - name: Scan the pushed digest (blocks publication)
+        if: github.event_name != 'pull_request'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-and-push.outputs.digest }}
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+      # Publication: the tags are pointed at the digest that was scanned, and each one is
+      # checked to resolve to exactly that digest.
+      - name: Tag the scanned digest
+        if: github.event_name != 'pull_request'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build-and-push.outputs.digest }}
+          SCANNED_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-and-push.outputs.digest }}
+        run: |
+          tags=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then tags+=("$tag"); fi
+          done <<< "$TAGS"
+
+          tag_arguments=()
+          for tag in "${tags[@]}"; do tag_arguments+=(--tag "$tag"); done
+          docker buildx imagetools create "${tag_arguments[@]}" "$SCANNED_IMAGE"
+
+          for tag in "${tags[@]}"; do
+            tagged_digest="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')"
+            if [ "$tagged_digest" != "$DIGEST" ]; then
+              echo "::error::$tag resolves to $tagged_digest, not the scanned digest $DIGEST"
+              exit 1
+            fi
+          done
+
       - name: Record the published image
         if: github.event_name != 'pull_request'
         env:
@@ -171,16 +210,8 @@ jobs:
         run: |
           {
             echo "### Published image"
-            echo "Digest: \`$DIGEST\`"
+            echo "Digest: \`$DIGEST\` (scanned before it was tagged)"
             echo '```'
             echo "$TAGS"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Scan the published digest
-        if: github.event_name != 'pull_request'
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-and-push.outputs.digest }}
-          exit-code: '0'
-          severity: CRITICAL,HIGH

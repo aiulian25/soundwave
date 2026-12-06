@@ -7,6 +7,7 @@ fully unit-testable without any audio files.
 """
 
 import math
+import random
 
 # --- feature-vector normalization constants -----------------------------------------------
 FEATURE_VECTOR_DIM = 7
@@ -131,6 +132,54 @@ def nearest_by_energy(target, tracks):
         scored.append((abs(_num(energy) - target), track))
     scored.sort(key=lambda item: item[0])
     return [track for _distance, track in scored]
+
+
+# A set of up to this many rows is sampled from all of its keys. Above it, matches are dense
+# enough in key order that reading CANDIDATE_POOL_LIMIT of them skips few other rows.
+EVENLY_SAMPLED_SET_LIMIT = 5000
+
+
+def _candidate_keys(queryset):
+    """The primary keys of `queryset` to pick among.
+
+    A set of up to EVENLY_SAMPLED_SET_LIMIT rows gives all its keys, read in whatever order
+    its filter's index provides. A larger one gives CANDIDATE_POOL_LIMIT keys, read in key
+    order from a random starting point and wrapping round to the lowest key.
+    """
+    from django.db.models import Max, Min
+
+    keys = queryset.order_by().values_list('pk', flat=True)
+    first_keys = list(keys[:EVENLY_SAMPLED_SET_LIMIT + 1])
+    if len(first_keys) <= EVENLY_SAMPLED_SET_LIMIT:
+        return first_keys
+
+    bounds = queryset.aggregate(lowest=Min('pk'), highest=Max('pk'))
+    starting_key = random.randint(bounds['lowest'], bounds['highest'])
+    keys_in_order = keys.order_by('pk')
+    pool = list(keys_in_order.filter(pk__gte=starting_key)[:CANDIDATE_POOL_LIMIT])
+    if len(pool) < CANDIDATE_POOL_LIMIT:
+        pool += keys_in_order.filter(pk__lt=starting_key)[:CANDIDATE_POOL_LIMIT - len(pool)]
+    return pool
+
+
+def random_sample(queryset, count):
+    """Up to `count` different rows of `queryset`, picked at random without ordering all of it.
+
+    The picks are made among a bounded pool of candidate keys. A set of up to
+    EVENLY_SAMPLED_SET_LIMIT rows is sampled evenly. A larger one slightly favours rows that
+    follow gaps in the keys, which is a fair price for not ranking the whole library on
+    every request.
+    """
+    pool = _candidate_keys(queryset)
+    picked_keys = random.sample(pool, min(count, len(pool)))
+    picked = list(queryset.model._default_manager.filter(pk__in=picked_keys))
+    random.shuffle(picked)
+    return picked
+
+
+def random_row(queryset):
+    """One row of `queryset` picked at random, or None when it is empty."""
+    return next(iter(random_sample(queryset, 1)), None)
 
 
 def high_skip_youtube_ids(user, min_skips=HIGH_SKIP_THRESHOLD):

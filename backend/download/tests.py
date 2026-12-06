@@ -15,10 +15,13 @@ from contextlib import contextmanager
 from datetime import timedelta
 from unittest import mock, skipUnless
 
+import yt_dlp
+
 from django.db import DatabaseError, IntegrityError, OperationalError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
+from kombu.exceptions import OperationalError as BrokerError
 from rest_framework.test import APIClient
 
 from audio.storage_service import absolute_media_path
@@ -30,9 +33,11 @@ from task.tasks import (
     download_audio_task,
     download_playlist_task,
     reset_stuck_downloads,
+    resume_pending_downloads,
     retry_failed_downloads,
 )
 from user.models import Account
+from common.ytdlp_session import INTERNAL_ADDRESS_MESSAGE
 from download.claims import canonical_download_url, claim_download, keep_claim_alive, renew_claim
 from download.cookie_health import (
     COOKIES_FILE_ACCESS_MARKER,
@@ -44,6 +49,8 @@ from download.cookie_health import (
     cookie_health,
 )
 from download.models import DownloadQueue
+from download.serializers import MAX_URLS_PER_REQUEST
+from download.views import ACTIVITY_FEED_LIMIT
 
 
 def _queue(owner, url, status='pending', **extra):
@@ -120,6 +127,121 @@ class RetryTests(TestCase):
         fake_delay.assert_not_called()
         item.refresh_from_db()
         self.assertEqual(item.status, 'failed')  # unchanged
+
+
+class LostDispatchRecoveryTests(TestCase):
+    """AUD-08: a download someone asked to start is started later if its dispatch was lost."""
+
+    RETRY_URL = '/api/download/retry/'
+    LINKS = [f'https://www.youtube.com/watch?v=LOST_YT_{number:04d}' for number in range(3)]
+    # The sweep leaves a row alone until its last attempt started more than ten minutes ago.
+    PAST_THE_SWEEPS_WAIT = timedelta(minutes=11)
+
+    def setUp(self):
+        self.alice = Account.objects.create_user('alice_lost', 'alice_lost@test.local', 'Alicepw_2026!')
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.alice)
+        self.client.raise_request_exception = False
+
+    def failed_row(self, url, **extra):
+        """A row queued without auto-start that failed some time ago."""
+        started = timezone.now() - timedelta(hours=1)
+        return _queue(self.alice, url, status='failed', auto_start=False, started_date=started, **extra)
+
+    def post_while_the_broker_is_down(self, path, body, working_dispatches=0):
+        outcomes = [None] * working_dispatches + [BrokerError('synthetic broker outage')]
+        with mock.patch('task.tasks.download_audio_task.delay', side_effect=outcomes), \
+                mock.patch('download.serializers.check_public_http_url', return_value=(True, None)):
+            return self.client.post(path, body, format='json')
+
+    def resumed_ids(self, sweep_runs_at=None):
+        """The rows the periodic sweep starts once the broker is back."""
+        with mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                mock.patch('django.utils.timezone.now', return_value=sweep_runs_at or timezone.now()):
+            resume_pending_downloads()
+        return sorted(call.args[0] for call in delay.call_args_list)
+
+    def statuses(self):
+        return dict(DownloadQueue.objects.filter(owner=self.alice).values_list('id', 'status'))
+
+    def test_a_retry_whose_dispatch_is_lost_is_started_by_the_sweep(self):
+        row = self.failed_row(self.LINKS[0])
+
+        response = self.post_while_the_broker_is_down(self.RETRY_URL, {'id': row.id})
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(self.statuses(), {row.id: 'pending'})
+        self.assertEqual(self.resumed_ids(), [row.id])
+
+    def test_a_bulk_retry_cut_short_leaves_every_row_startable_or_retryable(self):
+        rows = [self.failed_row(link) for link in self.LINKS]
+
+        response = self.post_while_the_broker_is_down(self.RETRY_URL, {}, working_dispatches=1)
+
+        self.assertEqual(response.status_code, 500)
+        statuses = self.statuses()
+        made_pending = sorted(row.id for row in rows if statuses[row.id] == 'pending')
+        self.assertEqual(len(made_pending), 2)
+        self.assertEqual(self.resumed_ids(), made_pending)
+        self.assertEqual(sorted(statuses.values()), ['failed', 'pending', 'pending'])
+
+    def test_a_retry_lost_right_after_the_failure_is_started_once_the_sweeps_wait_is_over(self):
+        row = _queue(self.alice, self.LINKS[0], status='failed', auto_start=False, started_date=timezone.now())
+
+        self.post_while_the_broker_is_down(self.RETRY_URL, {'id': row.id})
+
+        self.assertEqual(self.resumed_ids(), [])
+        self.assertEqual(self.resumed_ids(sweep_runs_at=timezone.now() + self.PAST_THE_SWEEPS_WAIT), [row.id])
+
+    def test_rows_a_cut_short_bulk_retry_left_failed_are_retried_once_the_broker_is_back(self):
+        rows = [self.failed_row(link) for link in self.LINKS]
+        self.post_while_the_broker_is_down(self.RETRY_URL, {}, working_dispatches=1)
+        started_by_the_sweep = self.resumed_ids()
+
+        with mock.patch('task.tasks.download_audio_task.delay') as delay:
+            response = self.client.post(self.RETRY_URL, {}, format='json')
+
+        retried = [call.args[0] for call in delay.call_args_list]
+        self.assertEqual(response.json()['count'], 1)
+        self.assertEqual(sorted(started_by_the_sweep + retried), sorted(row.id for row in rows))
+        self.assertEqual(set(self.statuses().values()), {'pending'})
+
+    def test_a_link_added_again_whose_dispatch_is_lost_is_started_by_the_sweep(self):
+        row = self.failed_row(self.LINKS[0])
+
+        response = self.post_while_the_broker_is_down('/api/download/', {'urls': [self.LINKS[0]], 'auto_start': True})
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(self.resumed_ids(), [row.id])
+
+    def test_a_track_download_whose_dispatch_is_lost_is_started_by_the_sweep(self):
+        youtube_id = 'LOST_YT_0000'
+        Audio.objects.create(
+            owner=self.alice, youtube_id=youtube_id, title='T', channel_id='UC', channel_name='C', duration=1,
+            file_path='', file_size=0, published_date=timezone.now(),
+        )
+        row = self.failed_row(self.LINKS[0], youtube_id=youtube_id)
+
+        response = self.post_while_the_broker_is_down(f'/api/audio/{youtube_id}/', {'action': 'download'})
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(self.resumed_ids(), [row.id])
+
+    def test_a_successful_retry_keeps_its_response_and_resets_the_retry_budget(self):
+        row = self.failed_row(self.LINKS[0], error_message='boom', retry_count=2)
+
+        with mock.patch('task.tasks.download_audio_task.delay') as delay:
+            response = self.client.post(self.RETRY_URL, {'id': row.id}, format='json')
+
+        self.assertEqual(response.json(), {'detail': 'Download queued for retry', 'id': row.id})
+        delay.assert_called_once_with(row.id)
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.retry_count, row.error_message), ('pending', 0, 'Manual retry: boom'))
+
+    def test_a_row_queued_without_auto_start_and_never_retried_is_not_started(self):
+        _queue(self.alice, self.LINKS[0], status='pending', auto_start=False)
+
+        self.assertEqual(self.resumed_ids(), [])
 
 
 class IgnoreTests(TestCase):
@@ -247,6 +369,215 @@ class ClearQueueTests(TestCase):
 WATCH_URL = 'https://www.youtube.com/watch?v=CLAIM_YT_001'
 YOUTUBE_ID = 'CLAIM_YT_001'
 RELATIVE_FILE_PATH = 'Channel/Claimed-CLAIM_YT_001.wav'
+
+
+ROWS_PAST_ONE_PAGE = ACTIVITY_FEED_LIMIT + 1
+QUEUE_LIMIT_FOR_TESTS = 3
+QUEUE_LIMIT_PAST_ONE_PAGE = ACTIVITY_FEED_LIMIT + 50
+
+
+def _queue_many(owner, count, status='pending'):
+    DownloadQueue.objects.bulk_create(
+        DownloadQueue(owner=owner, url=f'https://www.youtube.com/watch?v={status}{number}', status=status)
+        for number in range(count)
+    )
+
+
+class QueueListLimitTests(TestCase):
+    """AUD-04: no filter returns more than one page, and each response says how to continue."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.alice = Account.objects.create_user('alice_page', 'alice_page@test.local', 'Alicepw_2026!')
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.alice)
+
+    def page(self, **params):
+        return self.client.get('/api/download/', params).json()
+
+    def test_the_default_list_is_capped_and_can_be_continued(self):
+        _queue_many(self.alice, ROWS_PAST_ONE_PAGE)
+
+        first = self.page()
+        second = self.page(offset=first['next_offset'])
+
+        self.assertEqual(len(first['data']), ACTIVITY_FEED_LIMIT)
+        self.assertEqual(first['next_offset'], ACTIVITY_FEED_LIMIT)
+        self.assertEqual(len(second['data']), 1)
+        self.assertIsNone(second['next_offset'])
+        seen_ids = {row['id'] for row in first['data'] + second['data']}
+        self.assertEqual(len(seen_ids), ROWS_PAST_ONE_PAGE)
+
+    def test_every_filter_is_capped(self):
+        seeded_status_by_filter = {'failed': 'failed', 'completed': 'completed', 'ignored': 'ignored', 'all': 'failed'}
+        for status_filter, seeded_status in seeded_status_by_filter.items():
+            with self.subTest(status_filter):
+                DownloadQueue.objects.all().delete()
+                _queue_many(self.alice, ROWS_PAST_ONE_PAGE, status=seeded_status)
+
+                listed = self.page(filter=status_filter)
+
+                self.assertEqual(len(listed['data']), ACTIVITY_FEED_LIMIT)
+                self.assertEqual(listed['next_offset'], ACTIVITY_FEED_LIMIT)
+
+    def test_a_list_that_fits_one_page_has_nothing_to_continue(self):
+        _queue_many(self.alice, 2)
+
+        listed = self.page()
+
+        self.assertEqual(len(listed['data']), 2)
+        self.assertIsNone(listed['next_offset'])
+
+    def test_an_invalid_offset_is_refused(self):
+        for offset in ('-1', 'later'):
+            with self.subTest(offset):
+                response = self.client.get('/api/download/', {'offset': offset})
+                self.assertEqual(response.status_code, 400)
+
+
+@override_settings(MAX_UNFINISHED_DOWNLOADS_PER_USER=QUEUE_LIMIT_FOR_TESTS)
+class QueueRowLimitTests(TestCase):
+    """AUD-04: one account cannot add links without end."""
+
+    NEW_LINKS = [f'https://www.youtube.com/watch?v=NEW_YT_{number:04d}' for number in range(QUEUE_LIMIT_FOR_TESTS)]
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.alice = Account.objects.create_user('alice_cap', 'alice_cap@test.local', 'Alicepw_2026!')
+        cls.bob = Account.objects.create_user('bob_cap', 'bob_cap@test.local', 'Bobpw_2026!')
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.alice)
+
+    def add(self, urls):
+        with mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                mock.patch('download.serializers.check_public_http_url', return_value=(True, None)):
+            response = self.client.post('/api/download/', {'urls': urls, 'auto_start': True}, format='json')
+        return response, delay
+
+    def queued_count(self):
+        return DownloadQueue.objects.filter(owner=self.alice).count()
+
+    def test_a_request_that_would_overflow_queues_and_starts_nothing(self):
+        _queue_many(self.alice, QUEUE_LIMIT_FOR_TESTS - 1)
+
+        response, delay = self.add(self.NEW_LINKS[:2])
+
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertIn('queue is full', response.json()['detail'])
+        self.assertEqual(self.queued_count(), QUEUE_LIMIT_FOR_TESTS - 1)
+        delay.assert_not_called()
+
+    def test_a_request_that_exactly_fits_is_queued_and_started(self):
+        _queue_many(self.alice, QUEUE_LIMIT_FOR_TESTS - 1)
+
+        response, delay = self.add(self.NEW_LINKS[:1])
+
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(self.queued_count(), QUEUE_LIMIT_FOR_TESTS)
+        delay.assert_called_once()
+
+    def test_failed_and_dismissed_rows_count_towards_the_limit(self):
+        for status in ('pending', 'failed', 'ignored'):
+            _queue_many(self.alice, 1, status=status)
+
+        response, _delay = self.add(self.NEW_LINKS[:1])
+
+        self.assertEqual(response.status_code, 403, response.content)
+
+    def test_completed_rows_do_not_count(self):
+        _queue_many(self.alice, QUEUE_LIMIT_FOR_TESTS, status='completed')
+
+        response, _delay = self.add(self.NEW_LINKS)
+
+        self.assertEqual(response.status_code, 201, response.content)
+
+    def test_a_link_already_queued_can_be_added_again_at_the_limit(self):
+        _queue_many(self.alice, QUEUE_LIMIT_FOR_TESTS - 1)
+        _queue(self.alice, self.NEW_LINKS[0], status='failed')
+
+        response, delay = self.add(self.NEW_LINKS[:1])
+
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(self.queued_count(), QUEUE_LIMIT_FOR_TESTS)
+        delay.assert_called_once()
+
+    def test_spellings_of_one_video_count_as_one_new_row(self):
+        _queue_many(self.alice, QUEUE_LIMIT_FOR_TESTS - 1)
+        spellings = ['https://www.youtube.com/watch?v=SAME_YT_001', 'https://youtu.be/SAME_YT_001']
+
+        response, _delay = self.add(spellings)
+
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(self.queued_count(), QUEUE_LIMIT_FOR_TESTS)
+
+    def test_another_accounts_rows_do_not_count(self):
+        _queue_many(self.bob, QUEUE_LIMIT_FOR_TESTS)
+
+        response, _delay = self.add(self.NEW_LINKS)
+
+        self.assertEqual(response.status_code, 201, response.content)
+
+    def test_an_account_without_a_storage_limit_is_not_limited(self):
+        Account.objects.filter(pk=self.alice.pk).update(is_admin=True)
+        _queue_many(self.alice, QUEUE_LIMIT_FOR_TESTS)
+
+        response, _delay = self.add(self.NEW_LINKS[:1])
+
+        self.assertEqual(response.status_code, 201, response.content)
+
+
+@override_settings(MAX_UNFINISHED_DOWNLOADS_PER_USER=QUEUE_LIMIT_PAST_ONE_PAGE)
+class QueueBoundsScenarioTests(TestCase):
+    """Audit regression test 8: one account fills its queue past a page, through the API."""
+
+    LINKS = [f'https://www.youtube.com/watch?v=BOUND{number:06d}' for number in range(QUEUE_LIMIT_PAST_ONE_PAGE)]
+    ONE_LINK_MORE = 'https://www.youtube.com/watch?v=BOUND_EXTRA'
+
+    def setUp(self):
+        self.alice = Account.objects.create_user('alice_bounds', 'alice_bounds@test.local', 'Alicepw_2026!')
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.alice)
+        for start in range(0, len(self.LINKS), MAX_URLS_PER_REQUEST):
+            response, _delay = self.add(self.LINKS[start:start + MAX_URLS_PER_REQUEST])
+            self.assertEqual(response.status_code, 201, response.content)
+
+    def add(self, urls):
+        with mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                mock.patch('download.serializers.check_public_http_url', return_value=(True, None)):
+            response = self.client.post('/api/download/', {'urls': urls, 'auto_start': True}, format='json')
+        return response, delay
+
+    def page(self, **params):
+        return self.client.get('/api/download/', params).json()
+
+    def queued_links(self):
+        return list(DownloadQueue.objects.filter(owner=self.alice).order_by('id').values_list('url', flat=True))
+
+    def test_the_default_list_comes_in_pages_that_continue_in_queue_order(self):
+        first = self.page()
+        second = self.page(offset=first['next_offset'])
+
+        self.assertEqual(len(first['data']), ACTIVITY_FEED_LIMIT)
+        self.assertEqual(first['next_offset'], ACTIVITY_FEED_LIMIT)
+        self.assertIsNone(second['next_offset'])
+        self.assertEqual([row['url'] for row in first['data'] + second['data']], self.LINKS)
+
+    def test_links_past_the_limit_are_refused_and_queue_and_start_nothing(self):
+        requests_past_the_limit = {
+            'one new link': [self.ONE_LINK_MORE],
+            'a new link beside one already queued': [self.LINKS[0], self.ONE_LINK_MORE],
+        }
+        for description, urls in requests_past_the_limit.items():
+            with self.subTest(description):
+                response, delay = self.add(urls)
+
+                self.assertEqual(response.status_code, 403, response.content)
+                self.assertEqual(self.queued_links(), self.LINKS)
+                delay.assert_not_called()
 
 
 class FakeYoutubeDL:
@@ -377,6 +708,18 @@ class DownloadClaimTests(WorkerTestMixin, TestCase):
         row.refresh_from_db()
         self.assertEqual(row.status, 'failed')
         self.assertIn('synthetic failure', row.error_message)
+        self.assertIsNone(row.claim_token)
+
+    def test_a_connection_refused_as_internal_is_recorded_as_a_blocked_url_and_not_raised(self):
+        row = self.queue_row(self.owner)
+        FakeYoutubeDL.fail_with = yt_dlp.utils.DownloadError(
+            f'ERROR: [Mediasite] abc: Unable to download webpage: {INTERNAL_ADDRESS_MESSAGE}'
+        )
+
+        download_audio_task(row.pk)
+
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.error_message), ('failed', f'[blocked_url] {INTERNAL_ADDRESS_MESSAGE}'))
         self.assertIsNone(row.claim_token)
 
     def test_failure_after_losing_the_claim_overwrites_nothing(self):

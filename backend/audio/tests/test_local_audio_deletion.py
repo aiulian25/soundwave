@@ -1,4 +1,6 @@
-"""AUD-02: an uploaded file's bytes are removed only after its database delete commits.
+"""Uploaded files are removed only after the database change that orphans them commits.
+
+Covers local tracks and their cover art, and local playlist covers.
 
 Run: python manage.py test audio.tests.test_local_audio_deletion --settings=config.settings_test
 """
@@ -14,7 +16,8 @@ from django.db.models.query import QuerySet
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
-from audio.models_local import LocalAudio
+from audio.models_local import LocalAudio, LocalAudioPlaylist
+from audio.tests.test_local_storage_quota import LARGE_COVER, SMALL_COVER
 from audio.views_local import BYTES_PER_GB
 from user.models import Account
 
@@ -123,6 +126,93 @@ class LocalAudioDeleteTests(LocalAudioDeletionTestCase):
         self.assertNotIn(str(self.media_root), ' '.join(logged.output))
 
 
+class CoverCleanupTests(LocalAudioDeletionTestCase):
+    """A cover file goes with its playlist, and when another cover replaces it."""
+
+    def setUp(self):
+        super().setUp()
+        self.playlist = LocalAudioPlaylist.objects.create(
+            owner=self.owner, title='Mix', cover_image=SimpleUploadedFile('mix.png', SMALL_COVER),
+        )
+        self.playlist_pk = self.playlist.pk
+        self.playlist_url = f'/api/audio/local-playlists/{self.playlist_pk}/'
+        self.playlist_cover = Path(self.playlist.cover_image.path)
+
+    def current_playlist_cover(self):
+        return Path(LocalAudioPlaylist.objects.get(pk=self.playlist_pk).cover_image.path)
+
+    def replace_playlist_cover(self, name='new.png'):
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.client.patch(
+                self.playlist_url, {'cover_image': SimpleUploadedFile(name, LARGE_COVER)}, format='multipart',
+            )
+
+    def test_deleting_a_playlist_removes_its_cover(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.delete(self.playlist_url)
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(self.playlist_cover.exists())
+
+    def test_a_rolled_back_playlist_delete_keeps_its_cover(self):
+        class Abort(Exception):
+            pass
+
+        with self.captureOnCommitCallbacks(execute=True):
+            with self.assertRaises(Abort), transaction.atomic():
+                self.playlist.delete()
+                raise Abort
+
+        self.assertTrue(LocalAudioPlaylist.objects.filter(pk=self.playlist_pk).exists())
+        self.assertTrue(self.playlist_cover.exists())
+
+    def test_replacing_a_playlist_cover_removes_the_old_file(self):
+        response = self.replace_playlist_cover()
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(self.playlist_cover.exists())
+        self.assertEqual(self.current_playlist_cover().read_bytes(), LARGE_COVER)
+
+    def test_clearing_a_playlist_cover_removes_the_file(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.patch(self.playlist_url, {'cover_image': None}, format='json')
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(LocalAudioPlaylist.objects.get(pk=self.playlist_pk).cover_image)
+        self.assertFalse(self.playlist_cover.exists())
+
+    def test_a_refused_replacement_keeps_the_old_cover_and_stores_nothing(self):
+        Account.objects.filter(pk=self.owner.pk).update(storage_quota_gb=0)
+
+        response = self.replace_playlist_cover()
+
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertEqual(self.current_playlist_cover(), self.playlist_cover)
+        self.assertEqual(list(self.playlist_cover.parent.iterdir()), [self.playlist_cover])
+
+    def test_a_new_cover_given_a_missing_covers_name_is_kept(self):
+        self.playlist_cover.unlink()
+
+        response = self.replace_playlist_cover(name=self.playlist_cover.name)
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self.current_playlist_cover(), self.playlist_cover)
+        self.assertEqual(self.playlist_cover.read_bytes(), LARGE_COVER)
+
+    def test_replacing_a_tracks_cover_removes_the_old_file(self):
+        old_cover = Path(self.upload.cover_art.path)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.patch(
+                f'/api/audio/local-audio/{self.upload_pk}/',
+                {'cover_art': SimpleUploadedFile('new.png', LARGE_COVER)}, format='multipart',
+            )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(old_cover.exists())
+        self.assertEqual(Path(LocalAudio.objects.get(pk=self.upload_pk).cover_art.path).read_bytes(), LARGE_COVER)
+
+
 class AccountDeletionTests(LocalAudioDeletionTestCase):
     def setUp(self):
         super().setUp()
@@ -142,6 +232,30 @@ class AccountDeletionTests(LocalAudioDeletionTestCase):
         self.assertEqual(self.files_on_disk(), [False, False])
         self.assertEqual(response.json()['files_deleted'], 2)
 
+    def test_deleting_the_account_removes_its_playlist_covers(self):
+        playlist = LocalAudioPlaylist.objects.create(
+            owner=self.owner, title='Mix', cover_image=SimpleUploadedFile('mix.png', SMALL_COVER),
+        )
+        playlist_cover = Path(playlist.cover_image.path)
+
+        response = self.delete_account()
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(playlist_cover.exists())
+
+    def test_deleting_the_account_removes_its_uploaded_avatar(self):
+        avatar_dir = self.media_root / 'avatars'
+        avatar_dir.mkdir()
+        avatar_file = avatar_dir / 'local_del_avatar.png'
+        avatar_file.write_bytes(COVER_BYTES)
+        Account.objects.filter(pk=self.owner.pk).update(avatar=f'avatars/{avatar_file.name}')
+
+        with mock.patch('user.views_admin.AVATAR_DIR', avatar_dir):
+            response = self.delete_account()
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(avatar_file.exists())
+
     def test_a_failed_account_deletion_keeps_every_upload(self):
         with mock.patch.object(Account, 'delete', side_effect=DatabaseError('synthetic')):
             response = self.delete_account()
@@ -150,3 +264,70 @@ class AccountDeletionTests(LocalAudioDeletionTestCase):
         self.assertTrue(Account.objects.filter(pk=self.owner.pk).exists())
         self.assertTrue(self.upload_exists())
         self.assertEqual(self.files_on_disk(), [True, True])
+
+
+class PlaylistCoverLifecycleTests(LocalAudioDeletionTestCase):
+    """The audit's designed test 3: a playlist's cover outlives nothing but its own committed delete."""
+
+    def setUp(self):
+        super().setUp()
+        created = self.client.post(
+            '/api/audio/local-playlists/',
+            {'title': 'Mix', 'cover_image': SimpleUploadedFile('mix.png', SMALL_COVER, content_type='image/png')},
+            format='multipart',
+        )
+        self.assertEqual(created.status_code, 201, created.content)
+        self.playlist = LocalAudioPlaylist.objects.get(pk=created.json()['id'])
+        self.playlist_pk = self.playlist.pk
+        self.stored_cover = Path(self.playlist.cover_image.path)
+        self.assertEqual(self.stored_cover.read_bytes(), SMALL_COVER)
+        admin = Account.objects.create_superuser('cover_admin', 'cover_admin@test.local', 'Adminpw_2026!')
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(admin)
+        self.admin_client.raise_request_exception = False
+
+    def playlist_exists(self):
+        return LocalAudioPlaylist.objects.filter(pk=self.playlist_pk).exists()
+
+    def delete_account(self):
+        return self.admin_client.delete(f'/api/user/admin/users/{self.owner.pk}/')
+
+    def test_the_cover_is_removed_only_once_the_row_delete_has_committed(self):
+        with self.captureOnCommitCallbacks() as waiting_for_the_commit:
+            response = self.client.delete(f'/api/audio/local-playlists/{self.playlist_pk}/')
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(self.playlist_exists())
+        self.assertTrue(self.stored_cover.exists(), 'the file went before the delete had committed')
+
+        for run_after_commit in waiting_for_the_commit:
+            run_after_commit()
+
+        self.assertFalse(self.stored_cover.exists())
+
+    def test_a_delete_that_rolls_back_keeps_the_playlist_and_its_cover(self):
+        class RolledBack(Exception):
+            pass
+
+        with self.captureOnCommitCallbacks(execute=True):
+            with self.assertRaises(RolledBack), transaction.atomic():
+                self.playlist.delete()
+                raise RolledBack
+
+        self.assertTrue(self.playlist_exists())
+        self.assertEqual(self.stored_cover.read_bytes(), SMALL_COVER)
+
+    def test_deleting_the_owners_account_removes_the_cover(self):
+        response = self.delete_account()
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(self.playlist_exists())
+        self.assertFalse(self.stored_cover.exists())
+
+    def test_an_account_deletion_that_fails_keeps_the_playlist_and_its_cover(self):
+        with mock.patch.object(Account, 'delete', side_effect=DatabaseError('synthetic')):
+            response = self.delete_account()
+
+        self.assertEqual(response.status_code, 500)
+        self.assertTrue(self.playlist_exists())
+        self.assertEqual(self.stored_cover.read_bytes(), SMALL_COVER)

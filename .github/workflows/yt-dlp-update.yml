@@ -1,9 +1,10 @@
 name: Update yt-dlp
 
-# yt-dlp is the YouTube extraction engine (CNT-02, pinned in backend/requirements.txt).
+# yt-dlp is the YouTube extraction engine (CNT-02, pinned in backend/requirements.in and,
+# with everything it pulls in, in the generated lock backend/requirements.txt).
 # YouTube changes break extraction between releases, so Dependabot's weekly cadence is too
 # slow. This checks PyPI daily and, when a newer yt-dlp ships, opens a PR that bumps the
-# pin and arms auto-merge. Branch protection (e2e image build + Trivy CVE gate + BOLA
+# pin, regenerates the lock and arms auto-merge. Branch protection (e2e image build + Trivy CVE gate + BOLA
 # tests) gates it, so it lands only on green — same trust level as any other dep bump.
 # Dependabot ignores yt-dlp so the two don't double up (see .github/dependabot.yml).
 #
@@ -31,7 +32,9 @@ jobs:
     name: Bump yt-dlp to the latest PyPI release
     runs-on: ubuntu-latest
     env:
-      REQ_FILE: backend/requirements.txt
+      REQ_FILE: backend/requirements.in
+      # Keep equal to the version named in backend/requirements.in.
+      PIP_TOOLS_VERSION: '7.7.0'
       GH_TOKEN: ${{ secrets.soundwave || secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -39,6 +42,12 @@ jobs:
           # PAT (if set) so the branch push triggers the pull_request checks that
           # branch protection requires; falls back to GITHUB_TOKEN (PR opens, no CI).
           token: ${{ secrets.soundwave || secrets.GITHUB_TOKEN }}
+
+      # The lock is generated for the Python the image runs.
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version-file: backend/.python-version
 
       - name: Check PyPI and open a bump PR when newer
         run: |
@@ -79,6 +88,10 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git checkout -b "$branch"
             sed -i -E "s/^(yt-dlp(\[[^]]*\])?)==.*/\1==${latest}/" "$REQ_FILE"
+            # The image installs only from the lock, with hashes, so the pin alone would change
+            # nothing. Regenerating moves yt-dlp and what it requires; every other pin stays.
+            python -m pip install --quiet --disable-pip-version-check "pip-tools==${PIP_TOOLS_VERSION}"
+            (cd backend && pip-compile --quiet --allow-unsafe --generate-hashes --output-file=requirements.txt --strip-extras requirements.in)
             git commit -am "deps(backend): bump yt-dlp ${current} -> ${latest}"
             git push origin "$branch"
           fi
@@ -90,7 +103,7 @@ jobs:
           From ${current} to ${latest}.
           Release notes: https://github.com/yt-dlp/yt-dlp/releases/tag/${latest}
 
-          CI here verifies the image builds and the pin carries no known CVEs (Trivy); it does NOT exercise a real YouTube download. Smoke-test if downloads are critical before relying on auto-merge."
+          The lock (backend/requirements.txt) was regenerated with the pin. CI here verifies the image builds and the pin carries no known CVEs (Trivy); it does NOT exercise a real YouTube download. Smoke-test if downloads are critical before relying on auto-merge."
 
           gh pr merge "$branch" --auto --squash \
             || echo "Could not arm auto-merge (needs the soundwave secret so CI runs). PR left open for manual merge."

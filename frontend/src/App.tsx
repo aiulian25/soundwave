@@ -46,7 +46,7 @@ import BottomNav, { BOTTOM_NAV_OFFSET } from './components/BottomNav';
 import ConfirmDialog from './components/ConfirmDialog';
 import { audioCache } from './utils/audioCache';
 import { useTranslation } from 'react-i18next';
-import { claimBrowserData, clearAccountData, watchDataOwner } from './utils/accountData';
+import { claimBrowserData, clearAccountData, clearAccountDataForSignIn, watchDataOwner } from './utils/accountData';
 import { flushListeningEvents } from './utils/listeningOutbox';
 import { audioAPI, playbackSyncAPI, userAPI, ensureCsrfCookie, setAuthEventsEnabled } from './api/client';
 import type { Audio } from './types';
@@ -221,8 +221,9 @@ function App() {
 
   const handleLoginSuccess = async (passwordChangeRequired = false, loggedInAccountId?: number) => {
     // Before anything renders: the previous account's data must not be readable by this one.
+    // Either call throws BrowserDataNotCleared, which leaves this account signed out here.
     if (loggedInAccountId === undefined) {
-      await clearAccountData();
+      await clearAccountDataForSignIn();
     } else {
       await claimBrowserData(loggedInAccountId);
       setAccountId(loggedInAccountId);

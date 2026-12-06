@@ -40,7 +40,8 @@
       "accountLocked": "Cont blocat temporar",
       "invalidCredentials": "Credențiale invalide",
       "invalidCredentialsOrCode": "Credențiale sau cod de verificare invalide",
-      "passkeyFailed": "Această cheie de acces nu te-a putut conecta"
+      "passkeyFailed": "Această cheie de acces nu te-a putut conecta",
+      "browserDataNotCleared": "Datele contului anterior nu au putut fi șterse din acest browser. Încearcă din nou sau șterge datele acestui site din setările browserului."
     },
     "passkeyButton": "Conectează-te cu o cheie de acces"
   },

@@ -1,0 +1,45 @@
+# The packages this project asks for, with the ranges it accepts. requirements.txt is generated
+# from this file: it pins every package, indirect ones included, to one version with hashes,
+# and the image and CI install only from it.
+#
+# After changing this file, regenerate the lock from this directory with Python 3.11:
+#
+#   pip install pip-tools==7.7.0
+#   pip-compile --allow-unsafe --generate-hashes --output-file=requirements.txt --strip-extras requirements.in
+#
+# That keeps every other pin where it is. Add --upgrade-package <name> to move one package.
+Django>=5.2,<5.3
+djangorestframework>=3.18.3
+django-cors-headers>=4.7.0
+celery>=5.3.0
+redis>=4.5.0
+# Pinned deliberately (CNT-02). The daily .github/workflows/yt-dlp-update.yml opens a bump
+# PR when a newer release ships; the CI trivy/grype gate flags known-vulnerable pins. Do
+# not rely on runtime auto-update. (Dependabot ignores yt-dlp — see .github/dependabot.yml.)
+# The [default] extra installs yt-dlp-ejs, YouTube's challenge solver, at the exact version
+# yt-dlp pins for itself — so a yt-dlp bump moves the solver with it. It needs a JS runtime;
+# the image ships Deno (see Dockerfile). Keep the extra when bumping.
+yt-dlp[default]==2026.12.6
+Pillow>=12.3.0
+python-dateutil>=2.8.2
+pytz>=2023.3
+drf-spectacular>=0.29.0
+django-celery-beat>=2.8.0
+requests>=2.34.2
+pyotp>=2.9.0
+webauthn>=3.0.1,<4
+qrcode>=7.4.0
+reportlab>=4.0.0
+cryptography>=42.0.0
+mutagen>=1.48.1
+pylast>=5.2.0
+whitenoise>=6.12.0
+gunicorn>=22.0.0
+psycopg[binary]>=3.3.6
+# F16 sonic analysis. Pulls numpy/scipy/soundfile/numba/llvmlite transitively and adds
+# ~a few hundred MB to the image. Imported lazily in extract_features_task so non-feature
+# code, the Celery worker, and CI tests all load without it. numpy pinned <2.0 for the
+# numba/llvmlite ABI. Needs libsndfile1 (installed in the Dockerfile runtime stage).
+librosa>=0.10.2
+numpy>=1.26,<2.0
+scipy>=1.11

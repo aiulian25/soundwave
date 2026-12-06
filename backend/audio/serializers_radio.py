@@ -89,13 +89,27 @@ class StartRadioSerializer(serializers.Serializer):
         return data
 
 
-class RadioFeedbackSerializer(serializers.Serializer):
-    """Serializer for track feedback during radio playback"""
-    
-    youtube_id = serializers.CharField(max_length=50)
-    feedback_type = serializers.ChoiceField(choices=RadioTrackFeedback.FEEDBACK_CHOICES)
-    listen_duration = serializers.IntegerField(min_value=0, default=0)
-    track_duration = serializers.IntegerField(min_value=0, default=0)
+SKIPPED_FEEDBACK = 'skipped'
+POSITIVE_FEEDBACK_TYPES = [
+    feedback_type for feedback_type, _label in RadioTrackFeedback.FEEDBACK_CHOICES if feedback_type != SKIPPED_FEEDBACK
+]
+DEFAULT_POSITIVE_FEEDBACK = 'played'
+# The durations are stored in 32-bit integer columns.
+LARGEST_STORED_SECONDS = 2 ** 31 - 1
+
+
+class RadioSkipSerializer(serializers.Serializer):
+    """Which track was skipped, and how far into it."""
+
+    youtube_id = serializers.CharField(max_length=RadioTrackFeedback._meta.get_field('youtube_id').max_length)
+    listen_duration = serializers.IntegerField(min_value=0, max_value=LARGEST_STORED_SECONDS, default=0)
+    track_duration = serializers.IntegerField(min_value=0, max_value=LARGEST_STORED_SECONDS, default=0)
+
+
+class RadioLikeSerializer(RadioSkipSerializer):
+    """Positive feedback only: a skip is reported to its own endpoint, which learns the opposite."""
+
+    feedback_type = serializers.ChoiceField(choices=POSITIVE_FEEDBACK_TYPES, default=DEFAULT_POSITIVE_FEEDBACK)
 
 
 class RadioNextTrackResponseSerializer(serializers.Serializer):

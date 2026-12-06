@@ -40,7 +40,8 @@
       "accountLocked": "Account temporarily locked",
       "invalidCredentials": "Invalid credentials",
       "invalidCredentialsOrCode": "Invalid credentials or verification code",
-      "passkeyFailed": "That passkey could not sign you in"
+      "passkeyFailed": "That passkey could not sign you in",
+      "browserDataNotCleared": "The previous account's data could not be removed from this browser. Try again, or clear this site's data in your browser settings."
     },
     "passkeyButton": "Sign in with a passkey"
   },

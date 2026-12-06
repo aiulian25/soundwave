@@ -11,7 +11,8 @@ from contextlib import contextmanager
 from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
-from django.db import DatabaseError, connection
+from django.conf import settings
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -98,12 +99,29 @@ def expired_claims():
     )
 
 
+def _make_pending_to_start(queue_item, changed_fields=()):
+    """Pending, and marked as wanted.
+
+    Every caller dispatches the download next. `auto_start` is what lets
+    resume_pending_downloads start the row later if that dispatch is lost.
+    """
+    queue_item.status = 'pending'
+    queue_item.auto_start = True
+    queue_item.save(update_fields=['status', 'auto_start', *changed_fields])
+
+
 def requeue_if_failed(queue_item):
     """A failed row needs to be pending again before a new delivery may claim it."""
     if queue_item.status != 'failed':
         return
-    queue_item.status = 'pending'
-    queue_item.save(update_fields=['status'])
+    _make_pending_to_start(queue_item)
+
+
+def requeue_for_manual_retry(queue_item):
+    """The owner asked for this failed download to be tried again, with a fresh retry budget."""
+    queue_item.error_message = f'Manual retry: {queue_item.error_message or ""}'
+    queue_item.retry_count = 0
+    _make_pending_to_start(queue_item, changed_fields=['error_message', 'retry_count'])
 
 
 IN_PROGRESS_STATUSES = ('pending', 'downloading')
@@ -126,12 +144,60 @@ def requeue_for_explicit_request(queue_item):
         return False
     if queue_item.status == 'completed' and _track_is_in_library(queue_item):
         return False
-    queue_item.status = 'pending'
     queue_item.error_message = ''
     queue_item.retry_count = 0
     queue_item.completed_date = None
-    queue_item.save(update_fields=['status', 'error_message', 'retry_count', 'completed_date'])
+    _make_pending_to_start(queue_item, changed_fields=['error_message', 'retry_count', 'completed_date'])
     return True
+
+
+COMPLETED_STATUS = 'completed'
+
+
+class QueueLimitReached(Exception):
+    """The owner already holds as many unfinished queue rows as one account may."""
+
+
+def _refuse_if_queue_would_overflow(account, canonical_urls):
+    # Accounts without a storage limit are the operators; they are not limited here either.
+    if account.has_unlimited_storage:
+        return
+    queued = DownloadQueue.objects.filter(owner=account)
+    already_queued = set(queued.filter(url__in=canonical_urls).values_list('url', flat=True))
+    new_row_count = len(set(canonical_urls) - already_queued)
+    if new_row_count == 0:
+        return
+    # Failed and dismissed rows persist as well, so only completed downloads are left out.
+    unfinished_count = queued.exclude(status=COMPLETED_STATUS).count()
+    limit = settings.MAX_UNFINISHED_DOWNLOADS_PER_USER
+    if unfinished_count + new_row_count > limit:
+        raise QueueLimitReached(
+            f'Your download queue is full ({limit} unfinished downloads). Clear some or let them finish first.'
+        )
+
+
+def queue_requested_downloads(owner, urls, auto_start):
+    """Queue each link once for this owner. Returns `(rows, rows_to_start)`, one row per link given.
+
+    Raises QueueLimitReached, having queued nothing, when the new rows would take the owner
+    past the limit. Starting the returned rows is left to the caller, after this has committed.
+    """
+    canonical_urls = [canonical_download_url(url) for url in urls]
+    rows = []
+    rows_to_start = []
+    with transaction.atomic():
+        # The lock serialises one owner's requests, so concurrent ones cannot overshoot together.
+        account = type(owner).objects.select_for_update().get(pk=owner.pk)
+        _refuse_if_queue_would_overflow(account, canonical_urls)
+        for url in canonical_urls:
+            row, created = DownloadQueue.objects.get_or_create(
+                owner=owner, url=url, defaults={'auto_start': auto_start},
+            )
+            rows.append(row)
+            # Start a new row, or one that is stuck in a state that would never produce the track
+            if auto_start and (created or requeue_for_explicit_request(row)):
+                rows_to_start.append(row)
+    return rows, rows_to_start
 
 
 def keep_deleted_track_away(owner, youtube_id):

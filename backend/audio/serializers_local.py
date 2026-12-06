@@ -1,7 +1,34 @@
 """Serializers for local audio files"""
 
+from django.core.files.images import get_image_dimensions
 from rest_framework import serializers
+
+from audio.artwork_images import MAX_ARTWORK_BYTES, MAX_ARTWORK_PIXELS
+from common.pagination import PAGE_SIZE
 from audio.models_local import LocalAudio, LocalAudioPlaylist, LocalAudioPlaylistItem
+
+BYTES_PER_MB = 1024 * 1024
+COVER_TOO_LARGE_MESSAGE = f'Image too large. Maximum size is {MAX_ARTWORK_BYTES // BYTES_PER_MB} MB.'
+COVER_DIMENSIONS_TOO_LARGE_MESSAGE = 'Image dimensions are too large.'
+COVER_UNREADABLE_MESSAGE = 'Image dimensions could not be read.'
+
+
+def bounded_cover_image(upload):
+    """An uploaded cover held to the byte and pixel limits of artwork kept from elsewhere.
+
+    `None` clears the cover and passes through.
+    """
+    if upload is None:
+        return upload
+    if upload.size > MAX_ARTWORK_BYTES:
+        raise serializers.ValidationError(COVER_TOO_LARGE_MESSAGE)
+
+    width, height = get_image_dimensions(upload)
+    if not width or not height:
+        raise serializers.ValidationError(COVER_UNREADABLE_MESSAGE)
+    if width * height > MAX_ARTWORK_PIXELS:
+        raise serializers.ValidationError(COVER_DIMENSIONS_TOO_LARGE_MESSAGE)
+    return upload
 
 
 class LocalAudioSerializer(serializers.ModelSerializer):
@@ -60,6 +87,9 @@ class LocalAudioSerializer(serializers.ModelSerializer):
             'last_played',
         ]
     
+    def validate_cover_art(self, value):
+        return bounded_cover_image(value)
+
     def get_file_url(self, obj):
         """Get full URL for audio file"""
         request = self.context.get('request')
@@ -104,6 +134,9 @@ class LocalAudioUploadSerializer(serializers.ModelSerializer):
             'notes',
         ]
     
+    def validate_cover_art(self, value):
+        return bounded_cover_image(value)
+
     def validate_file(self, value):
         """Validate uploaded audio file type and size"""
         # Check file extension
@@ -194,9 +227,17 @@ class LocalAudioPlaylistItemSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'added_date']
 
 
+def items_in_order(playlist):
+    """The playlist's items with their tracks, in a total order so pages never overlap."""
+    return playlist.items.select_related('audio').order_by('position', 'id')
+
+
 class LocalAudioPlaylistSerializer(serializers.ModelSerializer):
-    """Serializer for local audio playlists"""
-    items = LocalAudioPlaylistItemSerializer(many=True, read_only=True)
+    """A local playlist with its first page of items; `items_count` says how many there are in all.
+
+    The rest are read a page at a time from the playlist's `items/` endpoint.
+    """
+    items = serializers.SerializerMethodField()
     items_count = serializers.SerializerMethodField()
     cover_image_url = serializers.SerializerMethodField()
     
@@ -215,9 +256,21 @@ class LocalAudioPlaylistSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'created_date', 'modified_date']
     
+    def validate_cover_image(self, value):
+        return bounded_cover_image(value)
+
+    def get_items(self, obj):
+        # The list and detail views load `first_items` for every playlist at once; a playlist
+        # that was just created or saved has none loaded and reads its own.
+        first_items = getattr(obj, 'first_items', None)
+        if first_items is None:
+            first_items = items_in_order(obj)[:PAGE_SIZE]
+        return LocalAudioPlaylistItemSerializer(first_items, many=True, context=self.context).data
+
     def get_items_count(self, obj):
         """Get number of items in playlist"""
-        return obj.items.count()
+        items_total = getattr(obj, 'items_total', None)
+        return obj.items.count() if items_total is None else items_total
     
     def get_cover_image_url(self, obj):
         """Get full URL for cover image"""

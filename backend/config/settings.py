@@ -5,7 +5,7 @@ Django settings for SoundWave project.
 import logging
 import os
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
 # Build paths inside the project
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -175,12 +175,13 @@ def _build_database_config():
     if database_url:
         parsed = urlparse(database_url)
         if parsed.scheme in {'postgres', 'postgresql'}:
+            # A URL carries its parts percent-encoded, so a password may hold `/`, `?`, `#` or `@`.
             return {
                 'default': {
                     'ENGINE': 'django.db.backends.postgresql',
-                    'NAME': parsed.path.lstrip('/') or postgres_db,
-                    'USER': parsed.username or postgres_user,
-                    'PASSWORD': parsed.password or postgres_password,
+                    'NAME': unquote(parsed.path.lstrip('/')) or postgres_db,
+                    'USER': unquote(parsed.username or '') or postgres_user,
+                    'PASSWORD': unquote(parsed.password or '') or postgres_password,
                     'HOST': parsed.hostname or postgres_host or 'localhost',
                     'PORT': str(parsed.port or postgres_port),
                     'CONN_MAX_AGE': int(os.environ.get('POSTGRES_CONN_MAX_AGE', '60')),
@@ -296,11 +297,22 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # Cache configuration (using Redis for rate limiting, with fallback)
 REDIS_HOST = os.environ.get('REDIS_HOST', 'localhost')
 REDIS_PASSWORD = os.environ.get('REDIS_PASSWORD', '')
-_REDIS_AUTH = f":{REDIS_PASSWORD}@" if REDIS_PASSWORD else ""
+REDIS_PORT = 6379
+REDIS_CELERY_DATABASE = 0
+REDIS_CACHE_DATABASE = 1
+
+
+def _redis_url(host, password, database_number):
+    """The password is percent-encoded, which the Redis and Celery clients undo. Left raw, a
+    `/`, `?`, `#` or `@` in it would end the password early and change the rest of the URL."""
+    auth = f":{quote(password, safe='')}@" if password else ''
+    return f'redis://{auth}{host}:{REDIS_PORT}/{database_number}'
+
+
 CACHES = {
     'default': {
         'BACKEND': 'django.core.cache.backends.redis.RedisCache',
-        'LOCATION': f"redis://{_REDIS_AUTH}{REDIS_HOST}:6379/1",
+        'LOCATION': _redis_url(REDIS_HOST, REDIS_PASSWORD, REDIS_CACHE_DATABASE),
         'KEY_PREFIX': 'soundwave',
         'TIMEOUT': 3600,  # 1 hour default timeout
     }
@@ -345,6 +357,9 @@ TOKEN_EXPIRY_HOURS = int(os.environ.get('TOKEN_EXPIRY_HOURS', 24 * 7))  # Defaul
 MAX_DOWNLOAD_BYTES = int(os.environ.get('MAX_DOWNLOAD_BYTES', 4 * 1024 ** 3))
 MAX_DOWNLOAD_DURATION_SECONDS = int(os.environ.get('MAX_DOWNLOAD_DURATION_SECONDS', 24 * 60 * 60))
 MIN_FREE_DISK_BYTES = int(os.environ.get('MIN_FREE_DISK_BYTES', 1024 ** 3))
+# Queue rows one account may hold that have not completed, counting waiting, running, failed and
+# dismissed ones. Only links the account adds itself are refused; subscriptions keep syncing.
+MAX_UNFINISHED_DOWNLOADS_PER_USER = int(os.environ.get('MAX_UNFINISHED_DOWNLOADS_PER_USER', 10_000))
 # Downloading and converting one track. A small server converts a long mix at about 6x real time,
 # so a three-hour mix needs half an hour; the worker's ten-minute default applies to other tasks.
 DOWNLOAD_TASK_SOFT_LIMIT_SECONDS = int(os.environ.get('DOWNLOAD_TASK_SOFT_LIMIT_SECONDS', 4 * 60 * 60))
@@ -524,8 +539,8 @@ EMAIL_VERIFICATION_REQUIRED = _env_bool('EMAIL_VERIFICATION_REQUIRED', bool(EMAI
 EMAIL_CHANGE_TOKEN_TTL = int(os.environ.get('EMAIL_CHANGE_TOKEN_TTL', str(30 * 60)))  # 30 minutes
 
 # Celery settings
-CELERY_BROKER_URL = f"redis://{_REDIS_AUTH}{os.environ.get('REDIS_HOST', 'localhost')}:6379/0"
-CELERY_RESULT_BACKEND = f"redis://{_REDIS_AUTH}{os.environ.get('REDIS_HOST', 'localhost')}:6379/0"
+CELERY_BROKER_URL = _redis_url(REDIS_HOST, REDIS_PASSWORD, REDIS_CELERY_DATABASE)
+CELERY_RESULT_BACKEND = CELERY_BROKER_URL
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'

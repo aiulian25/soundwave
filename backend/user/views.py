@@ -56,14 +56,14 @@ audit_log = logging.getLogger('security.audit')
 logger = logging.getLogger(__name__)
 
 
-def _custom_avatar_file(avatar_value, avatar_dir):
+def custom_avatar_file(avatar_value, avatar_dir):
     """The file a stored avatar value names, or None for no avatar or a preset."""
     if not avatar_value or avatar_value.startswith(PRESET_AVATAR_PREFIX):
         return None
     return avatar_dir / avatar_value.split('/')[-1]
 
 
-def _remove_avatar_file(path):
+def remove_avatar_file(path):
     try:
         path.unlink(missing_ok=True)
     except OSError as error:
@@ -90,11 +90,11 @@ def _point_avatar_at(user, avatar_value, avatar_dir):
     """
     with transaction.atomic():
         account = Account.objects.select_for_update().get(pk=user.pk)
-        replaced_file = _custom_avatar_file(account.avatar, avatar_dir)
+        replaced_file = custom_avatar_file(account.avatar, avatar_dir)
         account.avatar = avatar_value
         account.save(update_fields=['avatar'])
-        if replaced_file is not None and replaced_file != _custom_avatar_file(avatar_value, avatar_dir):
-            transaction.on_commit(lambda: _remove_avatar_file(replaced_file))
+        if replaced_file is not None and replaced_file != custom_avatar_file(avatar_value, avatar_dir):
+            transaction.on_commit(lambda: remove_avatar_file(replaced_file))
     user.avatar = avatar_value
 
 
@@ -987,7 +987,7 @@ class AvatarUploadView(APIView):
         try:
             _point_avatar_at(request.user, f"avatars/{filename}", self.AVATAR_DIR)
         except DatabaseError:
-            _remove_avatar_file(filepath)
+            remove_avatar_file(filepath)
             raise
 
         return Response({

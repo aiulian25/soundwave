@@ -5,7 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const api = vi.hoisted(() => ({ syncPlayback: vi.fn(), getQueue: vi.fn(), getSession: vi.fn() }));
 vi.mock('../api/client', () => ({ playbackSyncAPI: api, getCsrfToken: () => 'csrf-token' }));
 
-import { deviceId, loadResumedQueue, queueToSync, usePlaybackSyncWriter, useRemotePlayback, type PlaybackSession } from './usePlaybackSync';
+import {
+  deviceId,
+  keepaliveReportBody,
+  loadResumedQueue,
+  queueToSync,
+  usePlaybackSyncWriter,
+  useRemotePlayback,
+  type PlaybackSession,
+} from './usePlaybackSync';
 import type { Audio } from '../types';
 
 const DELAY_MS = 3000;
@@ -13,6 +21,14 @@ const INTERVAL_MS = 15000;
 const REMOTE_POLL_MS = 15000;
 const TRACK = { youtube_id: 'track-one', duration: 100 } as Audio;
 const OTHER_TRACK = { youtube_id: 'track-two', duration: 50 } as Audio;
+// What browsers allow for the bodies of keepalive requests still in flight.
+const KEEPALIVE_LIMIT_BYTES = 64 * 1024;
+const QUEUE_LIMIT = 5000;
+const YOUTUBE_ID_LENGTH = 11;
+const LONGEST_ID_LENGTH = 50;
+const bytesOf = (text: string) => new TextEncoder().encode(text).length;
+const queueOfIds = (total: number, idLength: number) =>
+  Array.from({ length: total }, (_, index) => String(index).padStart(idLength, 'x'));
 
 type WriterProps = Parameters<typeof usePlaybackSyncWriter>[0];
 
@@ -79,6 +95,32 @@ describe('writing playback state', () => {
       queue_index: 1,
     });
     vi.unstubAllGlobals();
+  });
+
+  it('closing the tab with the longest queue still sends a report the browser accepts', () => {
+    const sent = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('fetch', sent);
+    const queue = queueOfIds(QUEUE_LIMIT, YOUTUBE_ID_LENGTH).map((youtube_id) => ({ youtube_id, duration: 100 }) as Audio);
+    const playing = 2600;
+    render({ audio: queue[playing], queue, queueIndex: playing });
+
+    act(() => { window.dispatchEvent(new Event('pagehide')); });
+
+    const body = sent.mock.calls[0][1].body as string;
+    const report = JSON.parse(body);
+    expect(bytesOf(body)).toBeLessThan(KEEPALIVE_LIMIT_BYTES);
+    expect(report.is_playing).toBe(false);
+    expect(report.queue_youtube_ids[report.queue_index]).toBe(queue[playing].youtube_id);
+    vi.unstubAllGlobals();
+  });
+
+  it('a regular write still carries the whole queue, up to its limit', () => {
+    const queue = queueOfIds(QUEUE_LIMIT, YOUTUBE_ID_LENGTH).map((youtube_id) => ({ youtube_id, duration: 100 }) as Audio);
+    render({ audio: queue[0], queue, queueIndex: 0 });
+
+    advance(DELAY_MS);
+
+    expect(api.syncPlayback.mock.calls[0][0].queue_youtube_ids).toHaveLength(QUEUE_LIMIT);
   });
 
   it('closing a paused tab sends nothing extra', () => {
@@ -187,6 +229,44 @@ describe('the saved queue', () => {
     const saved = queueToSync(queue, index);
     expect(saved.ids).toHaveLength(5000);
     expect(saved.ids[saved.index]).toBe(`id-${index}`);
+  });
+});
+
+describe('a report sent as the page closes', () => {
+  const reportWith = (ids: string[], index: number) => ({
+    youtube_id: ids[index], position: 12, duration: 200, is_playing: false, volume: 80,
+    queue_youtube_ids: ids, queue_index: index, device_id: 'device_1700000000000_abcdefg', device_name: 'Linux',
+  });
+
+  it('is sent as it is when it already fits', () => {
+    const report = reportWith(queueOfIds(4000, YOUTUBE_ID_LENGTH), 3999);
+
+    expect(keepaliveReportBody(report)).toBe(JSON.stringify(report));
+  });
+
+  it.each([
+    ['at the start', 0],
+    ['in the middle', 2500],
+    ['at the end', QUEUE_LIMIT - 1],
+  ])('too large to send is narrowed around the current track %s', (_label, index) => {
+    const ids = queueOfIds(QUEUE_LIMIT, LONGEST_ID_LENGTH);
+
+    const body = keepaliveReportBody(reportWith(ids, index));
+
+    const narrowed = JSON.parse(body);
+    expect(bytesOf(body)).toBeLessThan(KEEPALIVE_LIMIT_BYTES);
+    expect(narrowed.queue_youtube_ids.length).toBeGreaterThan(1000);
+    expect(narrowed.queue_youtube_ids[narrowed.queue_index]).toBe(ids[index]);
+    expect(narrowed).toMatchObject({ youtube_id: ids[index], position: 12, is_playing: false, volume: 80 });
+  });
+
+  it('keeps as many tracks as the limit allows', () => {
+    const ids = queueOfIds(QUEUE_LIMIT, YOUTUBE_ID_LENGTH);
+
+    const body = keepaliveReportBody(reportWith(ids, 0));
+
+    expect(JSON.parse(body).queue_youtube_ids.length).toBeGreaterThan(4000);
+    expect(bytesOf(body)).toBeGreaterThan(KEEPALIVE_LIMIT_BYTES - 6 * 1024);
   });
 });
 

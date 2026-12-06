@@ -10,7 +10,13 @@ vi.mock('./offlineStorage', () => ({ offlineStorage: { clearAllData: mocks.clear
 vi.mock('./pwa', () => ({ pwaManager: { clearAccountCaches: mocks.clearAccountCaches } }));
 vi.mock('./audioCache', () => ({ audioCache: { resetIndex: mocks.resetIndex } }));
 
-import { claimBrowserData, clearAccountData, watchDataOwner } from './accountData';
+import {
+  BrowserDataNotCleared,
+  claimBrowserData,
+  clearAccountData,
+  clearAccountDataForSignIn,
+  watchDataOwner,
+} from './accountData';
 
 const OWNER_KEY = 'soundwave_data_owner';
 const RECENT_SEARCHES_KEY = 'soundwave_recent_searches';
@@ -83,6 +89,37 @@ describe('account data ownership', () => {
     const finished = clearAccountData(() => new Promise(() => undefined));
     await vi.runAllTimersAsync();
     await finished;
+    expect(localStorage.getItem(OWNER_KEY)).toBe(String(ACCOUNT_A));
+  });
+
+  it('refuses another account when clearing fails, and clears again on the next attempt', async () => {
+    localStorage.setItem(OWNER_KEY, String(ACCOUNT_A));
+    mocks.clearAllData.mockRejectedValueOnce(new Error('synthetic storage failure'));
+
+    await expect(claimBrowserData(ACCOUNT_B)).rejects.toBeInstanceOf(BrowserDataNotCleared);
+    expect(localStorage.getItem(OWNER_KEY)).toBe(String(ACCOUNT_A));
+
+    await claimBrowserData(ACCOUNT_B);
+    expect(mocks.clearAllData).toHaveBeenCalledTimes(2);
+    expect(localStorage.getItem(OWNER_KEY)).toBe(String(ACCOUNT_B));
+  });
+
+  it('refuses another account when clearing times out', async () => {
+    vi.useFakeTimers();
+    localStorage.setItem(OWNER_KEY, String(ACCOUNT_A));
+    mocks.clearAccountCaches.mockReturnValue(new Promise(() => undefined));
+
+    const refused = expect(claimBrowserData(ACCOUNT_B)).rejects.toBeInstanceOf(BrowserDataNotCleared);
+    await vi.runAllTimersAsync();
+    await refused;
+    expect(localStorage.getItem(OWNER_KEY)).toBe(String(ACCOUNT_A));
+  });
+
+  it('refuses a sign-in whose account is unknown when clearing fails', async () => {
+    localStorage.setItem(OWNER_KEY, String(ACCOUNT_A));
+    mocks.clearAccountCaches.mockRejectedValueOnce(new Error('synthetic cache failure'));
+
+    await expect(clearAccountDataForSignIn()).rejects.toBeInstanceOf(BrowserDataNotCleared);
     expect(localStorage.getItem(OWNER_KEY)).toBe(String(ACCOUNT_A));
   });
 

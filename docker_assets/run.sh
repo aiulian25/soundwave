@@ -53,7 +53,7 @@ if [ -n "${DATABASE_URL}" ] || [ -n "${POSTGRES_HOST}" ]; then
         python - <<'PY'
 import os
 import sys
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 try:
     import psycopg
@@ -68,18 +68,18 @@ user = os.environ.get('POSTGRES_USER', 'soundwave').strip() or 'soundwave'
 password = os.environ.get('POSTGRES_PASSWORD', '').strip()
 
 if database_url:
+    # Decoded the way config/settings.py decodes it.
     parsed = urlparse(database_url)
     host = parsed.hostname or host
     port = str(parsed.port or port)
-    dbname = parsed.path.lstrip('/') or dbname
-    user = parsed.username or user
-    password = parsed.password or password
+    dbname = unquote(parsed.path.lstrip('/')) or dbname
+    user = unquote(parsed.username or '') or user
+    password = unquote(parsed.password or '') or password
 
-dsn = f'host={host} port={port} dbname={dbname} user={user}'
-if password:
-    dsn = f'{dsn} password={password}'
-
-conn = psycopg.connect(dsn, connect_timeout=3)
+# Separate arguments, so a space or quote in the password cannot end it early.
+conn = psycopg.connect(
+    host=host, port=port, dbname=dbname, user=user, password=password or None, connect_timeout=3,
+)
 conn.close()
 PY
         if [ $? -eq 0 ]; then

@@ -6,7 +6,7 @@ from audio.models import Audio
 from audio.radio_features import RADIO_FEEDBACK_RETENTION_DAYS
 from channel.models import Channel
 from audio.artwork_archive import archive_track_artwork
-from common.ytdlp_session import COOKIES_FILE, youtube_session
+from common.ytdlp_session import COOKIES_FILE, INTERNAL_ADDRESS_MESSAGE, youtube_session
 from audio.storage_service import (
     DOWNLOAD_TOO_LARGE_MARKER,
     IngestionRefused,
@@ -680,6 +680,12 @@ def download_audio_task(queue_id):
             remove_if_unreferenced(file_path)
 
     except Exception as e:
+        # A request this download made was refused at connect time (common.ytdlp_session): the
+        # same outcome as the check above, for an address reached by redirect or changed DNS.
+        if INTERNAL_ADDRESS_MESSAGE in str(e):
+            fail_claim(queue_id, claim_token, f'[blocked_url] {INTERNAL_ADDRESS_MESSAGE}')
+            logger.warning("Blocked a connection to an internal address while downloading queue %s", queue_id)
+            return
         if fail_claim(queue_id, claim_token, mark_cookie_errors(str(e))):
             raise
         logger.info("download_audio_task: claim on %s was lost during: %s", queue_id, e)

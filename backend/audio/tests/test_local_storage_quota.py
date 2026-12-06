@@ -12,15 +12,23 @@ and unrelated fields edited concurrently are silently overwritten by the stale r
 
 Run: python manage.py test audio --settings=config.settings_test
 """
+import shutil
+import tempfile
+from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, override_settings
 from django.utils import timezone
+from PIL import Image
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.test import APIClient
 
 from audio.models import Audio
+from audio.models_local import LocalAudio, LocalAudioPlaylist
 from audio.views_local import BYTES_PER_GB, LocalAudioViewSet
 
 User = get_user_model()
@@ -87,13 +95,257 @@ class StorageQuotaAccountingTests(TestCase):
     # --- release on delete ---------------------------------------------------
     def test_delete_releases_quota(self):
         self._set(storage_used_gb=10.0)
-        instance = mock.Mock(owner_id=self.user.pk, file_size=int(3 * BYTES_PER_GB))
+        instance = mock.Mock(owner_id=self.user.pk, file_size=int(3 * BYTES_PER_GB), cover_art_size=0)
         self._view(self.user).perform_destroy(instance)
         instance.delete.assert_called_once()
         self.assertAlmostEqual(self._used(), 7.0, places=3)
 
     def test_delete_never_drives_the_counter_negative(self):
         self._set(storage_used_gb=1.0)
-        instance = mock.Mock(owner_id=self.user.pk, file_size=int(99 * BYTES_PER_GB))
+        instance = mock.Mock(owner_id=self.user.pk, file_size=int(99 * BYTES_PER_GB), cover_art_size=0)
         self._view(self.user).perform_destroy(instance)
         self.assertEqual(self._used(), 0.0)
+
+
+TRACKS_URL = '/api/audio/local-audio/'
+PLAYLISTS_URL = '/api/audio/local-playlists/'
+QUOTA_GB = 1
+QUOTA_BYTES = QUOTA_GB * BYTES_PER_GB
+AUDIO_BYTES = b'synthetic audio bytes'
+ONE_BYTE_OF_AUDIO = b'a'
+ONE_KIB = 1024
+SMALL_COVER_SIDE = 16
+LARGE_COVER_SIDE = 64
+NOISE_SIGMA = 64
+
+
+def cover_bytes(side):
+    """A real PNG; noise keeps it from compressing to nothing, so a larger side is a larger file."""
+    encoded = BytesIO()
+    Image.effect_noise((side, side), NOISE_SIGMA).save(encoded, format='PNG')
+    return encoded.getvalue()
+
+
+SMALL_COVER = cover_bytes(SMALL_COVER_SIDE)
+LARGE_COVER = cover_bytes(LARGE_COVER_SIDE)
+
+
+class CoverImageQuotaTests(TestCase):
+    """AUD-02: uploaded cover images are bounded and count against the storage quota."""
+
+    def setUp(self):
+        self.media_root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.media_root)
+        settings_override = override_settings(MEDIA_ROOT=str(self.media_root))
+        settings_override.enable()
+        self.addCleanup(settings_override.disable)
+        self.user = User.objects.create_user('cover_u', 'cover@test.local', 'Coverpw_2026!')
+        User.objects.filter(pk=self.user.pk).update(storage_used_gb=0.0, storage_quota_gb=QUOTA_GB)
+        self.filler = Audio.objects.create(
+            owner=self.user, youtube_id='COVER_FILLER', title='T', channel_id='UC', channel_name='C', duration=1,
+            file_path='filler.m4a', file_size=0, published_date=timezone.now(),
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    # --- helpers -------------------------------------------------------------
+    def account(self):
+        return User.objects.get(pk=self.user.pk)
+
+    def leave_free(self, free_bytes):
+        """Fill the account so exactly `free_bytes` of its quota remain."""
+        Audio.objects.filter(pk=self.filler.pk).update(file_size=0)
+        used_by_uploads = self.account().stored_bytes()
+        Audio.objects.filter(pk=self.filler.pk).update(file_size=QUOTA_BYTES - used_by_uploads - free_bytes)
+
+    def cover(self, image_bytes=SMALL_COVER):
+        return SimpleUploadedFile('cover.png', image_bytes, content_type='image/png')
+
+    def upload_track(self, audio_bytes=AUDIO_BYTES, **extra):
+        audio = SimpleUploadedFile('song.mp3', audio_bytes, content_type='audio/mpeg')
+        return self.client.post(TRACKS_URL, {'file': audio, 'title': 'Song', **extra}, format='multipart')
+
+    def replace_track_cover(self, track, image_bytes):
+        return self.client.patch(
+            f'{TRACKS_URL}{track.pk}/', {'cover_art': self.cover(image_bytes)}, format='multipart',
+        )
+
+    def create_playlist(self, **extra):
+        return self.client.post(PLAYLISTS_URL, {'title': 'Mix', **extra}, format='multipart')
+
+    def stored_files(self):
+        return [path for path in self.media_root.rglob('*') if path.is_file()]
+
+    def counter_bytes(self):
+        return self.account().storage_used_gb * BYTES_PER_GB
+
+    # --- track covers --------------------------------------------------------
+    def test_a_cover_that_does_not_fit_refuses_the_whole_upload(self):
+        self.leave_free(len(AUDIO_BYTES) + len(SMALL_COVER) - 1)
+
+        response = self.upload_track(cover_art=self.cover())
+
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertFalse(LocalAudio.objects.filter(owner=self.user).exists())
+        self.assertEqual(self.stored_files(), [])
+
+    def test_a_track_and_cover_that_exactly_fit_are_accepted_and_counted(self):
+        self.leave_free(len(AUDIO_BYTES) + len(SMALL_COVER))
+
+        response = self.upload_track(cover_art=self.cover())
+
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(LocalAudio.objects.get(owner=self.user).cover_art_size, len(SMALL_COVER))
+        self.assertEqual(self.account().stored_bytes(), QUOTA_BYTES)
+        self.assertAlmostEqual(self.counter_bytes(), len(AUDIO_BYTES) + len(SMALL_COVER), delta=1)
+
+    def test_a_larger_replacement_cover_must_fit_too(self):
+        self.leave_free(len(AUDIO_BYTES) + len(SMALL_COVER))
+        self.upload_track(cover_art=self.cover())
+        track = LocalAudio.objects.get(owner=self.user)
+        original_cover_name = track.cover_art.name
+
+        response = self.replace_track_cover(track, LARGE_COVER)
+
+        self.assertEqual(response.status_code, 403, response.content)
+        track.refresh_from_db()
+        self.assertEqual(track.cover_art.name, original_cover_name)
+        self.assertEqual(track.cover_art_size, len(SMALL_COVER))
+
+    def test_a_replacement_cover_counts_for_the_difference(self):
+        self.upload_track(cover_art=self.cover())
+        track = LocalAudio.objects.get(owner=self.user)
+        self.leave_free(len(LARGE_COVER) - len(SMALL_COVER))
+
+        response = self.replace_track_cover(track, LARGE_COVER)
+
+        self.assertEqual(response.status_code, 200, response.content)
+        track.refresh_from_db()
+        self.assertEqual(track.cover_art_size, len(LARGE_COVER))
+        self.assertEqual(self.account().stored_bytes(), QUOTA_BYTES)
+        self.assertAlmostEqual(self.counter_bytes(), len(AUDIO_BYTES) + len(LARGE_COVER), delta=1)
+
+    def test_editing_details_stays_possible_with_a_full_quota(self):
+        self.upload_track(cover_art=self.cover())
+        track = LocalAudio.objects.get(owner=self.user)
+        self.leave_free(0)
+
+        response = self.client.patch(f'{TRACKS_URL}{track.pk}/', {'title': 'Renamed'}, format='multipart')
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(LocalAudio.objects.get(pk=track.pk).title, 'Renamed')
+
+    def test_deleting_a_track_releases_its_cover_bytes(self):
+        self.upload_track(cover_art=self.cover())
+        track = LocalAudio.objects.get(owner=self.user)
+
+        response = self.client.delete(f'{TRACKS_URL}{track.pk}/')
+
+        self.assertEqual(response.status_code, 204)
+        self.assertAlmostEqual(self.counter_bytes(), 0, delta=1)
+
+    # --- playlist covers -----------------------------------------------------
+    def test_a_playlist_cover_that_does_not_fit_is_refused(self):
+        self.leave_free(len(SMALL_COVER) - 1)
+
+        response = self.create_playlist(cover_image=self.cover())
+
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertFalse(LocalAudioPlaylist.objects.filter(owner=self.user).exists())
+        self.assertEqual(self.stored_files(), [])
+
+    def test_a_playlist_cover_counts_until_the_playlist_is_deleted(self):
+        self.leave_free(len(SMALL_COVER))
+
+        response = self.create_playlist(cover_image=self.cover())
+
+        self.assertEqual(response.status_code, 201, response.content)
+        playlist = LocalAudioPlaylist.objects.get(owner=self.user)
+        self.assertEqual(playlist.cover_image_size, len(SMALL_COVER))
+        self.assertEqual(self.account().stored_bytes(), QUOTA_BYTES)
+        self.assertAlmostEqual(self.counter_bytes(), len(SMALL_COVER), delta=1)
+
+        self.client.delete(f'{PLAYLISTS_URL}{playlist.pk}/')
+
+        self.assertAlmostEqual(self.counter_bytes(), 0, delta=1)
+
+    def test_a_larger_replacement_playlist_cover_must_fit_too(self):
+        self.leave_free(len(SMALL_COVER))
+        self.create_playlist(cover_image=self.cover())
+        playlist = LocalAudioPlaylist.objects.get(owner=self.user)
+
+        response = self.client.patch(
+            f'{PLAYLISTS_URL}{playlist.pk}/', {'cover_image': self.cover(LARGE_COVER)}, format='multipart',
+        )
+
+        self.assertEqual(response.status_code, 403, response.content)
+        playlist.refresh_from_db()
+        self.assertEqual(playlist.cover_image_size, len(SMALL_COVER))
+
+    def test_a_playlist_without_a_cover_needs_no_free_space(self):
+        self.leave_free(0)
+
+        response = self.create_playlist()
+
+        self.assertEqual(response.status_code, 201, response.content)
+
+    # --- the audit's designed scenario: 1 KiB left, one byte of audio, a larger image ----------
+    def assert_refused_before_storage(self, response):
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertEqual(self.stored_files(), [])
+        self.assertEqual(self.account().stored_bytes(), QUOTA_BYTES - ONE_KIB)
+        self.assertAlmostEqual(self.counter_bytes(), 0, delta=1)
+
+    def test_one_byte_of_audio_with_an_image_larger_than_the_kibibyte_left_is_refused_before_storage(self):
+        self.assertGreater(len(LARGE_COVER), ONE_KIB)
+        self.leave_free(ONE_KIB)
+
+        response = self.upload_track(ONE_BYTE_OF_AUDIO, cover_art=self.cover(LARGE_COVER))
+
+        self.assert_refused_before_storage(response)
+        self.assertFalse(LocalAudio.objects.filter(owner=self.user).exists())
+
+    def test_a_playlist_image_larger_than_the_kibibyte_left_is_refused_before_storage(self):
+        self.leave_free(ONE_KIB)
+
+        response = self.create_playlist(cover_image=self.cover(LARGE_COVER))
+
+        self.assert_refused_before_storage(response)
+        self.assertFalse(LocalAudioPlaylist.objects.filter(owner=self.user).exists())
+
+    def test_the_same_uploads_with_room_are_measured_to_the_byte(self):
+        self.leave_free(len(ONE_BYTE_OF_AUDIO) + 2 * len(LARGE_COVER))
+        used_before = self.account().stored_bytes()
+
+        track = self.upload_track(ONE_BYTE_OF_AUDIO, cover_art=self.cover(LARGE_COVER))
+        used_after_the_track = self.account().stored_bytes()
+        playlist = self.create_playlist(cover_image=self.cover(LARGE_COVER))
+
+        self.assertEqual((track.status_code, playlist.status_code), (201, 201))
+        self.assertEqual(used_after_the_track - used_before, len(ONE_BYTE_OF_AUDIO) + len(LARGE_COVER))
+        self.assertEqual(self.account().stored_bytes() - used_after_the_track, len(LARGE_COVER))
+        self.assertEqual(self.account().stored_bytes(), QUOTA_BYTES)
+        on_disk = sum(path.stat().st_size for path in self.stored_files())
+        self.assertEqual(on_disk, len(ONE_BYTE_OF_AUDIO) + 2 * len(LARGE_COVER))
+        self.assertAlmostEqual(self.counter_bytes(), on_disk, delta=1)
+
+    # --- limits on one image ------------------------------------------------
+    def assert_every_cover_upload_is_refused(self):
+        self.upload_track()
+        track = LocalAudio.objects.get(owner=self.user)
+        attempts = {
+            'new track': lambda: self.upload_track(cover_art=self.cover()),
+            'track update': lambda: self.replace_track_cover(track, SMALL_COVER),
+            'new playlist': lambda: self.create_playlist(cover_image=self.cover()),
+        }
+        for name, attempt in attempts.items():
+            with self.subTest(name):
+                self.assertEqual(attempt().status_code, 400)
+
+    def test_a_cover_over_the_byte_limit_is_refused(self):
+        with mock.patch('audio.serializers_local.MAX_ARTWORK_BYTES', len(SMALL_COVER) - 1):
+            self.assert_every_cover_upload_is_refused()
+
+    def test_a_cover_over_the_pixel_limit_is_refused(self):
+        with mock.patch('audio.serializers_local.MAX_ARTWORK_PIXELS', SMALL_COVER_SIDE * SMALL_COVER_SIDE - 1):
+            self.assert_every_cover_upload_is_refused()

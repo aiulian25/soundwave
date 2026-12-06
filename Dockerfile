@@ -14,11 +14,12 @@ WORKDIR /app
 # Pinned (CNT-03); both are build-only and removed from the runtime image below.
 RUN pip install --no-cache-dir --upgrade "setuptools==82.0.1" "wheel==0.47.0"
 
-# Install Python dependencies globally. yt-dlp is pinned in requirements.txt
-# (CNT-02) — do NOT re-install it unpinned here, which would defeat the pin.
+# Install Python dependencies globally from the lock: requirements.txt pins every package,
+# indirect ones included, with hashes (generated from requirements.in), so the same commit
+# always installs the same set. Do NOT install anything unpinned here (CNT-02).
 COPY backend/requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-# The exact versions this build resolved, kept in the image so two builds can be compared.
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt
+# What this build installed, kept in the image so it can be compared with the lock.
 RUN pip freeze > /resolved-requirements.txt
 
 # Frontend build stage — compile the React/TypeScript SPA from source so the image is

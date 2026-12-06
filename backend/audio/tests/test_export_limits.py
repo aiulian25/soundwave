@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
@@ -16,8 +17,8 @@ from unittest import mock
 
 from django.core.cache import cache
 from django.core.signals import request_finished
-from django.db import close_old_connections
-from django.test import TestCase, override_settings
+from django.db import DatabaseError, close_old_connections, connections
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -66,7 +67,7 @@ def export_with_real_sizes(sizes):
     return export
 
 
-class ExportTestCase(TestCase):
+class ExportFixtures:
     def setUp(self):
         cache.clear()
         self.addCleanup(cache.clear)
@@ -116,6 +117,10 @@ class ExportTestCase(TestCase):
 
     def _job(self, playlist, **fields):
         return ExportJob.objects.create(owner=playlist.owner, playlist=playlist, options=OPTIONS, **fields)
+
+
+class ExportTestCase(ExportFixtures, TestCase):
+    pass
 
 
 class EstimateTests(ExportTestCase):
@@ -337,11 +342,103 @@ class PlaylistRouteTests(ExportTestCase):
         self.assertEqual(self._post(self._playlist(self._track())).status_code, 429)
         self.assertTrue(cache.add(f'playlist_export_lock:{self.owner.id}', True))
 
+    def _personal_lock_is_free(self):
+        return cache.add(f'playlist_export_lock:{self.owner.id}', True)
+
+    def test_two_simultaneous_large_exports_queue_one_job(self):
+        playlist = self._big_playlist()
+        create_job = ExportJob.objects.create
+        second_request = []
+
+        def create_while_a_second_request_arrives(**fields):
+            if not second_request:
+                second_request.append(None)
+                second_request[0] = self._post(playlist)
+            return create_job(**fields)
+
+        with mock.patch('audio.tasks.build_playlist_export.delay'), \
+                mock.patch.object(ExportJob.objects, 'create', side_effect=create_while_a_second_request_arrives):
+            first_response = self._post(playlist)
+
+        self.assertEqual(first_response.status_code, 202)
+        self.assertEqual(second_request[0].status_code, 429)
+        self.assertEqual(ExportJob.objects.count(), 1)
+
+    def test_a_large_export_waits_for_one_still_running_in_a_request(self):
+        export_running_in_another_request = cache.add(f'playlist_export_lock:{self.owner.id}', True)
+        self.assertTrue(export_running_in_another_request)
+
+        response = self._post(self._big_playlist())
+
+        self.assertEqual(response.status_code, 429)
+        self.assertFalse(ExportJob.objects.exists())
+
+    def test_queueing_a_job_releases_the_personal_lock(self):
+        with mock.patch('audio.tasks.build_playlist_export.delay'):
+            self.assertEqual(self._post(self._big_playlist()).status_code, 202)
+
+        self.assertTrue(self._personal_lock_is_free())
+
+    def test_an_active_job_refuses_and_releases_the_personal_lock(self):
+        playlist = self._big_playlist()
+        self._job(playlist, status=STATUS_RUNNING)
+
+        self.assertEqual(self._post(playlist).status_code, 429)
+        self.assertTrue(self._personal_lock_is_free())
+
+    def test_a_failed_admission_releases_the_personal_lock(self):
+        failing_create = mock.patch.object(ExportJob.objects, 'create', side_effect=DatabaseError('synthetic'))
+        self.client.raise_request_exception = False
+
+        with failing_create:
+            self.assertEqual(self._post(self._big_playlist()).status_code, 500)
+
+        self.assertTrue(self._personal_lock_is_free())
+
     def test_nothing_exported_is_not_a_success(self):
         self.exporter.side_effect = ExportSourceUnavailable('gone')
 
         self.assertEqual(self._post(self._playlist(self._track())).status_code, 422)
         self.assertEqual(self._scratch_contents(), [])
+
+
+class ConcurrentExportAdmissionTests(ExportFixtures, TransactionTestCase):
+    """Audit regression test 6: two requests in two threads, sharing the cache and the database."""
+    # A bound for a request that hangs. A refused request releases the waiting one at once.
+    STUCK_REQUEST_SECONDS = 10
+
+    def test_two_large_exports_at_once_queue_one_job_and_throttle_the_other(self):
+        playlist = self._big_playlist()
+        both_past_the_active_job_check = threading.Barrier(2)
+        create_job = ExportJob.objects.create
+        statuses = []
+
+        def create_once_the_other_request_is_here_too(**fields):
+            try:
+                both_past_the_active_job_check.wait(timeout=self.STUCK_REQUEST_SECONDS)
+            except threading.BrokenBarrierError:
+                pass
+            return create_job(**fields)
+
+        def export():
+            try:
+                client = APIClient()
+                client.force_authenticate(self.owner)
+                response = client.post(f'/api/playlist/{playlist.playlist_id}/export/', {}, format='json')
+                statuses.append(response.status_code)
+            finally:
+                connections.close_all()
+                both_past_the_active_job_check.abort()
+
+        with mock.patch('audio.tasks.build_playlist_export.delay') as delay, \
+                mock.patch.object(ExportJob.objects, 'create', side_effect=create_once_the_other_request_is_here_too):
+            threads = [threading.Thread(target=export) for _ in range(2)]
+            [thread.start() for thread in threads]
+            [thread.join() for thread in threads]
+
+        self.assertEqual(sorted(statuses), [202, 429])
+        self.assertEqual([job.status for job in ExportJob.objects.filter(owner=self.owner)], [STATUS_QUEUED])
+        delay.assert_called_once()
 
 
 class JobLifecycleTests(ExportTestCase):

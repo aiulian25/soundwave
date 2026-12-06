@@ -6,6 +6,7 @@ from rest_framework.permissions import IsAuthenticated
 from django.db.models import Count, Sum, Q
 from django.contrib.auth import get_user_model
 from django.conf import settings
+from itertools import chain
 from pathlib import Path
 import logging
 import shutil
@@ -15,6 +16,7 @@ from rest_framework.authentication import SessionAuthentication
 from common.authentication import CsrfExemptTokenAuthentication
 from common.permissions import CanManageUsers
 from user.models import UserYouTubeAccount
+from user.views import AVATAR_DIR, custom_avatar_file, remove_avatar_file
 from user.serializers_admin import (
     UserDetailSerializer,
     UserCreateSerializer,
@@ -27,7 +29,7 @@ from channel.models import Channel
 from playlist.models import Playlist
 from audio.models import Audio
 from audio.storage_service import absolute_media_path, remove_if_unreferenced
-from audio.models_local import LocalAudio, remove_local_files
+from audio.models_local import LocalAudio, LocalAudioPlaylist, remove_local_files
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -169,13 +171,14 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         # (CASCADE won't call Audio.delete()).
         audio_paths = set(Audio.objects.filter(owner=user).exclude(file_path='').values_list('file_path', flat=True))
 
-        # 2. Remember uploaded local audio and cover art too (CASCADE won't call
-        # LocalAudio.delete()), and a custom avatar (not a preset number).
-        local_paths = [
-            path for local in LocalAudio.objects.filter(owner=user).iterator() for path in local.stored_file_paths()
-        ]
-        has_custom_avatar = bool(user.avatar) and not user.avatar.isdigit()
-        avatar_path = Path(settings.BASE_DIR).parent / 'data' / 'avatars' / user.avatar if has_custom_avatar else None
+        # 2. Remember uploaded local audio, cover art and playlist covers too (CASCADE won't
+        # call their delete()), and an uploaded avatar.
+        uploads = chain(
+            LocalAudio.objects.filter(owner=user).iterator(),
+            LocalAudioPlaylist.objects.filter(owner=user).iterator(),
+        )
+        local_paths = [path for upload in uploads for path in upload.stored_file_paths()]
+        avatar_path = custom_avatar_file(user.avatar, AVATAR_DIR)
 
         # 3. Delete user (CASCADE handles all DB relationships). Bytes go only once this has
         # succeeded: a failed delete must leave the account with all its files.
@@ -186,11 +189,7 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         files_deleted += local_files_deleted
         errors.extend(local_errors)
         if avatar_path is not None:
-            try:
-                if avatar_path.exists():
-                    avatar_path.unlink()
-            except (OSError, IOError):
-                pass
+            remove_avatar_file(avatar_path)
 
         # 5. Remove the audio files no other owner still uses, then any folders left empty
         media_root = Path(settings.MEDIA_ROOT)

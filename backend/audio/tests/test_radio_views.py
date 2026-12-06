@@ -17,14 +17,17 @@ import threading
 from unittest import mock, skipUnless
 
 from django.db import connection, connections
+from django.forms.models import model_to_dict
 from django.test import TestCase, TransactionTestCase
+from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from audio.models import Audio
 from audio.models_radio import RadioSession, RadioTrackFeedback
+from audio.urls_radio import urlpatterns as radio_routes
 from audio.views_radio import RadioNextTrackView
-from audio.radio_features import HIGH_SKIP_THRESHOLD
+from audio.radio_features import HIGH_SKIP_THRESHOLD, high_skip_youtube_ids
 from user.models import Account
 
 SONIC_REASON = 'Sonically similar'
@@ -267,6 +270,229 @@ class RadioHistoryTests(TestCase):
         self.assertEqual(stored.skipped_youtube_ids, ['SKIPPED_LATER'])
         self.assertEqual(stored.current_youtube_id, 'SKIPPED_LATER')
         self.assertEqual(older_copy.played_youtube_ids, ['PLAYED_FIRST'])
+
+
+class RadioFeedbackValidationTests(TestCase):
+    """AUD-09: each feedback endpoint stores only what it learns from, and only well-formed reports."""
+
+    LIKE_URL = '/api/radio/like/'
+    SKIP_URL = '/api/radio/skip/'
+    TRACK = 'FEEDBACK_TRACK'
+    CHANNEL = 'UC_radio'
+    EARLIER_TRACK = 'EARLIER_TRACK'
+    EARLIER_CHANNEL = 'UC_earlier'
+    TRACK_SECONDS = 200
+    TOO_LARGE_TO_STORE = 2 ** 31
+    NOT_DURATIONS = (-1, 'abc', None, TOO_LARGE_TO_STORE)
+
+    def setUp(self):
+        self.user = Account.objects.create_user('feedback_u', 'feedback_u@test.local', 'Radiopw_2026!')
+        make_audio(self.user, self.TRACK, channel_id=self.CHANNEL)
+        make_audio(self.user, self.EARLIER_TRACK, channel_id=self.EARLIER_CHANNEL)
+        RadioSession.objects.create(
+            user=self.user, mode='track', seed_youtube_id=self.TRACK, current_youtube_id=self.TRACK,
+            played_youtube_ids=[self.EARLIER_TRACK, self.TRACK],
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        self.client.raise_request_exception = False
+
+    def report(self, url, **fields):
+        return self.client.post(url, {'youtube_id': self.TRACK, **fields}, format='json')
+
+    def session(self):
+        return RadioSession.objects.get(user=self.user)
+
+    def stored_feedback_types(self):
+        return list(RadioTrackFeedback.objects.filter(user=self.user).values_list('feedback_type', flat=True))
+
+    def assert_nothing_recorded_or_learned(self):
+        self.assertEqual(self.stored_feedback_types(), [])
+        self.assertEqual(self.session().liked_channels, [])
+        self.assertEqual(self.session().disliked_channels, [])
+
+    def test_the_like_endpoint_refuses_a_skip(self):
+        for _ in range(HIGH_SKIP_THRESHOLD):
+            response = self.report(
+                self.LIKE_URL, feedback_type='skipped', listen_duration=0, track_duration=self.TRACK_SECONDS,
+            )
+            self.assertEqual(response.status_code, 400, response.content)
+
+        self.assert_nothing_recorded_or_learned()
+        self.assertEqual(high_skip_youtube_ids(self.user), set())
+
+    def test_the_like_endpoint_refuses_an_unknown_feedback_type(self):
+        response = self.report(self.LIKE_URL, feedback_type='loved')
+
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assert_nothing_recorded_or_learned()
+
+    def test_each_positive_feedback_type_is_stored_and_learned_from(self):
+        for feedback_type in ('played', 'liked', 'repeated'):
+            with self.subTest(feedback_type):
+                response = self.report(self.LIKE_URL, feedback_type=feedback_type)
+                self.assertEqual(response.status_code, 200, response.content)
+
+        self.assertEqual(sorted(self.stored_feedback_types()), ['liked', 'played', 'repeated'])
+        self.assertEqual(self.session().liked_channels, [self.CHANNEL])
+
+    def test_positive_feedback_without_a_type_counts_as_played(self):
+        response = self.report(self.LIKE_URL, listen_duration=self.TRACK_SECONDS, track_duration=self.TRACK_SECONDS)
+
+        self.assertEqual(response.json(), {'message': 'Feedback recorded', 'learning_applied': True})
+        self.assertEqual(self.stored_feedback_types(), ['played'])
+
+    def test_durations_that_are_not_whole_non_negative_seconds_are_refused(self):
+        for url in (self.LIKE_URL, self.SKIP_URL):
+            for field in ('listen_duration', 'track_duration'):
+                for not_a_duration in self.NOT_DURATIONS:
+                    with self.subTest(url=url, field=field, value=not_a_duration):
+                        durations = {'listen_duration': 1, 'track_duration': self.TRACK_SECONDS, field: not_a_duration}
+
+                        response = self.report(url, **durations)
+
+                        self.assertEqual(response.status_code, 400, response.content)
+                        self.assert_nothing_recorded_or_learned()
+
+    def test_a_report_without_a_track_is_refused(self):
+        for url in (self.LIKE_URL, self.SKIP_URL):
+            with self.subTest(url=url):
+                response = self.client.post(url, {'listen_duration': 1}, format='json')
+
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assert_nothing_recorded_or_learned()
+
+    def test_feedback_for_a_track_that_is_not_the_current_one_is_dropped(self):
+        for url in (self.LIKE_URL, self.SKIP_URL):
+            with self.subTest(url=url):
+                response = self.client.post(
+                    url, {'youtube_id': self.EARLIER_TRACK, 'listen_duration': 1, 'track_duration': self.TRACK_SECONDS},
+                    format='json',
+                )
+
+                self.assertEqual(response.status_code, 409, response.content)
+                self.assert_nothing_recorded_or_learned()
+                self.assertEqual(self.session().current_youtube_id, self.TRACK)
+                self.assertEqual(self.session().skipped_youtube_ids, [])
+
+    def test_feedback_is_dropped_when_the_session_has_no_current_track(self):
+        RadioSession.objects.filter(user=self.user).update(current_youtube_id='')
+
+        for url in (self.LIKE_URL, self.SKIP_URL):
+            with self.subTest(url=url):
+                self.assertEqual(self.report(url).status_code, 409)
+                self.assert_nothing_recorded_or_learned()
+
+    def test_feedback_follows_the_session_from_one_track_to_the_next(self):
+        RadioSession.objects.filter(user=self.user).delete()
+        started = self.client.post('/api/radio/start/', {'mode': 'track', 'seed_youtube_id': self.TRACK}, format='json')
+        first = started.json()['first_track']['youtube_id']
+        self.assertEqual(self.client.post(self.LIKE_URL, {'youtube_id': first}, format='json').status_code, 200)
+
+        second = self.client.get('/api/radio/next/').json()['track']['youtube_id']
+
+        self.assertNotEqual(second, first)
+        self.assertEqual(self.client.post(self.LIKE_URL, {'youtube_id': first}, format='json').status_code, 409)
+        self.assertEqual(self.client.post(self.SKIP_URL, {'youtube_id': second}, format='json').status_code, 200)
+        self.assertEqual(self.stored_feedback_types(), ['skipped', 'played'])
+
+    def test_an_early_skip_is_still_stored_and_learned_from(self):
+        response = self.report(self.SKIP_URL, listen_duration=1, track_duration=self.TRACK_SECONDS)
+
+        self.assertEqual(response.json(), {'message': 'Skip recorded', 'learning_applied': True})
+        self.assertEqual(self.stored_feedback_types(), ['skipped'])
+        self.assertEqual(self.session().disliked_channels, [self.CHANNEL])
+
+
+class RadioFeedbackSemanticsScenarioTests(TestCase):
+    """Audit regression test 9: what the like route refuses, and which route may store a skip."""
+
+    LIKE_ROUTE = 'radio-like'
+    SKIP_ROUTE = 'radio-skip'
+    TRACK = 'SEMANTIC_X'
+    CHANNEL = 'UC_semantic_x'
+    OTHER_TRACKS = ('SEMANTIC_Y', 'SEMANTIC_Z')
+    OTHER_CHANNEL = 'UC_semantic_other'
+    TRACK_SECONDS = 200
+    A_SKIP_REPORT = {
+        'youtube_id': TRACK, 'feedback_type': 'skipped', 'listen_duration': 0, 'track_duration': TRACK_SECONDS,
+    }
+    NOT_POSITIVE_TYPES = (
+        'skipped', 'SKIPPED', ' skipped', 'Liked', 'loved', 'liked,skipped', '', None, 0, True, ['liked'],
+        {'liked': True},
+    )
+
+    def setUp(self):
+        self.user = Account.objects.create_user('semantics_u', 'semantics_u@test.local', 'Radiopw_2026!')
+        make_audio(self.user, self.TRACK, channel_id=self.CHANNEL)
+        for youtube_id in self.OTHER_TRACKS:
+            make_audio(self.user, youtube_id, channel_id=self.OTHER_CHANNEL)
+        RadioTrackFeedback.objects.create(
+            user=self.user, youtube_id=self.OTHER_TRACKS[0], channel_id=self.OTHER_CHANNEL, feedback_type='played',
+        )
+        self.open_session_on_the_track()
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        self.client.raise_request_exception = False
+
+    def open_session_on_the_track(self):
+        """An active session playing the track, which has learned something already and holds no skip."""
+        RadioTrackFeedback.objects.filter(user=self.user, feedback_type='skipped').delete()
+        RadioSession.objects.update_or_create(user=self.user, defaults={
+            'mode': 'track', 'seed_youtube_id': self.TRACK, 'current_youtube_id': self.TRACK, 'is_active': True,
+            'played_youtube_ids': [self.TRACK], 'skipped_youtube_ids': [],
+            'liked_channels': [self.OTHER_CHANNEL], 'disliked_channels': [self.CHANNEL],
+        })
+
+    def everything_radio_has_stored(self):
+        session = model_to_dict(RadioSession.objects.get(user=self.user))
+        feedback = list(RadioTrackFeedback.objects.filter(user=self.user).order_by('pk').values())
+        return session, feedback
+
+    def skip_telemetry(self):
+        skipped = RadioTrackFeedback.objects.filter(user=self.user, feedback_type='skipped')
+        session = RadioSession.objects.get(user=self.user)
+        return list(skipped.values_list('youtube_id', flat=True)), session.skipped_youtube_ids
+
+    def test_the_like_route_refuses_what_is_not_positive_feedback_and_changes_nothing(self):
+        liked = {'youtube_id': self.TRACK, 'feedback_type': 'liked'}
+        refused_reports = [
+            self.A_SKIP_REPORT,
+            *({**liked, 'feedback_type': not_positive} for not_positive in self.NOT_POSITIVE_TYPES),
+            {**liked, 'listen_duration': -1, 'track_duration': self.TRACK_SECONDS},
+            {**liked, 'listen_duration': 1, 'track_duration': -self.TRACK_SECONDS},
+        ]
+        stored_before = self.everything_radio_has_stored()
+
+        for report in refused_reports:
+            with self.subTest(report=report):
+                response = self.client.post(reverse(self.LIKE_ROUTE), report, format='json')
+
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertEqual(self.everything_radio_has_stored(), stored_before)
+
+        accepted = self.client.post(reverse(self.LIKE_ROUTE), liked, format='json')
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        self.assertNotEqual(self.everything_radio_has_stored(), stored_before)
+
+    def test_no_route_but_skip_stores_skip_telemetry(self):
+        other_routes = [route.name for route in radio_routes if route.name != self.SKIP_ROUTE]
+        self.assertIn(self.LIKE_ROUTE, other_routes)
+        report = {**self.A_SKIP_REPORT, 'mode': 'track', 'seed_youtube_id': self.TRACK}
+
+        for route in other_routes:
+            with self.subTest(route=route):
+                self.open_session_on_the_track()
+
+                self.client.get(reverse(route), report)
+                self.client.post(reverse(route), report, format='json')
+
+                self.assertEqual(self.skip_telemetry(), ([], []))
+
+        self.open_session_on_the_track()
+        response = self.client.post(reverse(self.SKIP_ROUTE), self.A_SKIP_REPORT, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self.skip_telemetry(), ([self.TRACK], [self.TRACK]))
 
 
 @skipUnless(connection.vendor == 'postgresql', 'SQLite has no row locks to race on')

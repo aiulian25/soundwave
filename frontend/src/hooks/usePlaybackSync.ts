@@ -20,6 +20,11 @@ const REMOTE_POLL_MS = 15000;
 const PLAYBACK_SYNC_PATH = '/api/playback-sync/';
 // Must stay within MAX_QUEUE_IDS in backend/audio/serializers_playback_sync.py.
 const MAX_SYNCED_QUEUE_IDS = 5000;
+// A browser refuses a keepalive request once the bodies of those still in flight pass 64 KiB,
+// and the playback position is saved the same way at the same moment. This leaves room for it.
+const KEEPALIVE_BODY_BYTES = 60 * 1024;
+// The comma between one id and the next in the serialized queue.
+const SEPARATOR_BYTES = 1;
 
 export interface PlaybackSession {
   youtube_id: string;
@@ -84,10 +89,32 @@ function deviceName(): string {
 }
 
 /** The queue to save: all of it, or a window around the current track when it is too long. */
-export function queueToSync(ids: string[], index: number): { ids: string[]; index: number } {
-  if (ids.length <= MAX_SYNCED_QUEUE_IDS) return { ids, index };
-  const start = Math.max(0, Math.min(index - Math.floor(MAX_SYNCED_QUEUE_IDS / 2), ids.length - MAX_SYNCED_QUEUE_IDS));
-  return { ids: ids.slice(start, start + MAX_SYNCED_QUEUE_IDS), index: index - start };
+export function queueToSync(ids: string[], index: number, limit = MAX_SYNCED_QUEUE_IDS): { ids: string[]; index: number } {
+  if (ids.length <= limit) return { ids, index };
+  const start = Math.max(0, Math.min(index - Math.floor(limit / 2), ids.length - limit));
+  return { ids: ids.slice(start, start + limit), index: index - start };
+}
+
+const byteLength = (text: string) => new TextEncoder().encode(text).length;
+
+interface QueueReport {
+  queue_youtube_ids: string[];
+  queue_index: number;
+}
+
+/**
+ * The report as the body of a keepalive request. One that is too large is never sent at all,
+ * so its queue is narrowed around the current track until the whole body fits.
+ */
+export function keepaliveReportBody<Report extends QueueReport>(report: Report): string {
+  const whole = JSON.stringify(report);
+  if (byteLength(whole) <= KEEPALIVE_BODY_BYTES) return whole;
+
+  const bytesWithoutQueue = byteLength(JSON.stringify({ ...report, queue_youtube_ids: [] }));
+  const largestIdBytes = Math.max(...report.queue_youtube_ids.map((id) => byteLength(JSON.stringify(id)))) + SEPARATOR_BYTES;
+  const idsThatFit = Math.floor((KEEPALIVE_BODY_BYTES - bytesWithoutQueue) / largestIdBytes);
+  const narrowed = queueToSync(report.queue_youtube_ids, report.queue_index, idsThatFit);
+  return JSON.stringify({ ...report, queue_youtube_ids: narrowed.ids, queue_index: narrowed.index });
 }
 
 interface PlaybackSyncState {
@@ -141,7 +168,7 @@ export function usePlaybackSyncWriter({ enabled, audio, isPlaying, queue, queueI
         keepalive: true,
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken() ?? '' },
-        body: JSON.stringify(report(false)),
+        body: keepaliveReportBody(report(false)),
       }).catch(() => undefined);
     };
 

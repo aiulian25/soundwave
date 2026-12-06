@@ -516,6 +516,8 @@ class RealPipelineTests(TemporaryMediaTestCase):
             mock.patch('common.url_security.check_public_http_url', return_value=(True, None)),
             # The stand-in for the internet is a plain file server, which only this extractor reads.
             mock.patch('common.ytdlp_session.ALLOWED_EXTRACTORS', ['generic']),
+            # The loopback server is the stand-in for a public site, for the connection rule too.
+            mock.patch('common.ytdlp_session.is_public_ip', return_value=True),
             mock.patch(DISK_USAGE, return_value=PLENTY_OF_DISK),
             mock.patch('task.tasks.link_audio_to_playlists.delay'),
             mock.patch('task.tasks.measure_loudness_task.delay'),

@@ -1,18 +1,22 @@
 """Download API views"""
 
 from django.db.models import Count
-from rest_framework import status
+from rest_framework import serializers, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
-from download.claims import canonical_download_url, requeue_for_explicit_request
+from download.claims import QueueLimitReached, queue_requested_downloads, requeue_for_manual_retry
 from download.cookie_health import cookie_health
 from download.models import DownloadQueue
 from download.serializers import DownloadQueueSerializer, AddToDownloadSerializer
 from common.permissions import WithinQuotaLimits
 from common.views import ApiBaseView, AuthenticatedOwnerAccess
 
-# The activity centre polls filter=all every few seconds and never renders 'ignored'
-# tombstones, so they are excluded and the feed is capped.
+# The most rows one response carries, whatever the filter. The activity centre polls
+# filter=all every few seconds and never renders 'ignored' tombstones, so it leaves them out.
 ACTIVITY_FEED_LIMIT = 200
+OFFSET_PARAMETER = 'offset'
+NEWEST_FIRST = ('-added_date', '-id')
+QUEUE_ORDER = (*DownloadQueue._meta.ordering, 'id')
 
 
 class DownloadListView(ApiBaseView):
@@ -20,38 +24,44 @@ class DownloadListView(ApiBaseView):
     permission_classes = [AuthenticatedOwnerAccess, WithinQuotaLimits]
 
     def get(self, request):
-        """Get download queue. filter=<status> narrows by status; filter=all returns every row."""
+        """Get download queue, at most ACTIVITY_FEED_LIMIT rows at a time.
+
+        filter=<status> narrows by status; filter=all covers every status but 'ignored'.
+        `next_offset` is the `offset` that continues the list, or null at its end.
+        """
         status_filter = request.query_params.get('filter', 'pending')
+        offset = serializers.IntegerField(min_value=0).run_validation(request.query_params.get(OFFSET_PARAMETER, 0))
         queryset = DownloadQueue.objects.filter(owner=request.user)
         if status_filter and status_filter != 'all':
-            queryset = queryset.filter(status=status_filter)
+            queryset = queryset.filter(status=status_filter).order_by(*QUEUE_ORDER)
         else:
-            queryset = queryset.exclude(status='ignored').order_by('-added_date')[:ACTIVITY_FEED_LIMIT]
-        serializer = DownloadQueueSerializer(queryset, many=True)
-        return Response({'data': serializer.data})
+            queryset = queryset.exclude(status='ignored').order_by(*NEWEST_FIRST)
+
+        # One row more than a page holds says whether another page follows, without a count.
+        rows = list(queryset[offset:offset + ACTIVITY_FEED_LIMIT + 1])
+        has_more = len(rows) > ACTIVITY_FEED_LIMIT
+        serializer = DownloadQueueSerializer(rows[:ACTIVITY_FEED_LIMIT], many=True)
+        next_offset = offset + ACTIVITY_FEED_LIMIT if has_more else None
+        return Response({'data': serializer.data, 'next_offset': next_offset})
 
     def post(self, request):
         """Add to download queue and optionally auto-start downloads"""
         serializer = AddToDownloadSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-
-        created_items = []
         auto_start = serializer.validated_data.get('auto_start', False)
-        
-        for url in serializer.validated_data['urls']:
-            item, created = DownloadQueue.objects.get_or_create(
-                owner=request.user,
-                url=canonical_download_url(url),
-                defaults={'auto_start': auto_start}
-            )
-            created_items.append(item)
-            
-            # Start a new row, or one that is stuck in a state that would never produce the track
-            if auto_start and (created or requeue_for_explicit_request(item)):
-                from task.tasks import download_audio_task
-                download_audio_task.delay(item.id)
 
-        response_serializer = DownloadQueueSerializer(created_items, many=True)
+        try:
+            rows, rows_to_start = queue_requested_downloads(
+                request.user, serializer.validated_data['urls'], auto_start,
+            )
+        except QueueLimitReached as refusal:
+            raise PermissionDenied(str(refusal)) from refusal
+
+        from task.tasks import download_audio_task
+        for row in rows_to_start:
+            download_audio_task.delay(row.id)
+
+        response_serializer = DownloadQueueSerializer(rows, many=True)
         return Response(response_serializer.data, status=status.HTTP_201_CREATED)
 
     def delete(self, request):
@@ -79,14 +89,11 @@ class RetryFailedView(ApiBaseView):
                     owner=request.user,
                     status='failed'
                 )
-                download.status = 'pending'
-                download.error_message = f'Manual retry: {download.error_message or ""}'
-                download.retry_count = 0
-                download.save()
-                
+                requeue_for_manual_retry(download)
+
                 from task.tasks import download_audio_task
                 download_audio_task.delay(download.id)
-                
+
                 return Response({
                     'detail': 'Download queued for retry',
                     'id': download.id
@@ -105,11 +112,8 @@ class RetryFailedView(ApiBaseView):
             
             count = 0
             for download in failed:
-                download.status = 'pending'
-                download.error_message = f'Manual retry: {download.error_message or ""}'
-                download.retry_count = 0
-                download.save()
-                
+                requeue_for_manual_retry(download)
+
                 from task.tasks import download_audio_task
                 download_audio_task.delay(download.id)
                 count += 1

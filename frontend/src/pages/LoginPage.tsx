@@ -21,9 +21,10 @@ import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/br
 import { userAPI, ensureCsrfCookie } from '../api/client';
 import { useTranslation } from 'react-i18next';
 import { isDismissedPasskeyPrompt } from '../utils/passkeys';
+import { BrowserDataNotCleared } from '../utils/accountData';
 
 interface LoginPageProps {
-  onLoginSuccess: (passwordChangeRequired?: boolean, accountId?: number) => void;
+  onLoginSuccess: (passwordChangeRequired?: boolean, accountId?: number) => Promise<void>;
 }
 
 export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
@@ -77,8 +78,12 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
       const options = await userAPI.passkeyLoginOptions();
       const credential = await startAuthentication({ optionsJSON: options.data });
       const response = await userAPI.passkeyLogin({ credential });
-      onLoginSuccess(response.data.user?.password_change_required === true, response.data.user?.id);
+      await onLoginSuccess(response.data.user?.password_change_required === true, response.data.user?.id);
     } catch (passkeyError) {
+      if (passkeyError instanceof BrowserDataNotCleared) {
+        setError(t('login.errors.browserDataNotCleared'));
+        return;
+      }
       if (!isDismissedPasskeyPrompt(passkeyError)) {
         setError(t('login.errors.passkeyFailed'));
       }
@@ -103,8 +108,12 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
         return;
       }
 
-      onLoginSuccess(response.data.user?.password_change_required === true, response.data.user?.id);
+      await onLoginSuccess(response.data.user?.password_change_required === true, response.data.user?.id);
     } catch (err: any) {
+      if (err instanceof BrowserDataNotCleared) {
+        setError(t('login.errors.browserDataNotCleared'));
+        return;
+      }
       const data = err.response?.data;
       
       // Check for lockout

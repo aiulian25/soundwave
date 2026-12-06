@@ -34,6 +34,11 @@ def _remove_logging_failure(paths):
         logger.warning(error)
 
 
+def remove_local_files_after_commit(paths):
+    """A rolled-back transaction can restore a row but never its bytes, so those go last."""
+    transaction.on_commit(lambda: _remove_logging_failure(paths))
+
+
 class LocalAudio(models.Model):
     """User-uploaded local audio files"""
     
@@ -65,6 +70,7 @@ class LocalAudio(models.Model):
     
     # Cover art
     cover_art = models.ImageField(upload_to='local_audio_covers/%Y/%m/', null=True, blank=True)
+    cover_art_size = models.BigIntegerField(default=0, help_text="Cover art size in bytes")
     
     # Metadata
     original_filename = models.CharField(max_length=500)
@@ -113,11 +119,14 @@ class LocalAudio(models.Model):
         return [field.path for field in (self.file, self.cover_art) if field]
 
     def delete(self, *args, **kwargs):
-        """A rolled-back transaction can restore the row but never the bytes, so those go last."""
         paths = self.stored_file_paths()
         result = super().delete(*args, **kwargs)
-        transaction.on_commit(lambda: _remove_logging_failure(paths))
+        remove_local_files_after_commit(paths)
         return result
+
+
+class InvalidItemOrder(ValueError):
+    """The order given is not every item of the playlist, each exactly once."""
 
 
 class LocalAudioPlaylist(models.Model):
@@ -134,6 +143,7 @@ class LocalAudioPlaylist(models.Model):
     
     # Playlist image
     cover_image = models.ImageField(upload_to='local_playlist_covers/', null=True, blank=True)
+    cover_image_size = models.BigIntegerField(default=0, help_text="Cover image size in bytes")
     
     # Timestamps
     created_date = models.DateTimeField(auto_now_add=True)
@@ -147,6 +157,40 @@ class LocalAudioPlaylist(models.Model):
     
     def __str__(self):
         return f"{self.owner.username} - {self.title}"
+
+    def stored_file_paths(self):
+        """Where this playlist's cover image is on disk."""
+        return [self.cover_image.path] if self.cover_image else []
+
+    def append_item(self, audio):
+        """Add the track after the last item. Returns `(item, created)`; a track already here is left as it is."""
+        with transaction.atomic():
+            # Locked, so two appends cannot both read the same last position.
+            LocalAudioPlaylist.objects.select_for_update().get(pk=self.pk)
+            last_position = self.items.aggregate(last=models.Max('position'))['last']
+            next_position = 0 if last_position is None else last_position + 1
+            return LocalAudioPlaylistItem.objects.get_or_create(
+                playlist=self, audio=audio, defaults={'position': next_position},
+            )
+
+    def reorder_items(self, item_ids):
+        """Put the items in the order of `item_ids`, or raise InvalidItemOrder and change nothing."""
+        with transaction.atomic():
+            # Locked, so items cannot be added or removed between the check and the write.
+            LocalAudioPlaylist.objects.select_for_update().get(pk=self.pk)
+            items_by_id = {item.pk: item for item in self.items.all()}
+            lists_each_item_once = len(item_ids) == len(items_by_id) and set(item_ids) == set(items_by_id)
+            if not lists_each_item_once:
+                raise InvalidItemOrder
+            for position, item_id in enumerate(item_ids):
+                items_by_id[item_id].position = position
+            LocalAudioPlaylistItem.objects.bulk_update(items_by_id.values(), ['position'])
+
+    def delete(self, *args, **kwargs):
+        paths = self.stored_file_paths()
+        result = super().delete(*args, **kwargs)
+        remove_local_files_after_commit(paths)
+        return result
 
 
 class LocalAudioPlaylistItem(models.Model):

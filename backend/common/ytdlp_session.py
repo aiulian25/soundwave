@@ -5,24 +5,82 @@ leave it unreadable, and the slower one can put back a session YouTube has alrea
 session therefore works on a private copy, and only the cookies it actually changed go back.
 
 The generic extractor stays out: it fetches any page and follows redirects to wherever they lead,
-which the public-address check on the first URL cannot see.
+which the public-address check on the first URL cannot see. Some site extractors accept a URL on
+any host too, so every connection a session opens is also held to public addresses, at the
+moment it connects: a redirect or a changed DNS answer cannot get past that.
 """
 
 import fcntl
 import os
 import shutil
 import stat
+import sys
 import tempfile
+import threading
 from contextlib import contextmanager
 
 import yt_dlp
 from yt_dlp.cookies import YoutubeDLCookieJar
+
+from common.url_security import ERROR_MESSAGES, is_public_ip
 
 COOKIES_FILE = os.environ.get('YT_COOKIES_FILE', '/app/cookies.txt')
 COOKIES_LOCK_FILE = os.path.join(tempfile.gettempdir(), 'soundwave-cookies.lock')
 PRIVATE_COOKIES_PREFIX = 'soundwave-cookies-'
 MINIMUM_COOKIE_FILE_BYTES = 100
 ALLOWED_EXTRACTORS = ['default', '-generic']
+SOCKET_CONNECT_EVENT = 'socket.connect'
+# What a refused connection says. It travels inside yt-dlp's own error text, which is how the
+# download task recognises it.
+INTERNAL_ADDRESS_MESSAGE = ERROR_MESSAGES['internal_address']
+
+
+class InternalAddressRefused(ConnectionRefusedError):
+    """A yt-dlp request tried to connect to an address that is not public."""
+
+
+_peer_policy = threading.local()
+
+
+def _refuse_internal_peers(event, arguments):
+    """Runs for every audited event in the process, so it leaves at once unless a yt-dlp
+    request is being made on this thread."""
+    if event != SOCKET_CONNECT_EVENT or not getattr(_peer_policy, 'enforced', False):
+        return
+    address = arguments[1]
+    host = address[0] if isinstance(address, tuple) else address
+    # Anything that is not a public IP address is refused: a private one, a host name the
+    # socket would resolve by itself, or a local socket path.
+    if not is_public_ip(str(host)):
+        raise InternalAddressRefused(INTERNAL_ADDRESS_MESSAGE)
+
+
+# An audit hook sees the address a socket really connects to, whichever of yt-dlp's network
+# backends opened it, and it does not depend on yt-dlp's internals, which change with every
+# release. Hooks cannot be removed, hence the per-thread switch.
+sys.addaudithook(_refuse_internal_peers)
+
+
+@contextmanager
+def _public_peers_only():
+    was_enforced = getattr(_peer_policy, 'enforced', False)
+    _peer_policy.enforced = True
+    try:
+        yield
+    finally:
+        _peer_policy.enforced = was_enforced
+
+
+def _hold_requests_to_public_peers(client):
+    """Every request of this client, redirects included, goes through its `urlopen`, on
+    whichever thread makes it. Connections the caller opens between requests are not affected."""
+    client_class = type(client)
+
+    def open_url_on_public_peers(request):
+        with _public_peers_only():
+            return client_class.urlopen(client, request)
+
+    client.urlopen = open_url_on_public_peers
 
 
 def _shared_cookies_usable():
@@ -91,8 +149,9 @@ def _private_cookie_options():
 
 @contextmanager
 def youtube_session(options):
-    """A YoutubeDL client on these options, with the cookie and extractor rules applied."""
+    """A YoutubeDL client on these options, with the cookie, extractor and address rules applied."""
     with _private_cookie_options() as cookie_options:
         session_options = {**options, 'allowed_extractors': ALLOWED_EXTRACTORS, **cookie_options}
         with yt_dlp.YoutubeDL(session_options) as client:
+            _hold_requests_to_public_peers(client)
             yield client

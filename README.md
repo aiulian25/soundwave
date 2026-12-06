@@ -281,6 +281,7 @@ Cookies expire, and YouTube can invalidate them at any time. When a failed downl
 | `POSTGRES_DB` | PostgreSQL database name | `soundwave` |
 | `POSTGRES_USER` | PostgreSQL username | `soundwave` |
 | `POSTGRES_PASSWORD` | PostgreSQL password (**required** in production) | — |
+| `DATABASE_URL` | Optional full PostgreSQL URL, used in place of the `POSTGRES_*` values when set. Percent-encode reserved characters in its user name and password (`/` as `%2F`, `@` as `%40`). The Compose files do not set it | — |
 | `DJANGO_DEBUG` | Enable Django debug mode | `False` |
 | `ALLOW_LOCAL_NETWORK` | Allow access from 192.168.x.x local network IPs | `false` |
 | `SECURE_COOKIES` | Cookie security: `auto`, `true`, or `false` | `auto` |
@@ -345,7 +346,7 @@ docker exec soundwave python manage.py remove_orphan_artwork          # dry run:
 docker exec soundwave python manage.py remove_orphan_artwork --apply
 ```
 
-One download is limited by `MAX_DOWNLOAD_BYTES` (4 GiB), `MAX_DOWNLOAD_DURATION_SECONDS` (24 hours) and `MIN_FREE_DISK_BYTES` (1 GiB must stay free); all three can be set in the environment. Downloading and converting one track may take up to `DOWNLOAD_TASK_SOFT_LIMIT_SECONDS` (4 hours): converting a long mix is slow on a small server, about 30 minutes for three hours of audio; the default Original quality does not convert. Downloads run in their own worker, `DOWNLOAD_WORKER_CONCURRENCY` (2) at a time, so lyrics, artwork and syncs never wait behind them.
+One download is limited by `MAX_DOWNLOAD_BYTES` (4 GiB), `MAX_DOWNLOAD_DURATION_SECONDS` (24 hours) and `MIN_FREE_DISK_BYTES` (1 GiB must stay free); all three can be set in the environment. Downloading and converting one track may take up to `DOWNLOAD_TASK_SOFT_LIMIT_SECONDS` (4 hours): converting a long mix is slow on a small server, about 30 minutes for three hours of audio; the default Original quality does not convert. Downloads run in their own worker, `DOWNLOAD_WORKER_CONCURRENCY` (2) at a time, so lyrics, artwork and syncs never wait behind them. An account can hold up to `MAX_UNFINISHED_DOWNLOADS_PER_USER` (10,000) queued downloads that have not completed; past that, links it adds itself are refused until the queue is cleared or drains. Subscriptions keep syncing, and admin accounts are not limited.
 
 ## What SoundWave contacts
 
@@ -513,6 +514,8 @@ pip install -r requirements.txt
 python manage.py migrate
 python manage.py runserver
 ```
+
+`requirements.txt` is a generated lock: every package, indirect ones included, pinned to one version with hashes. To add or change a dependency, edit `requirements.in` and regenerate the lock with the command at the top of that file.
 
 ### Frontend Development
 

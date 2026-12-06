@@ -1,6 +1,7 @@
 """The cookie and extractor rules every yt-dlp session gets. Synthetic cookies, loopback only."""
 import http.server
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -9,9 +10,11 @@ from unittest import mock
 import yt_dlp
 from django.test import SimpleTestCase
 from yt_dlp.cookies import YoutubeDLCookieJar
+from yt_dlp.networking.exceptions import RequestError
 
 from common import ytdlp_session
-from common.ytdlp_session import youtube_session
+from common.url_security import ERROR_MESSAGES
+from common.ytdlp_session import InternalAddressRefused, youtube_session
 from task.tasks import COOKIES_REFRESH_MARKER, is_permanently_unavailable, mark_cookie_errors
 
 COOKIE_DOMAIN = '.example.test'
@@ -206,3 +209,113 @@ class ExtractorConfinementTests(SimpleTestCase):
             ]
 
         self.assertIn('youtube', suitable)
+
+
+FIRST_HOST = '127.0.0.1'
+INTERNAL_HOST = '127.0.0.2'
+# Never connected to: the hook is called directly with it.
+A_PUBLIC_ADDRESS = '8.8.8.8'
+A_DOCUMENTATION_ONLY_ADDRESS = '203.0.113.7'
+A_PRIVATE_ADDRESS = '10.0.0.5'
+# A made-up identifier in the shape one of yt-dlp's any-host extractors accepts.
+ANY_HOST_EXTRACTOR_PATH = f"/mediasite/Play/{'a' * 32}1d"
+
+
+class PublicPeerTests(SimpleTestCase):
+    """SUS-01: a session connects only to public addresses, on the first request and after a redirect.
+
+    Two loopback servers stand in for a site and for an internal service. Nothing leaves the machine.
+    """
+
+    def setUp(self):
+        self.internal = self.serve(INTERNAL_HOST, redirect_to=None)
+        internal_url = f'http://{INTERNAL_HOST}:{self.internal.server_port}/internal-only'
+        self.first = self.serve(FIRST_HOST, redirect_to=internal_url)
+        self.first_url = f'http://{FIRST_HOST}:{self.first.server_port}'
+
+    def serve(self, host, redirect_to):
+        requests = []
+
+        class Recorder(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(302 if redirect_to else 200)
+                if redirect_to:
+                    self.send_header('Location', redirect_to)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *arguments):
+                pass
+
+        server = http.server.ThreadingHTTPServer((host, 0), Recorder)
+        server.requests = requests
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def treating_the_first_server_as_public(self):
+        return mock.patch('common.ytdlp_session.is_public_ip', side_effect=lambda address: address == FIRST_HOST)
+
+    def connect_plainly(self, server):
+        socket.create_connection((server.server_address[0], server.server_port), timeout=2).close()
+
+    def test_a_request_to_a_private_address_never_connects(self):
+        with youtube_session(QUIET) as client:
+            with self.assertRaises(RequestError) as refused:
+                client.urlopen(f'{self.first_url}/start')
+
+        self.assertIn(ERROR_MESSAGES['internal_address'], str(refused.exception))
+        self.assertEqual(self.first.requests, [])
+
+    def test_a_redirect_to_a_private_address_is_not_followed(self):
+        with self.treating_the_first_server_as_public(), youtube_session(QUIET) as client:
+            with self.assertRaises(RequestError):
+                client.urlopen(f'{self.first_url}/start')
+
+        self.assertEqual(self.first.requests, ['/start'])
+        self.assertEqual(self.internal.requests, [])
+
+    def test_an_extractor_that_accepts_any_host_cannot_be_redirected_inside(self):
+        with self.treating_the_first_server_as_public(), youtube_session(QUIET) as client:
+            with self.assertRaises(yt_dlp.utils.DownloadError):
+                client.extract_info(f'{self.first_url}{ANY_HOST_EXTRACTOR_PATH}', download=False)
+
+        self.assertEqual(self.first.requests, [ANY_HOST_EXTRACTOR_PATH])
+        self.assertEqual(self.internal.requests, [])
+
+    def test_the_callers_own_connections_are_left_alone(self):
+        with youtube_session(QUIET) as client:
+            self.connect_plainly(self.internal)
+            with self.assertRaises(RequestError):
+                client.urlopen(f'{self.first_url}/start')
+            self.connect_plainly(self.internal)
+
+        self.connect_plainly(self.internal)
+
+    def test_only_connections_made_during_a_request_on_this_thread_are_judged(self):
+        def connecting_to(address):
+            return 'socket.connect', (None, (address, 443))
+
+        not_public = (
+            A_PRIVATE_ADDRESS, '169.254.169.254', '::1', A_DOCUMENTATION_ONLY_ADDRESS, 'internal.example.test',
+        )
+        elsewhere = []
+
+        def judge_on_another_thread():
+            ytdlp_session._refuse_internal_peers(*connecting_to(A_PRIVATE_ADDRESS))
+            elsewhere.append('allowed')
+
+        ytdlp_session._refuse_internal_peers(*connecting_to(A_PRIVATE_ADDRESS))
+        with ytdlp_session._public_peers_only():
+            ytdlp_session._refuse_internal_peers(*connecting_to(A_PUBLIC_ADDRESS))
+            ytdlp_session._refuse_internal_peers('open', ('/etc/hostname', 'r', 0))
+            for refused_address in not_public:
+                with self.subTest(refused_address), self.assertRaises(InternalAddressRefused):
+                    ytdlp_session._refuse_internal_peers(*connecting_to(refused_address))
+            other_thread = threading.Thread(target=judge_on_another_thread)
+            other_thread.start()
+            other_thread.join()
+
+        self.assertEqual(elsewhere, ['allowed'])

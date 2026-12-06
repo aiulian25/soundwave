@@ -21,7 +21,16 @@ function withinTimeLimit(work: Promise<unknown>): Promise<unknown> {
   });
 }
 
-async function runClear(beforeClearing?: () => Promise<unknown>): Promise<void> {
+/** The previous account's data may still be readable, so no other account may sign in yet. */
+export class BrowserDataNotCleared extends Error {
+  constructor() {
+    super("The previous account's data could not be cleared from this browser");
+    this.name = 'BrowserDataNotCleared';
+  }
+}
+
+/** Resolves to whether everything was cleared. */
+async function runClear(beforeClearing?: () => Promise<unknown>): Promise<boolean> {
   if (beforeClearing) {
     await withinTimeLimit(beforeClearing()).catch((error) => console.error('[AccountData]', error));
   }
@@ -37,17 +46,27 @@ async function runClear(beforeClearing?: () => Promise<unknown>): Promise<void> 
   if (failures.length > 0) {
     // The owner stays recorded, so the next different account clears again.
     console.error('[AccountData] Clearing was incomplete:', failures);
-    return;
+    return false;
   }
   localStorage.removeItem(DATA_OWNER_KEY);
+  return true;
 }
 
-let pendingClear: Promise<void> = Promise.resolve();
+let pendingClear: Promise<boolean> = Promise.resolve(true);
 
-/** Every step is time-limited, so this always settles, with or without a service worker. */
-export function clearAccountData(beforeClearing?: () => Promise<unknown>): Promise<void> {
+/**
+ * Every step is time-limited, so this always settles, with or without a service worker.
+ * Never rejects: it resolves to whether everything was cleared.
+ */
+export function clearAccountData(beforeClearing?: () => Promise<unknown>): Promise<boolean> {
   pendingClear = pendingClear.then(() => runClear(beforeClearing));
   return pendingClear;
+}
+
+/** For a sign-in whose account is not known: refuses it while another account's data may remain. */
+export async function clearAccountDataForSignIn(): Promise<void> {
+  const cleared = await clearAccountData();
+  if (!cleared) throw new BrowserDataNotCleared();
 }
 
 /**
@@ -56,6 +75,9 @@ export function clearAccountData(beforeClearing?: () => Promise<unknown>): Promi
  * `adoptUnknown` is for a session that was already open: data with no recorded owner
  * predates this tracking and is almost certainly that session's, so an upgrade does not
  * delete its offline downloads. A fresh sign-in has no such assurance.
+ *
+ * Throws `BrowserDataNotCleared` when the previous data could not be cleared. The previous
+ * owner then stays recorded, so the next attempt clears again.
  */
 export async function claimBrowserData(accountId: number, { adoptUnknown = false } = {}): Promise<void> {
   await pendingClear;
@@ -64,7 +86,7 @@ export async function claimBrowserData(accountId: number, { adoptUnknown = false
   if (owner === claimant) return;
 
   const mayKeepData = owner === null && adoptUnknown;
-  if (!mayKeepData) await clearAccountData();
+  if (!mayKeepData) await clearAccountDataForSignIn();
   localStorage.setItem(DATA_OWNER_KEY, claimant);
 }
 

@@ -13,13 +13,17 @@ from audio.serializers import AudioSerializer
 from audio.serializers_radio import (
     RadioSessionSerializer,
     StartRadioSerializer,
-    RadioFeedbackSerializer,
+    RadioLikeSerializer,
+    RadioSkipSerializer,
+    SKIPPED_FEEDBACK,
 )
 from audio.radio_features import (
     rank_by_sonic_distance,
     energy_target,
     nearest_by_energy,
     high_skip_youtube_ids,
+    random_row,
+    random_sample,
     CANDIDATE_POOL_LIMIT,
     AUTODJ_SESSION_LENGTH,
     DEFAULT_CURVE,
@@ -142,13 +146,9 @@ class RadioStartView(ApiBaseView):
                 owner=user, channel_id=seed_channel_id
             ).order_by('-play_count').first()
         elif mode == 'favorites':
-            return Audio.objects.filter(
-                owner=user, is_favorite=True
-            ).order_by('?').first()
+            return random_row(Audio.objects.filter(owner=user, is_favorite=True))
         elif mode == 'discovery':
-            return Audio.objects.filter(
-                owner=user, play_count__lt=3
-            ).order_by('?').first()
+            return random_row(Audio.objects.filter(owner=user, play_count__lt=3))
         elif mode == 'recent':
             return Audio.objects.filter(
                 owner=user
@@ -312,7 +312,7 @@ class RadioNextTrackView(ApiBaseView):
                 return weighted_candidates[idx], weighted_reasons[idx]
         
         # Fallback: any track from library
-        fallback = base_qs.order_by('?').first()
+        fallback = random_row(base_qs)
         return fallback, "Random from library" if fallback else None
     
     def _get_sonic_mode_candidates(self, user, session, base_qs, variety):
@@ -425,7 +425,7 @@ class RadioNextTrackView(ApiBaseView):
         
         # 4. From liked channels
         if session.liked_channels:
-            liked_tracks = base_qs.filter(channel_id__in=session.liked_channels).order_by('?')[:3]
+            liked_tracks = random_sample(base_qs.filter(channel_id__in=session.liked_channels), 3)
             for track in liked_tracks:
                 candidates.append(track)
                 reasons.append("From a channel you like")
@@ -433,7 +433,7 @@ class RadioNextTrackView(ApiBaseView):
         # 5. Add some variety/randomness based on variety level
         if variety > 0.3:
             random_count = int(variety * 5)
-            random_tracks = base_qs.order_by('?')[:random_count]
+            random_tracks = random_sample(base_qs, random_count)
             for track in random_tracks:
                 candidates.append(track)
                 reasons.append("Discover something new")
@@ -473,8 +473,8 @@ class RadioNextTrackView(ApiBaseView):
         reasons = []
         
         # Primary: favorite tracks
-        favorites = base_qs.filter(is_favorite=True).order_by('?')
-        for track in favorites[:8]:
+        favorites = random_sample(base_qs.filter(is_favorite=True), 8)
+        for track in favorites:
             candidates.append(track)
             reasons.append("One of your favorites")
         
@@ -493,19 +493,19 @@ class RadioNextTrackView(ApiBaseView):
         reasons = []
         
         # Primary: rarely played tracks
-        rarely_played = base_qs.filter(play_count__lt=3).order_by('?')
-        for track in rarely_played[:6]:
+        rarely_played = random_sample(base_qs.filter(play_count__lt=3), 6)
+        for track in rarely_played:
             candidates.append(track)
             reasons.append("Rediscover this track")
         
         # Never played
-        never_played = base_qs.filter(play_count=0).order_by('?')
-        for track in never_played[:4]:
+        never_played = random_sample(base_qs.filter(play_count=0), 4)
+        for track in never_played:
             candidates.append(track)
             reasons.append("You haven't played this yet")
         
         # Mix in some favorites to keep it enjoyable
-        favorites = base_qs.filter(is_favorite=True).order_by('?')[:2]
+        favorites = random_sample(base_qs.filter(is_favorite=True), 2)
         for track in favorites:
             candidates.append(track)
             reasons.append("A favorite to keep things fresh")
@@ -525,7 +525,7 @@ class RadioNextTrackView(ApiBaseView):
         
         # Mix in some older favorites
         if variety > 0.4:
-            favorites = base_qs.filter(is_favorite=True).order_by('?')[:2]
+            favorites = random_sample(base_qs.filter(is_favorite=True), 2)
             for track in favorites:
                 candidates.append(track)
                 reasons.append("An old favorite")
@@ -562,6 +562,14 @@ class RadioNextTrackView(ApiBaseView):
         return queryset.filter(q_objects)
 
 
+NOT_THE_CURRENT_TRACK_MESSAGE = 'Feedback is only accepted for the track this radio session is playing'
+
+
+def _not_the_current_track():
+    """Radio learns only from the track it chose last. A replayed or hand-picked track is not that."""
+    return Response({'error': NOT_THE_CURRENT_TRACK_MESSAGE}, status=status.HTTP_409_CONFLICT)
+
+
 class RadioSkipView(ApiBaseView):
     """Report that a track was skipped"""
     
@@ -574,16 +582,18 @@ class RadioSkipView(ApiBaseView):
                 status=status.HTTP_404_NOT_FOUND
             )
         
-        youtube_id = request.data.get('youtube_id')
-        listen_duration = request.data.get('listen_duration', 0)
-        track_duration = request.data.get('track_duration', 0)
-        
-        if not youtube_id:
+        feedback = RadioSkipSerializer(data=request.data)
+        if not feedback.is_valid():
             return Response(
-                {'error': 'youtube_id is required'},
+                {'error': 'Invalid data', 'details': feedback.errors},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+        youtube_id = feedback.validated_data['youtube_id']
+        listen_duration = feedback.validated_data['listen_duration']
+        track_duration = feedback.validated_data['track_duration']
+        if youtube_id != session.current_youtube_id:
+            return _not_the_current_track()
+
         # Get track info for learning
         try:
             audio = Audio.objects.get(youtube_id=youtube_id, owner=request.user)
@@ -604,7 +614,7 @@ class RadioSkipView(ApiBaseView):
             user=request.user,
             youtube_id=youtube_id,
             channel_id=channel_id,
-            feedback_type='skipped',
+            feedback_type=SKIPPED_FEEDBACK,
             seed_youtube_id=session.seed_youtube_id,
             radio_mode=session.mode,
             listen_duration=listen_duration,
@@ -629,17 +639,19 @@ class RadioLikeView(ApiBaseView):
                 status=status.HTTP_404_NOT_FOUND
             )
         
-        youtube_id = request.data.get('youtube_id')
-        feedback_type = request.data.get('feedback_type', 'played')  # 'played', 'liked', 'repeated'
-        listen_duration = request.data.get('listen_duration', 0)
-        track_duration = request.data.get('track_duration', 0)
-        
-        if not youtube_id:
+        feedback = RadioLikeSerializer(data=request.data)
+        if not feedback.is_valid():
             return Response(
-                {'error': 'youtube_id is required'},
+                {'error': 'Invalid data', 'details': feedback.errors},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+        youtube_id = feedback.validated_data['youtube_id']
+        feedback_type = feedback.validated_data['feedback_type']
+        listen_duration = feedback.validated_data['listen_duration']
+        track_duration = feedback.validated_data['track_duration']
+        if youtube_id != session.current_youtube_id:
+            return _not_the_current_track()
+
         # Get track info for learning
         try:
             audio = Audio.objects.get(youtube_id=youtube_id, owner=request.user)

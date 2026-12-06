@@ -1,6 +1,8 @@
 """Views for local audio files"""
 
-from rest_framework import viewsets, status
+from functools import partial
+
+from rest_framework import serializers, viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -9,19 +11,106 @@ from rest_framework.exceptions import PermissionDenied
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
-from django.db.models import F, Q, Value
+from django.db.models import Count, F, Prefetch, Q, Sum, Value
 from django.db.models.functions import Greatest
 
-from audio.models_local import LocalAudio, LocalAudioPlaylist, LocalAudioPlaylistItem
+from audio.models_local import (
+    InvalidItemOrder,
+    LocalAudio,
+    LocalAudioPlaylist,
+    LocalAudioPlaylistItem,
+    remove_local_files_after_commit,
+)
 from audio.serializers_local import (
+    BYTES_PER_MB,
+    items_in_order,
     LocalAudioSerializer,
     LocalAudioUploadSerializer,
     LocalAudioPlaylistSerializer,
     LocalAudioPlaylistItemSerializer,
 )
+from common.pagination import PAGE_SIZE, paginated_response
 from common.permissions import IsOwnerOrAdmin
 
 BYTES_PER_GB = 1024 ** 3
+QUOTA_EXCEEDED_MESSAGE = 'Storage quota of {quota_gb} GB would be exceeded'
+# (upload field, column holding its size in bytes)
+TRACK_COVER_FIELDS = ('cover_art', 'cover_art_size')
+PLAYLIST_COVER_FIELDS = ('cover_image', 'cover_image_size')
+ITEM_ORDER_REQUIRED_MESSAGE = 'item_order is required (array of item IDs)'
+ITEM_ORDER_INCOMPLETE_MESSAGE = 'item_order must list every item in this playlist exactly once'
+
+
+def _upload_bytes(upload):
+    return upload.size if upload else 0
+
+
+def _cover_on_record(instance, cover_fields):
+    """`(path, size)` of the cover stored now, or `(None, 0)`.
+
+    Read again, so a concurrent replacement is never judged from a stale copy.
+    """
+    if instance is None:
+        return None, 0
+    cover_field, cover_size_field = cover_fields
+    instance.refresh_from_db(fields=cover_fields)
+    cover = getattr(instance, cover_field)
+    return (cover.path if cover else None), getattr(instance, cover_size_field)
+
+
+def _remove_replaced_cover(replaced_path, instance, cover_field):
+    if replaced_path is None:
+        return
+    current_cover = getattr(instance, cover_field)
+    # An upload can be given the name of a cover whose file had gone missing: that file is the new cover.
+    if current_cover and current_cover.path == replaced_path:
+        return
+    remove_local_files_after_commit([replaced_path])
+
+
+def _adjust_usage_counter(owner_pk, changed_bytes):
+    # Let the database do the arithmetic: a concurrent upload cannot clobber the counter, and
+    # no other field on the account row is rewritten. Greatest(..., 0) keeps an already
+    # under-counted total from going negative.
+    get_user_model().objects.filter(pk=owner_pk).update(
+        storage_used_gb=Greatest(F('storage_used_gb') + changed_bytes / BYTES_PER_GB, Value(0.0))
+    )
+
+
+def _save_within_quota(serializer, owner_pk, cover_fields, audio_bytes=0, **fields):
+    """Save through the serializer only if the bytes it adds fit the owner's quota.
+
+    New audio and a new cover count in full; a cover that replaces another counts for the
+    difference, and the replaced file is removed once the change has committed. Nothing is
+    written for a refused upload.
+    """
+    cover_field, cover_size_field = cover_fields
+    uploads = serializer.validated_data
+    cover_changes = cover_field in uploads
+    if not cover_changes and not audio_bytes:
+        return serializer.save(**fields)
+
+    cover_bytes = _upload_bytes(uploads.get(cover_field))
+    if cover_changes:
+        fields[cover_size_field] = cover_bytes
+
+    with transaction.atomic():
+        # Re-read the row under a lock so two concurrent uploads cannot both observe the same
+        # usage and both pass the check. select_for_update is a no-op on SQLite (no
+        # SELECT ... FOR UPDATE), which serializes writers anyway.
+        account = get_user_model().objects.select_for_update().get(pk=owner_pk)
+        replaced_path, replaced_bytes = None, 0
+        if cover_changes:
+            replaced_path, replaced_bytes = _cover_on_record(serializer.instance, cover_fields)
+        added_bytes = audio_bytes + cover_bytes - replaced_bytes
+        would_exceed = added_bytes > 0 and account.storage_used_bytes() + added_bytes > account.storage_quota_bytes
+        if would_exceed and not account.has_unlimited_storage:
+            raise PermissionDenied(QUOTA_EXCEEDED_MESSAGE.format(quota_gb=account.storage_quota_gb))
+
+        instance = serializer.save(**fields)
+        _adjust_usage_counter(owner_pk, added_bytes)
+        _remove_replaced_cover(replaced_path, instance, cover_field)
+    return instance
 
 
 class LocalAudioViewSet(viewsets.ModelViewSet):
@@ -84,37 +173,21 @@ class LocalAudioViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         """Set owner on creation, enforcing the storage quota atomically."""
         user = self.request.user
+        audio_bytes = serializer.validated_data['file'].size
+        _save_within_quota(serializer, user.pk, TRACK_COVER_FIELDS, audio_bytes=audio_bytes, owner=user)
 
-        with transaction.atomic():
-            # Re-read the row under a lock so two concurrent uploads cannot both observe
-            # the same pre-upload usage and both pass the check. select_for_update is a
-            # no-op on SQLite (no SELECT ... FOR UPDATE), which serializes writers anyway.
-            account = get_user_model().objects.select_for_update().get(pk=user.pk)
-            incoming_bytes = serializer.validated_data['file'].size
-            would_exceed = account.storage_used_bytes() + incoming_bytes > account.storage_quota_bytes
-            if would_exceed and not account.has_unlimited_storage:
-                raise PermissionDenied(f"Storage quota of {account.storage_quota_gb} GB would be exceeded")
-
-            local_audio = serializer.save(owner=user)
-
-            # Let the database do the arithmetic: a concurrent upload cannot clobber the
-            # counter, and no other field on the account row is rewritten.
-            file_size_gb = local_audio.file_size / BYTES_PER_GB
-            get_user_model().objects.filter(pk=user.pk).update(
-                storage_used_gb=F('storage_used_gb') + file_size_gb
-            )
+    def perform_update(self, serializer):
+        """A replaced cover counts against the owner's quota like any other upload."""
+        _save_within_quota(serializer, serializer.instance.owner_id, TRACK_COVER_FIELDS)
 
     def perform_destroy(self, instance):
         """Release the owner's quota when a local file is removed."""
         owner_pk = instance.owner_id
-        file_size_gb = instance.file_size / BYTES_PER_GB
+        released_bytes = instance.file_size + instance.cover_art_size
 
         with transaction.atomic():
             instance.delete()
-            # Greatest(..., 0) keeps an already under-counted total from going negative.
-            get_user_model().objects.filter(pk=owner_pk).update(
-                storage_used_gb=Greatest(F('storage_used_gb') - file_size_gb, Value(0.0))
-            )
+            _adjust_usage_counter(owner_pk, -released_bytes)
     
     @action(detail=True, methods=['post'])
     def play(self, request, pk=None):
@@ -169,17 +242,22 @@ class LocalAudioViewSet(viewsets.ModelViewSet):
     def stats(self, request):
         """Get statistics"""
         queryset = self.get_queryset()
-        
+        totals = queryset.aggregate(duration=Sum('duration'), size=Sum('file_size'))
+
         stats = {
             'total_files': queryset.count(),
             'total_artists': queryset.values('artist').distinct().count(),
             'total_albums': queryset.values('album').distinct().count(),
-            'total_duration': sum(a.duration or 0 for a in queryset),
-            'total_size_mb': sum(a.file_size for a in queryset) / (1024 * 1024),
+            'total_duration': totals['duration'] or 0,
+            'total_size_mb': (totals['size'] or 0) / BYTES_PER_MB,
             'favorites': queryset.filter(is_favorite=True).count(),
         }
         
         return Response(stats)
+
+
+# The actions whose response is the playlist itself, with its first page of items.
+ACTIONS_RETURNING_PLAYLISTS = ('list', 'retrieve', 'update', 'partial_update')
 
 
 class LocalAudioPlaylistViewSet(viewsets.ModelViewSet):
@@ -189,18 +267,47 @@ class LocalAudioPlaylistViewSet(viewsets.ModelViewSet):
     
     def get_queryset(self):
         """Filter by user"""
-        queryset = LocalAudioPlaylist.objects.prefetch_related('items__audio')
-        
+        queryset = LocalAudioPlaylist.objects.order_by('-created_date')
+
         # Regular users see only their playlists
         if not (self.request.user.is_admin or self.request.user.is_superuser):
             queryset = queryset.filter(owner=self.request.user)
-        
-        return queryset.order_by('-created_date')
+
+        if self.action not in ACTIONS_RETURNING_PLAYLISTS:
+            return queryset
+
+        # Each playlist comes with its first page of items and a count of them all; a long
+        # playlist's other items are never loaded here.
+        first_items = LocalAudioPlaylistItem.objects.select_related('audio').order_by('position', 'id')[:PAGE_SIZE]
+        return queryset.annotate(items_total=Count('items')).prefetch_related(
+            Prefetch('items', queryset=first_items, to_attr='first_items')
+        )
     
     def perform_create(self, serializer):
-        """Set owner on creation"""
-        serializer.save(owner=self.request.user)
+        """Set owner on creation; a cover image counts against the storage quota."""
+        user = self.request.user
+        _save_within_quota(serializer, user.pk, PLAYLIST_COVER_FIELDS, owner=user)
+
+    def perform_update(self, serializer):
+        """A replaced cover counts against the owner's quota like any other upload."""
+        _save_within_quota(serializer, serializer.instance.owner_id, PLAYLIST_COVER_FIELDS)
+
+    def perform_destroy(self, instance):
+        """Release the cover's share of the owner's quota with the playlist."""
+        owner_pk = instance.owner_id
+        released_bytes = instance.cover_image_size
+
+        with transaction.atomic():
+            instance.delete()
+            _adjust_usage_counter(owner_pk, -released_bytes)
     
+    @action(detail=True, methods=['get'])
+    def items(self, request, pk=None):
+        """The playlist's items, a page at a time"""
+        playlist = self.get_object()
+        item_serializer = partial(LocalAudioPlaylistItemSerializer, context={'request': request})
+        return paginated_response(request, items_in_order(playlist), item_serializer)
+
     @action(detail=True, methods=['post'])
     def add_item(self, request, pk=None):
         """Add audio to playlist"""
@@ -221,17 +328,8 @@ class LocalAudioPlaylistViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_404_NOT_FOUND
             )
         
-        # Get next position
-        last_item = playlist.items.order_by('-position').first()
-        position = (last_item.position + 1) if last_item else 0
-        
-        # Create item
-        item, created = LocalAudioPlaylistItem.objects.get_or_create(
-            playlist=playlist,
-            audio=audio,
-            defaults={'position': position}
-        )
-        
+        item, created = playlist.append_item(audio)
+
         if not created:
             return Response(
                 {'error': 'Audio already in playlist'},
@@ -270,19 +368,15 @@ class LocalAudioPlaylistViewSet(viewsets.ModelViewSet):
     def reorder(self, request, pk=None):
         """Reorder playlist items"""
         playlist = self.get_object()
-        item_order = request.data.get('item_order', [])
-        
-        if not item_order:
-            return Response(
-                {'error': 'item_order is required (array of item IDs)'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # Update positions
-        for position, item_id in enumerate(item_order):
-            LocalAudioPlaylistItem.objects.filter(
-                playlist=playlist,
-                id=item_id
-            ).update(position=position)
-        
+        item_ids_field = serializers.ListField(child=serializers.IntegerField(), allow_empty=False)
+        try:
+            item_order = item_ids_field.run_validation(request.data.get('item_order'))
+        except serializers.ValidationError:
+            return Response({'error': ITEM_ORDER_REQUIRED_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            playlist.reorder_items(item_order)
+        except InvalidItemOrder:
+            return Response({'error': ITEM_ORDER_INCOMPLETE_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
+
         return Response({'message': 'Playlist reordered'})

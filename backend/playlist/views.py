@@ -326,10 +326,13 @@ class PlaylistExportView(ApiBaseView):
             return Response({'error': refused.message}, status=refused.status)
 
         busy_message = 'An export is already in progress. Please wait for it to finish.'
-        if ExportJob.objects.filter(owner=request.user, status__in=ACTIVE_STATUSES).exists():
-            return Response({'error': busy_message}, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
-        if estimated_bytes > settings.EXPORT_SYNC_MAX_BYTES:
+        def refused_or_queued():
+            """The response when this export does not run in this request, or None when it does."""
+            if ExportJob.objects.filter(owner=request.user, status__in=ACTIVE_STATUSES).exists():
+                return Response({'error': busy_message}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+            if estimated_bytes <= settings.EXPORT_SYNC_MAX_BYTES:
+                return None
             job = ExportJob.objects.create(
                 owner=request.user,
                 playlist=playlist,
@@ -339,11 +342,22 @@ class PlaylistExportView(ApiBaseView):
             transaction.on_commit(lambda: build_playlist_export.delay(str(job.pk)))
             return Response({'job_id': str(job.pk), 'status': job.status}, status=status.HTTP_202_ACCEPTED)
 
-        # Best-effort guard: one synchronous export per user at a time, so a single user
-        # cannot tie up multiple workers with concurrent multi-track ffmpeg runs.
+        # One export per account at a time. The lock is taken before the check for an active
+        # job, so two requests cannot both pass it. A queued job blocks the next request by
+        # its own row, so the lock is released as soon as that exists; a synchronous export
+        # has no row and holds the lock until it has finished.
         lock_key = f'playlist_export_lock:{request.user.id}'
         if not cache.add(lock_key, True, timeout=_EXPORT_LOCK_TIMEOUT_SECONDS):
             return Response({'error': busy_message}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+        try:
+            early_response = refused_or_queued()
+        except Exception:
+            cache.delete(lock_key)
+            raise
+        if early_response is not None:
+            cache.delete(lock_key)
+            return early_response
+
         try:
             slot = take_sync_slot()
         except ExportRefused as refused:
