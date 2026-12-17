@@ -33,11 +33,15 @@ def absolute_media_path(file_path):
     return Path(settings.MEDIA_ROOT) / file_path
 
 
+def media_file_present(file_path):
+    """A placeholder contributes nothing, and a stored path alone is not proof of a file."""
+    return bool(file_path) and absolute_media_path(file_path).is_file()
+
+
 def count_files_on_disk(tracks):
     """How many of these Audio rows have their file present, not merely a stored path."""
-    # ponytail: one stat per track, store the verified state on Audio if a huge library makes this slow
-    stored_paths = tracks.exclude(file_path='').values_list('file_path', flat=True)
-    return sum(absolute_media_path(stored_path).is_file() for stored_path in stored_paths)
+    stored_paths = tracks.exclude(file_path='').order_by().values_list('file_path', flat=True).iterator()
+    return sum(media_file_present(path) for path in stored_paths)
 
 
 def contained_media_path(file_path):
@@ -176,27 +180,45 @@ def refuse_if_over_quota(owner):
         raise _quota_refusal(owner)
 
 
-def reserve_download(queue_id, owner_id, reserved_bytes):
-    """Hold capacity for a download. Counted only while the row is `downloading`, so any
-    way out of that status (done, failed, cancelled, lease expired) releases it by itself.
-    """
-    from download.models import DownloadQueue
+def lock_storage_owner(owner_id):
+    """Serialize reservations and publication before locking any queue row."""
     from user.models import Account
 
-    if shutil.disk_usage(settings.MEDIA_ROOT).free - reserved_bytes < settings.MIN_FREE_DISK_BYTES:
-        raise IngestionRefused(f'{DISK_FULL_MARKER} Not enough free disk space for this download.')
+    # Allow a takeover to check its owner foreign key at commit while we wait for its row.
+    return Account.objects.select_for_update(no_key=True).filter(pk=owner_id).first()
+
+
+def reserve_download(queue_id, owner_id, reserved_bytes, *, claim_token):
+    """Replace this claim's estimate. Return False for a lost claim and raise
+    IngestionRefused if the current worker lacks space.
+    """
+    from download.models import DownloadQueue
+
+    if claim_token is None:
+        return False
 
     with transaction.atomic():
-        # The lock serialises one owner's reservations, so concurrent ones cannot overspend.
-        account = Account.objects.select_for_update().get(pk=owner_id)
-        over_quota = account.storage_used_bytes() + reserved_bytes > account.storage_quota_bytes
-        if over_quota and not account.has_unlimited_storage:
+        account = lock_storage_owner(owner_id)
+        if account is None:
+            return False
+        claim = DownloadQueue.objects.filter(
+            pk=queue_id, owner_id=owner_id, status='downloading', claim_token=claim_token,
+        )
+        held = claim.select_for_update().values_list('reserved_bytes', flat=True).first()
+        if held is None:
+            return False
+
+        if shutil.disk_usage(settings.MEDIA_ROOT).free - reserved_bytes < settings.MIN_FREE_DISK_BYTES:
+            raise IngestionRefused(f'{DISK_FULL_MARKER} Not enough free disk space for this download.')
+
+        projected_usage = account.storage_used_bytes() - held + reserved_bytes
+        if projected_usage > account.storage_quota_bytes and not account.has_unlimited_storage:
             raise _quota_refusal(account)
-        DownloadQueue.objects.filter(pk=queue_id).update(reserved_bytes=reserved_bytes)
+        return claim.update(reserved_bytes=reserved_bytes) > 0
 
 
 def refuse_if_settling_exceeds_quota(account, queue_item, replaced_bytes, file_size):
-    """Final check against actual bytes; the caller holds the claim's row lock."""
+    """Check actual bytes while the caller holds both the owner and claim locks."""
     used_by_everything_else = account.storage_used_bytes() - queue_item.reserved_bytes - replaced_bytes
     if used_by_everything_else + file_size > account.storage_quota_bytes and not account.has_unlimited_storage:
         raise _quota_refusal(account)

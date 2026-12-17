@@ -7,11 +7,13 @@ from datetime import timedelta
 from celery import shared_task
 from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
+from django.db.models import Q
 from django.utils import timezone
 
 from audio.export import exportable_playlist_tracks, write_playlist_zip
 from audio.export_limits import (
     JOB_SLOT,
+    cleanup_job_after_commit,
     new_scratch_dir,
     release_slot,
     remove_scratch_dir,
@@ -20,6 +22,7 @@ from audio.export_limits import (
     take_slot,
 )
 from audio.models_export import (
+    STATUS_CANCELED,
     STATUS_EXPIRED,
     STATUS_FAILED,
     STATUS_QUEUED,
@@ -31,6 +34,7 @@ from audio.models_export import (
 logger = logging.getLogger(__name__)
 
 SLOT_RETRY_SECONDS = 30
+JOB_SLOT_LIFETIME_SECONDS = settings.EXPORT_JOB_SOFT_LIMIT_SECONDS + 120
 RESULT_LIFETIME = timedelta(hours=1)
 # Running this long is well past the task's own hard limit, so only a killed worker leaves a job so.
 ABANDONED_AFTER = timedelta(hours=2)
@@ -53,14 +57,16 @@ def _finish(job_id, **fields):
 
 
 def _fail(job, work_dir, message):
-    if work_dir:
-        remove_scratch_dir(work_dir)
-    _finish(job.pk, status=STATUS_FAILED, error_message=message, scratch_dir='')
+    _finish(job.pk, status=STATUS_FAILED, error_message=message)
+    # A concurrent cancel may have won. Either way, the writer has stopped.
+    cleanup_job_after_commit(job.pk, work_dir)
 
 
 def _run_export(job):
     work_dir = new_scratch_dir()
-    ExportJob.objects.filter(pk=job.pk).update(scratch_dir=str(work_dir))
+    if not ExportJob.objects.filter(pk=job.pk, status=STATUS_RUNNING).update(scratch_dir=str(work_dir)):
+        remove_scratch_dir(work_dir)
+        return
     try:
         tracks = exportable_playlist_tracks(job.playlist)
 
@@ -74,6 +80,7 @@ def _run_export(job):
             tracks, job.options, work_dir, job.playlist.title or job.playlist.playlist_id,
             still_wanted=still_wanted, report_progress=report_progress,
         )
+        file_bytes = outcome.path.stat().st_size if outcome.exported_count else 0
     except SoftTimeLimitExceeded:
         _fail(job, work_dir, TOO_LONG_MESSAGE)
         return
@@ -94,13 +101,12 @@ def _run_export(job):
         job.pk,
         status=STATUS_READY,
         file_name=outcome.path.name,
-        file_bytes=outcome.path.stat().st_size,
+        file_bytes=file_bytes,
         summary={'omitted': outcome.omitted, 'warnings': outcome.warnings},
         expires_at=timezone.now() + RESULT_LIFETIME,
     )
     if not finished:
-        remove_scratch_dir(work_dir)
-        ExportJob.objects.filter(pk=job.pk).update(scratch_dir='')
+        cleanup_job_after_commit(job.pk, work_dir)
 
 
 @shared_task(
@@ -111,7 +117,7 @@ def _run_export(job):
 )
 def build_playlist_export(self, job_id):
     """Runs one export at a time, so background downloads always keep a worker."""
-    slot = take_slot(JOB_SLOT, 1, settings.EXPORT_JOB_SOFT_LIMIT_SECONDS + 120)
+    slot = take_slot(JOB_SLOT, 1, JOB_SLOT_LIFETIME_SECONDS)
     if slot is None:
         if ExportJob.objects.filter(pk=job_id, status=STATUS_QUEUED).exists():
             self.apply_async(args=[job_id], countdown=SLOT_RETRY_SECONDS)
@@ -125,15 +131,6 @@ def build_playlist_export(self, job_id):
             _run_export(ExportJob.objects.select_related('playlist').get(pk=job_id))
     finally:
         release_slot(slot)
-
-
-def _give_up(jobs, message):
-    for job in jobs:
-        if job.scratch_dir:
-            remove_scratch_dir(job.scratch_dir)
-        ExportJob.objects.filter(pk=job.pk, status=job.status).update(
-            status=STATUS_FAILED, error_message=message, scratch_dir='',
-        )
 
 
 def _resend_lost_queued_jobs(now):
@@ -157,23 +154,33 @@ def sweep_export_scratch():
     """
     now = timezone.now()
 
-    expired = ExportJob.objects.filter(status=STATUS_READY, expires_at__lte=now)
-    for job in expired:
-        if job.scratch_dir:
-            remove_scratch_dir(job.scratch_dir)
-        ExportJob.objects.filter(pk=job.pk).update(status=STATUS_EXPIRED, scratch_dir='')
+    expired = ExportJob.objects.filter(status=STATUS_READY, expires_at__lte=now).update(status=STATUS_EXPIRED)
+    abandoned = ExportJob.objects.filter(status=STATUS_RUNNING, started_at__lte=now - ABANDONED_AFTER).update(
+        status=STATUS_FAILED, error_message=FAILED_MESSAGE,
+    )
+    never_started = ExportJob.objects.filter(status=STATUS_QUEUED, created_at__lte=now - QUEUED_GIVE_UP_AFTER).update(
+        status=STATUS_FAILED, error_message=WAITED_TOO_LONG_MESSAGE,
+    )
 
-    abandoned = list(ExportJob.objects.filter(status=STATUS_RUNNING, started_at__lte=now - ABANDONED_AFTER))
-    _give_up(abandoned, FAILED_MESSAGE)
-    never_started = list(ExportJob.objects.filter(status=STATUS_QUEUED, created_at__lte=now - QUEUED_GIVE_UP_AFTER))
-    _give_up(never_started, WAITED_TOO_LONG_MESSAGE)
+    # Only published results have an expiry. A canceled conversion may still
+    # be writing, so allow its full worker lease, regardless of time in queue.
+    cutoff = now - timedelta(seconds=JOB_SLOT_LIFETIME_SECONDS)
+    safe_to_discard = Q(expires_at__isnull=False) | Q(started_at__lte=cutoff) | Q(
+        started_at__isnull=True, created_at__lte=cutoff,
+    )
+    pending = ExportJob.objects.exclude(scratch_dir='').filter(
+        Q(status__in=(STATUS_EXPIRED, STATUS_FAILED)) | (Q(status=STATUS_CANCELED) & safe_to_discard)
+    )
+    for job_id in pending.values_list('pk', flat=True):
+        cleanup_job_after_commit(job_id)
+
     resent = _resend_lost_queued_jobs(now)
 
     known_dirs = set(ExportJob.objects.exclude(scratch_dir='').values_list('scratch_dir', flat=True))
     for orphan in removable_orphan_dirs(known_dirs):
         remove_scratch_dir(orphan)
 
-    return (f'{len(expired)} expired, {len(abandoned)} abandoned, '
-            f'{len(never_started)} never started, {len(resent)} resent')
+    return (f'{expired} expired, {abandoned} abandoned, '
+            f'{never_started} never started, {len(resent)} resent')
 
 

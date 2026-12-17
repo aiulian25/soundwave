@@ -11,9 +11,9 @@ from audio.storage_service import (
     DOWNLOAD_TOO_LARGE_MARKER,
     IngestionRefused,
     absolute_media_path,
-    count_files_on_disk,
     estimated_download_bytes,
     finished_download_path,
+    media_file_present,
     owner_download_template,
     refuse_if_over_quota,
     refuse_if_settling_exceeds_quota,
@@ -34,14 +34,16 @@ from download.cookie_health import COOKIES_FILE_ACCESS_MARKER, COOKIES_REFRESH_M
 from download.models import DownloadQueue
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import islice
 from django.utils import timezone
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Exists, Q
 from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist
 from importlib.util import find_spec
 from pathlib import Path
+from uuid import uuid4
 import os
 import logging
 
@@ -55,23 +57,26 @@ INVALID_CHANNEL_FAILURE_THRESHOLD = int(os.environ.get('INVALID_CHANNEL_FAILURE_
 # download_playlist_task during a sync and read by link_audio_to_playlists so a
 # freshly-downloaded track is attached to its playlist(s) WITHOUT re-fetching every
 # playlist from YouTube per track. The old behaviour made N downloads x P playlists
-# yt-dlp extract_info calls, which triggered rate-limiting. Keyed by the PUBLIC YouTube
-# playlist_id (safely shared across users subscribed to the same playlist); the value is
-# a list of video ids preserving playlist order (so track position can be derived).
+# yt-dlp extract_info calls, which triggered rate-limiting. Each committed listing gets
+# its own key so an old callback cannot overwrite another scan or a new subscription.
 PLAYLIST_YTIDS_CACHE_PREFIX = 'playlist_ytids:'
 PLAYLIST_YTIDS_CACHE_TTL = 24 * 60 * 60  # 24h; refreshed on every sync (beat runs ~15m)
 
 
-def _cache_playlist_video_ids(playlist_id, ordered_ids):
+def _playlist_video_ids_key(playlist):
+    return f'{PLAYLIST_YTIDS_CACHE_PREFIX}{playlist.pk}:{playlist.listing_token}'
+
+
+def _cache_playlist_video_ids(playlist, ordered_ids):
     """Best-effort cache of a playlist's ordered video-id list for post-download linkage."""
     try:
         cache.set(
-            f'{PLAYLIST_YTIDS_CACHE_PREFIX}{playlist_id}',
+            _playlist_video_ids_key(playlist),
             list(ordered_ids),
             PLAYLIST_YTIDS_CACHE_TTL,
         )
     except Exception as exc:  # cache is best-effort — never break a sync over it
-        logger.debug('Could not cache playlist video ids for %s: %s', playlist_id, exc)
+        logger.debug('Could not cache playlist video ids for %s: %s', playlist.pk, exc)
 
 
 # --- Download audio-quality resolution (F1) --------------------------------------
@@ -116,10 +121,9 @@ def _resolve_download_quality(queue_item):
     channel subscription and that channel isn't 'auto') > the owner's
     `UserConfig.audio_quality` > the default (original, no conversion).
     """
-    # Per-channel override — channel-subscription downloads stamp `channel_name`.
-    if queue_item.channel_name:
+    if queue_item.source_channel_id:
         channel = Channel.objects.filter(
-            owner=queue_item.owner, channel_name=queue_item.channel_name
+            owner_id=queue_item.owner_id, channel_id=queue_item.source_channel_id,
         ).first()
         if channel and channel.download_quality and channel.download_quality.strip().lower() != 'auto':
             return channel.download_quality
@@ -357,7 +361,7 @@ def is_deleted_or_private_entry(entry):
     like '[Deleted video]' or '[Private video]'.
     """
     title = (entry.get('title') or '').strip().lower()
-    return title in DELETED_VIDEO_TITLES
+    return title in DELETED_VIDEO_TITLES or entry.get('availability') == 'private'
 
 
 @dataclass(frozen=True)
@@ -394,6 +398,37 @@ def read_remote_snapshot(info):
     )
 
 
+def _retire_obsolete_pending_downloads(playlist, positions):
+    """A superseded batch must not restart via resume_pending_downloads."""
+    from playlist.models import Playlist
+
+    if not playlist.playlist_id:
+        return
+    obsolete = DownloadQueue.objects.filter(
+        owner_id=playlist.owner_id, source_playlist_id=playlist.playlist_id,
+        auto_start=True, status='pending',
+    ).exclude(youtube_id='').exclude(youtube_id__in=positions)
+    remaining = set(obsolete.values_list('youtube_id', flat=True))
+    if not remaining:
+        return
+
+    # The queue is unique per owner and URL. Keep shared work under a surviving
+    # source, rechecking its complete listing under the same lock used by deletion.
+    others = Playlist.objects.filter(owner_id=playlist.owner_id, playlist_type='youtube').exclude(pk=playlist.pk)
+    for pk, ids in others.values_list('pk', 'remote_video_ids').iterator():
+        if remaining.isdisjoint(ids):
+            continue
+        other = others.select_for_update().filter(pk=pk).first()
+        if other is None:
+            continue
+        shared = remaining.intersection(other.remote_video_ids)
+        obsolete.filter(youtube_id__in=shared).update(source_playlist_id=other.playlist_id)
+        remaining.difference_update(shared)
+        if not remaining:
+            return
+    obsolete.filter(youtube_id__in=remaining).delete()
+
+
 def apply_complete_snapshot(playlist, snapshot):
     """Make memberships match a verified scan, all or nothing. Returns how many were detached.
 
@@ -415,9 +450,8 @@ def apply_complete_snapshot(playlist, snapshot):
         for item in moved:
             item.position = positions[item.audio.youtube_id]
         PlaylistItem.objects.bulk_update(moved, ['position'], batch_size=POSITION_UPDATE_BATCH_SIZE)
-        detached, _ = PlaylistItem.objects.filter(playlist=playlist).exclude(
-            audio__youtube_id__in=positions
-        ).delete()
+        detached = playlist.detach_for_snapshot(positions)
+        _retire_obsolete_pending_downloads(playlist, positions)
         playlist.remote_video_ids = snapshot.ordered_ids
         playlist.item_count = len(positions)
         playlist.remote_unavailable_count = len(deleted_or_private_ids - held_ids)
@@ -465,9 +499,22 @@ def mark_cookie_errors(error_message):
     return message
 
 
+def _lock_channel_subscription(channel):
+    """Only the latest attempt on this subscription can publish its window or failure."""
+    return Channel.objects.select_for_update().filter(
+        pk=channel.pk, owner_id=channel.owner_id, channel_id=channel.channel_id,
+        refresh_token=channel.refresh_token,
+    ).first()
+
+
+@transaction.atomic
 def register_channel_sync_failure(channel, error_message):
     """Record channel sync failure and optionally auto-disable invalid subscriptions."""
+    channel = _lock_channel_subscription(channel)
+    if channel is None:
+        return
     safe_error = mark_cookie_errors(error_message)[:1000]
+    channel.refresh_token = None
     channel.sync_status = 'failed'
     channel.error_message = safe_error
     channel.last_failed_sync = timezone.now()
@@ -498,6 +545,7 @@ def register_channel_sync_failure(channel, error_message):
 
     channel.save(
         update_fields=[
+            'refresh_token',
             'sync_status',
             'error_message',
             'last_failed_sync',
@@ -540,43 +588,54 @@ def _publish_download(queue_id, claim_token, info, file_path, out_ext, file_size
         if queue_item is None:
             return False
 
-        existing_audio = Audio.objects.filter(owner_id=queue_item.owner_id, youtube_id=info['id']).first()
+        existing_audio = Audio.objects.select_for_update().filter(
+            owner_id=queue_item.owner_id, youtube_id=info['id'],
+        ).first()
         replaced_bytes = existing_audio.file_size if existing_audio else 0
         refuse_if_settling_exceeds_quota(queue_item.owner, queue_item, replaced_bytes, file_size)
 
-        # Create Audio object, or repair an existing one in place (a re-download can land
-        # on a new path), so its lyrics, history, progress and memberships survive.
+        # Account backups omit these provider fields. Use the same representation
+        # for a restored placeholder as for a newly discovered track.
+        provider_fields = {
+            'description': info.get('description') or '',
+            'chapters': [
+                {'title': c.get('title', ''), 'start': c.get('start_time'), 'end': c.get('end_time')}
+                for c in (info.get('chapters') or [])
+            ],
+            'view_count': info.get('view_count', 0) or 0,
+            'like_count': info.get('like_count', 0) or 0,
+        }
         audio, created = Audio.objects.get_or_create(
             owner=queue_item.owner,
             youtube_id=info['id'],
             defaults={
                 'title': title_of(info),
-                'description': info.get('description', ''),
+                **provider_fields,
                 'channel_id': info.get('channel_id', ''),
                 'channel_name': info.get('channel', 'Unknown'),
                 'duration': info.get('duration', 0),
                 'file_path': file_path,
                 'file_size': file_size,
                 'audio_format': out_ext,
-                # Capture chapter markers (F2) — empty list when the video has none.
-                'chapters': [
-                    {'title': c.get('title', ''), 'start': c.get('start_time'), 'end': c.get('end_time')}
-                    for c in (info.get('chapters') or [])
-                ],
                 'thumbnail_url': info.get('thumbnail', ''),
                 'published_date': datetime.strptime(info.get('upload_date', '20230101'), '%Y%m%d'),
-                'view_count': info.get('view_count', 0) or 0,
-                'like_count': info.get('like_count', 0) or 0,
             }
         )
 
+        first_file = created or not audio.file_path
         if not created:
+            fields = ['file_path', 'file_size', 'audio_format']
+            if first_file:
+                for field, value in provider_fields.items():
+                    if value and not getattr(audio, field):
+                        setattr(audio, field, value)
+                        fields.append(field)
             if audio.file_path and audio.file_path != file_path:
                 remove_after_commit(audio.file_path)
             audio.file_path = file_path
             audio.file_size = file_size
             audio.audio_format = out_ext
-            audio.save(update_fields=['file_path', 'file_size', 'audio_format'])
+            audio.save(update_fields=fields)
 
         queue_item.status = 'completed'
         queue_item.completed_date = timezone.now()
@@ -584,19 +643,16 @@ def _publish_download(queue_id, claim_token, info, file_path, out_ext, file_size
         queue_item.title = title_of(info, '')
         queue_item.claim_token = None
         queue_item.lease_expires_at = None
+        queue_item.reserved_bytes = 0
         queue_item.save()
 
-    # The artwork is kept now, while the video and its thumbnail certainly still exist.
-    archive_track_artwork(audio)
-
-    # Queue a task to link this audio to playlists (optimized - runs after download)
-    # This prevents blocking the download task with expensive playlist lookups
-    link_audio_to_playlists.delay(audio.id, queue_item.owner_id)
-
-    # Measure loudness asynchronously (F9) so the download task stays fast.
-    if created:
-        measure_loudness_task.delay(audio.id)
-        extract_features_task.delay(audio.id)  # F16 sonic features, async, never blocks
+        # Wait for the outer commit. A failed callback must not suppress the others.
+        transaction.on_commit(lambda: archive_track_artwork(audio), robust=True)
+        transaction.on_commit(lambda: link_audio_to_playlists.delay(audio.pk, audio.owner_id), robust=True)
+        if first_file and audio.loudness_lufs is None:
+            transaction.on_commit(lambda: measure_loudness_task.delay(audio.pk), robust=True)
+        if first_file and not audio.feature_vector:
+            transaction.on_commit(lambda: extract_features_task.delay(audio.pk), robust=True)
 
     return True
 
@@ -658,7 +714,11 @@ def download_audio_task(queue_id):
                 # Metadata first, so nothing is transferred for a source that would be refused.
                 source = ydl.extract_info(queue_item.url, download=False)
                 refuse_unsuitable_source(source)
-                reserve_download(queue_id, queue_item.owner_id, estimated_download_bytes(source))
+                if not reserve_download(
+                    queue_id, queue_item.owner_id, estimated_download_bytes(source), claim_token=claim_token,
+                ):
+                    logger.info("download_audio_task: claim on %s was lost before transfer", queue_id)
+                    return
                 info = ydl.process_ie_result(source, download=True)
 
         file_path = finished_download_path(info)
@@ -696,10 +756,14 @@ def download_channel_task(channel_id):
     """Smart sync: Download only NEW audio from channel (not already downloaded)"""
     channel = None
     try:
-        channel = Channel.objects.get(id=channel_id)
-        channel.sync_status = 'syncing'
-        channel.error_message = ''
-        channel.save(update_fields=['sync_status', 'error_message'])
+        with transaction.atomic():
+            channel = Channel.objects.select_for_update().filter(pk=channel_id).first()
+            if channel is None:
+                return f"Channel {channel_id} no longer exists"
+            channel.refresh_token = uuid4()
+            channel.sync_status = 'syncing'
+            channel.error_message = ''
+            channel.save(update_fields=['refresh_token', 'sync_status', 'error_message'])
         
         url = f"https://www.youtube.com/channel/{channel.channel_id}/videos"
         
@@ -710,6 +774,7 @@ def download_channel_task(channel_id):
             'no_warnings': True,
             'extract_flat': True,
             'socket_timeout': 30,
+            'extractor_args': RAISE_ON_INCOMPLETE_LISTING,
         }
         if channel.sync_depth and channel.sync_depth > 0:
             ydl_opts['playlistend'] = channel.sync_depth
@@ -721,13 +786,16 @@ def download_channel_task(channel_id):
         try:
             with youtube_session(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
+                # Apply the depth to provider slots before deduplicating. A lazy
+                # listing must finish inside the session, outside the row lock.
+                listing = info.get('entries') if info else None
+                entries = list(islice(listing, channel.sync_depth or None)) if listing is not None else []
         except Exception as yt_error:
             register_channel_sync_failure(channel, str(yt_error))
             logger.warning('[ChannelSync] YouTube fetch failed for "%s": %s', channel.channel_name, yt_error)
             return 'Failed to fetch channel videos'
 
-        entries = info.get('entries') if info else None
-        if not info or not entries:
+        if not entries:
             register_channel_sync_failure(
                 channel,
                 'Failed to fetch channel videos (YouTube may be rate-limiting or cookies may be needed)'
@@ -735,7 +803,37 @@ def download_channel_task(channel_id):
             logger.warning('[ChannelSync] Empty response for channel "%s" (ID: %s)',
                           channel.channel_name, channel.channel_id)
             return 'Failed to fetch channel videos'
-            
+
+        # playlist_count can describe all 100 videos even when we asked for 25.
+        declared = info.get('playlist_count') or 0
+        if channel.sync_depth:
+            declared = min(declared, channel.sync_depth)
+        snapshot = read_remote_snapshot({'entries': entries, 'playlist_count': declared})
+        return _apply_channel_listing(channel, snapshot)
+    except Exception as e:
+        if channel is not None:
+            register_channel_sync_failure(channel, str(e))
+        raise
+
+
+def _channel_file_counts(channel, window_ids):
+    """Check each channel file once, including older files kept outside the listing."""
+    tracks = Audio.objects.filter(owner_id=channel.owner_id, channel_id=channel.channel_id).exclude(file_path='')
+    downloaded = available = 0
+    for video_id, path in tracks.order_by().values_list('youtube_id', 'file_path').iterator():
+        if media_file_present(path):
+            downloaded += 1
+            if video_id in window_ids:
+                available += 1
+    return downloaded, available
+
+
+def _apply_channel_listing(subscription, snapshot):
+    with transaction.atomic():
+        channel = _lock_channel_subscription(subscription)
+        if channel is None:
+            return f"Channel {subscription.pk} no longer exists or sync was superseded"
+
         # Get list of already downloaded video IDs
         existing_ids = set(Audio.objects.filter(
             owner=channel.owner
@@ -749,13 +847,8 @@ def download_channel_task(channel_id):
         skipped = 0
         skipped_unavailable = 0
             
-        for entry in info['entries']:
-            if not entry:
-                continue
-                
-            video_id = entry.get('id')
-            if not video_id:
-                continue
+        for entry in snapshot.entries:
+            video_id = entry['id']
                 
             # SMART SYNC: Skip if already downloaded
             if video_id in existing_ids:
@@ -763,7 +856,7 @@ def download_channel_task(channel_id):
                 continue
                 
             # Skip permanently unavailable videos (copyright blocked, private, etc.)
-            if video_id in unavailable_ids:
+            if video_id in unavailable_ids or is_deleted_or_private_entry(entry):
                 skipped_unavailable += 1
                 continue
                 
@@ -774,8 +867,8 @@ def download_channel_task(channel_id):
                 defaults={
                     'youtube_id': video_id,
                     'title': title_of(entry),
-                    # Stamp the source channel so download_audio_task can honor this
-                    # channel's download_quality (F1).
+                    # The label is for display. Never take over an existing URL.
+                    'source_channel_id': channel.channel_id,
                     'channel_name': channel.channel_name,
                     'status': 'pending',
                     'auto_start': True
@@ -784,22 +877,33 @@ def download_channel_task(channel_id):
             
             if created:
                 new_videos += 1
-                download_audio_task.delay(queue_item.id)
+                transaction.on_commit(lambda pk=queue_item.pk: download_audio_task.delay(pk))
             
-        # Update channel status
-        channel.sync_status = 'success'
-        channel.downloaded_count = count_files_on_disk(
-            Audio.objects.filter(owner=channel.owner, channel_id=channel.channel_id)
-        )
+        # Private entries with IDs still occupy a slot. Only an archived
+        # file makes one of those slots playable.
+        window_ids = {entry['id'] for entry in snapshot.entries}
+        channel.downloaded_count, available = _channel_file_counts(channel, window_ids)
+        channel.refresh_token = None
         channel.error_message = ''
         channel.consecutive_sync_failures = 0
-        changed_fields = ['sync_status', 'downloaded_count', 'error_message', 'consecutive_sync_failures']
-        snapshot = read_remote_snapshot(info)
-        if not channel.sync_depth and snapshot.is_complete:
+        changed_fields = ['refresh_token', 'sync_status', 'downloaded_count', 'error_message', 'consecutive_sync_failures']
+        if snapshot.is_complete and channel.sync_depth == subscription.sync_depth:
+            channel.sync_status = 'success'
+            channel.window_depth = subscription.sync_depth
+            channel.window_total = len(window_ids)
+            channel.window_available = available
+            changed_fields.extend(['window_depth', 'window_total', 'window_available', 'last_refreshed'])
+        else:
+            channel.sync_status = 'stale'
+        # Only the depth used for this fetch determines whether it was capped.
+        if not subscription.sync_depth and snapshot.is_complete:
             channel.video_count = len(snapshot.entries)
             changed_fields.append('video_count')
         channel.save(update_fields=changed_fields)
-            
+
+        if channel.sync_status == 'stale':
+            return f"Channel '{channel.channel_name}' sync window unverified, {new_videos} new audio(s) queued"
+
         if new_videos == 0:
             msg = f"Channel '{channel.channel_name}' up to date ({skipped} already downloaded"
             if skipped_unavailable > 0:
@@ -811,11 +915,6 @@ def download_channel_task(channel_id):
         if skipped_unavailable > 0:
             msg += f", {skipped_unavailable} unavailable skipped"
         return msg
-    
-    except Exception as e:
-        if channel is not None:
-            register_channel_sync_failure(channel, str(e))
-        raise
 
 
 @shared_task(bind=True, name="subscribe_to_playlist")
@@ -899,34 +998,14 @@ def subscribe_to_channel(self, user_id, channel_url):
     from django.contrib.auth import get_user_model
     from channel.models import Channel
     from common.src.youtube_metadata import get_channel_metadata
-    import re
+    from common.youtube_urls import parse_channel_reference
     
     User = get_user_model()
     user = User.objects.get(id=user_id)
     
-    # Extract channel ID from URL
-    patterns = [
-        r'youtube\.com/channel/(UC[\w-]+)',
-        r'youtube\.com/@([\w-]+)',
-        r'youtube\.com/c/([\w-]+)',
-        r'youtube\.com/user/([\w-]+)',
-    ]
-    
-    channel_id = None
-    for pattern in patterns:
-        match = re.search(pattern, channel_url)
-        if match:
-            channel_id = match.group(1)
-            break
-    
-    if not channel_id and channel_url.startswith('UC') and len(channel_url) == 24:
-        channel_id = channel_url
-    
-    if not channel_id:
-        channel_id = channel_url  # Try as-is
-    
-    # Fetch metadata (this resolves handles to actual channel IDs)
-    metadata = get_channel_metadata(channel_id)
+    # Jobs queued before the API started sending parsed references still carry URLs.
+    reference = parse_channel_reference(channel_url, queued=True)
+    metadata = get_channel_metadata(reference)
     if not metadata:
         raise ValueError("Failed to fetch channel metadata")
     
@@ -1035,24 +1114,39 @@ def download_playlist_task(playlist_id, force=False):
     - Retry previously permanently-unavailable videos
     - Verify existing audio files on disk and re-download missing ones
     """
-    from playlist.models import Playlist, PlaylistItem
-    from django.utils import timezone as dj_timezone
-    
-    sync_start = dj_timezone.now()
-    
-    try:
-        playlist = Playlist.objects.get(id=playlist_id)
-    except Playlist.DoesNotExist:
-        logger.info('[PlaylistSync] Playlist %s no longer exists', playlist_id)
-        return f"Playlist {playlist_id} no longer exists"
+    from playlist.models import Playlist
+
+    # Reserve this attempt, then let a deletion or another refresh proceed during provider I/O.
+    token = uuid4()
+    with transaction.atomic():
+        playlist = Playlist.objects.select_for_update().filter(pk=playlist_id).first()
+        if playlist is None:
+            logger.info('[PlaylistSync] Playlist %s no longer exists', playlist_id)
+            return f"Playlist {playlist_id} no longer exists"
+        # Explicit refresh is allowed even when automatic downloads are off.
+        subscription = Playlist.objects.filter(
+            pk=playlist.pk, owner_id=playlist.owner_id, playlist_id=playlist.playlist_id,
+            playlist_type=playlist.playlist_type, subscribed=playlist.subscribed,
+            auto_download=playlist.auto_download, active=playlist.active,
+        )
+        subscription.update(refresh_token=token, sync_status='syncing', error_message='')
+
+    claimed = subscription.filter(refresh_token=token, sync_status='syncing')
+
+    def release_obsolete_attempt():
+        # Settings changed during I/O. Never release a newer worker's claim.
+        Playlist.objects.filter(pk=playlist_id, refresh_token=token, sync_status='syncing').update(
+            sync_status='stale', refresh_token=None,
+        )
+
+    def record_failure(message):
+        # A rolled-back model instance still has the rejected changes in memory.
+        if not claimed.update(sync_status='failed', error_message=message, refresh_token=None):
+            release_obsolete_attempt()
 
     try:
         logger.info('[PlaylistSync] Starting sync for "%s" (owner: %s, force: %s)', 
                     playlist.title, playlist.owner.username, force)
-        
-        playlist.sync_status = 'syncing'
-        playlist.error_message = ''
-        playlist.save(update_fields=['sync_status', 'error_message'])
         
         url = f"https://www.youtube.com/playlist?list={playlist.playlist_id}"
         
@@ -1071,20 +1165,35 @@ def download_playlist_task(playlist_id, force=False):
         except Exception as yt_error:
             # YouTube may be rate-limiting, down, or blocking our IP/region
             error_msg = f'YouTube fetch failed: {str(yt_error)[:200]}'
-            playlist.sync_status = 'failed'
-            playlist.error_message = error_msg
-            playlist.save(update_fields=['sync_status', 'error_message'])
+            record_failure(error_msg)
             logger.warning('[PlaylistSync] YouTube fetch failed for "%s": %s', playlist.title, yt_error)
             return f"Failed to fetch playlist"
         
         entries = info.get('entries') if info else None
         if not info or not entries:
-            playlist.sync_status = 'failed'
-            playlist.error_message = 'YouTube returned empty playlist (removed or rate-limited)'
-            playlist.save(update_fields=['sync_status', 'error_message'])
+            record_failure('YouTube returned empty playlist (removed or rate-limited)')
             logger.warning('[PlaylistSync] Empty response for playlist "%s" (ID: %s)', 
                           playlist.title, playlist.playlist_id)
             return f"Failed to fetch playlist items"
+
+        snapshot = read_remote_snapshot(info)
+        result = _apply_playlist_listing(claimed, subscription, snapshot, info, force)
+        if result is None:
+            release_obsolete_attempt()
+            return 'Playlist no longer exists or refresh was superseded'
+        return result
+    except Exception as exc:
+        record_failure(str(exc))
+        raise
+
+
+def _apply_playlist_listing(claimed, subscription, snapshot, info, force):
+    from playlist.models import PlaylistItem
+
+    with transaction.atomic():
+        playlist = claimed.select_for_update().first()
+        if playlist is None:
+            return None
 
         # Refresh playlist thumbnail from latest yt-dlp metadata
         # (handles case where thumbnail_url was empty at subscribe time
@@ -1098,19 +1207,12 @@ def download_playlist_task(playlist_id, force=False):
             playlist.thumbnail_url = new_thumbnail
             logger.info('[PlaylistSync] Refreshed thumbnail for "%s"', playlist.title)
 
-        snapshot = read_remote_snapshot(info)
-
-        # Cache this playlist's ordered video-id list up front (before any download is
-        # queued) so post-download linkage (link_audio_to_playlists) can attach the new
-        # tracks with NO extra yt-dlp calls.
-        _cache_playlist_video_ids(playlist.playlist_id, snapshot.ordered_ids)
-
         # Get list of permanently unavailable videos (copyright, private, etc.)
         # When force=True, retry everything including previously unavailable
         unavailable_ids = set() if force else get_permanently_unavailable_ids(playlist.owner)
 
         # Queue only NEW videos (not already downloaded)
-        new_videos = 0
+        queue_ids = []
         skipped = 0
         skipped_unavailable = 0
         skipped_deleted = 0
@@ -1140,11 +1242,9 @@ def download_playlist_task(playlist_id, force=False):
                 )
                 # When force=True, verify the file actually exists on disk
                 # But NEVER delete local files for deleted/private YouTube videos
-                if force and not entry_is_deleted and audio_obj.file_path:
-                    full_path = str(absolute_media_path(audio_obj.file_path))
-                    if not os.path.isfile(full_path):
-                        logger.warning('Force recheck: file missing for %s (%s), re-downloading',
-                                       audio_obj.youtube_id, audio_obj.file_path)
+                if force and not entry_is_deleted:
+                    if not audio_obj.file_path or not os.path.isfile(str(absolute_media_path(audio_obj.file_path))):
+                        logger.info('Force recheck: no local file for %s', audio_obj.youtube_id)
                         # Keep the row: deleting it would cascade lyrics, history and progress.
                         file_needs_repair = True
                         # Fall through to queue a new download below
@@ -1173,14 +1273,16 @@ def download_playlist_task(playlist_id, force=False):
 
             # This is NEW content - add to download queue
             # First check for existing queue item
-            existing_queue_item = DownloadQueue.objects.filter(
+            existing_queue_item = DownloadQueue.objects.select_for_update().filter(
                 owner=playlist.owner,
                 youtube_id=video_id
             ).first()
             created = False
 
-            # The user dismissed this one; only an explicit force recheck brings it back.
-            if existing_queue_item and existing_queue_item.status == 'ignored' and not force:
+            # A restored placeholder must not override an intentional deletion.
+            if existing_queue_item and existing_queue_item.status == 'ignored' and (
+                not force or (audio_obj and not audio_obj.file_path)
+            ):
                 skipped_unavailable += 1
                 continue
 
@@ -1197,15 +1299,21 @@ def download_playlist_task(playlist_id, force=False):
                         continue
                     # Update existing failed item (temporary failures only). A forced sync is a
                     # manual retry, so it starts a fresh automatic-retry budget.
+                    if existing_queue_item.status == 'ignored':
+                        existing_queue_item.source_playlist_id = playlist.playlist_id
+                        existing_queue_item.source_channel_id = None
                     existing_queue_item.status = 'pending'
                     existing_queue_item.error_message = ''
                     existing_queue_item.retry_count = 0 if force else existing_queue_item.retry_count + 1
-                    existing_queue_item.save()
+                    existing_queue_item.auto_start = True
+                    existing_queue_item.save(update_fields=[
+                        'status', 'error_message', 'retry_count', 'auto_start', 'source_playlist_id', 'source_channel_id',
+                    ])
                     queue_item = existing_queue_item
                     created = True  # Treat as newly created for triggering download
                 else:
                     # Create new item
-                    queue_item, created = DownloadQueue.objects.get_or_create(
+                    queue_item, created = DownloadQueue.objects.select_for_update().get_or_create(
                         owner=playlist.owner,
                         url=f"https://www.youtube.com/watch?v={video_id}",
                         defaults={
@@ -1221,9 +1329,7 @@ def download_playlist_task(playlist_id, force=False):
                         existing_queue_item = queue_item
 
                 if created:
-                    new_videos += 1
-                    # Trigger download task for NEW video
-                    download_audio_task.delay(queue_item.id)
+                    queue_ids.append(queue_item.pk)
             if existing_queue_item and not created:
                 # Item is already pending, downloading, or completed
                 if existing_queue_item.status == 'completed':
@@ -1239,19 +1345,19 @@ def download_playlist_task(playlist_id, force=False):
                         # Queue shows completed but audio or its file doesn't exist - reset and redownload
                         existing_queue_item.status = 'pending'
                         existing_queue_item.error_message = 'Audio missing, re-downloading'
-                        existing_queue_item.save()
-                        new_videos += 1
-                        download_audio_task.delay(existing_queue_item.id)
+                        existing_queue_item.auto_start = True
+                        existing_queue_item.source_playlist_id = playlist.playlist_id
+                        existing_queue_item.source_channel_id = None
+                        existing_queue_item.save(update_fields=[
+                            'status', 'error_message', 'auto_start', 'source_playlist_id', 'source_channel_id',
+                        ])
+                        queue_ids.append(existing_queue_item.pk)
                 elif existing_queue_item.status == 'pending':
                     # Re-dispatch stuck pending items (task may have been lost)
-                    new_videos += 1
-                    download_audio_task.delay(existing_queue_item.id)
+                    queue_ids.append(existing_queue_item.pk)
                 elif existing_queue_item.status == 'downloading':
                     # Already being downloaded — don't re-dispatch, just skip
                     skipped += 1
-
-            # Create PlaylistItem for the downloaded audio (will be created after download completes)
-            # Note: Audio object might not exist yet, so we'll add a post-download hook
 
         # yt-dlp extract_flat includes [Deleted video] and [Private video] entries, so a
         # complete snapshot keeps locally archived copies of those in the playlist.
@@ -1267,8 +1373,18 @@ def download_playlist_task(playlist_id, force=False):
 
         playlist.last_refresh = timezone.now()
         playlist.refresh_local_counts()
-        playlist.save()
+        previous_key = _playlist_video_ids_key(playlist) if playlist.listing_token else None
+        playlist.listing_token = playlist.refresh_token
+        playlist.refresh_token = None
+        playlist.save(update_fields=[
+            'thumbnail_url', 'sync_status', 'error_message', 'last_refresh', 'last_updated',
+            'listing_token', 'refresh_token',
+        ])
+        # A new lookup can still fail. Only a newer commit replaces this listing.
+        current = subscription.filter(listing_token=playlist.listing_token)
+        _publish_playlist_on_commit(current, playlist, snapshot, queue_ids, previous_key)
 
+        new_videos = len(queue_ids)
         mode = 'Force recheck' if force else 'Sync'
 
         if new_videos == 0:
@@ -1291,16 +1407,30 @@ def download_playlist_task(playlist_id, force=False):
             msg += f", {skipped_retries_exhausted} awaiting manual retry"
         return msg
     
-    except Exception as e:
-        playlist.sync_status = 'failed'
-        playlist.error_message = str(e)
-        playlist.save()
-        raise
+
+def _publish_playlist_on_commit(current, playlist, snapshot, queue_ids, previous_key):
+    """Publish only the winning scan. A deleted queue row can never be claimed."""
+    def publish_listing():
+        if current.exists():
+            _cache_playlist_video_ids(playlist, snapshot.ordered_ids)
+        if previous_key:
+            cache.delete(previous_key)
+
+    # Publish the lookup before any download can finish. A lost broker notification
+    # leaves durable pending work for resume_pending_downloads, not a failed scan.
+    transaction.on_commit(publish_listing, robust=True)
+    for queue_id in queue_ids:
+        def notify(queue_id=queue_id):
+            pending = DownloadQueue.objects.filter(pk=queue_id, owner_id=playlist.owner_id, status='pending')
+            if pending.filter(Exists(current)).exists():
+                download_audio_task.delay(queue_id)
+
+        transaction.on_commit(notify, robust=True)
 
 
 @shared_task
 def link_audio_to_playlists(audio_id, user_id):
-    """Link a freshly-downloaded track to the YouTube playlists that contain it.
+    """Refresh existing memberships and link a freshly downloaded track to YouTube playlists.
 
     Membership is resolved from each playlist's cached, yt-dlp-authoritative video-id
     list (populated by download_playlist_task during sync) — NOT by re-fetching every
@@ -1315,25 +1445,37 @@ def link_audio_to_playlists(audio_id, user_id):
     try:
         User = get_user_model()
         user = User.objects.get(id=user_id)
-        audio = Audio.objects.get(id=audio_id)
+        audio = Audio.objects.get(id=audio_id, owner=user)
 
-        playlists = Playlist.objects.filter(owner=user, playlist_type='youtube')
+        owned = Playlist.objects.filter(owner=user).only('playlist_type', 'item_count', 'downloaded_count')
+        playlists = owned.filter(playlist_type='youtube')
 
         # Playlists that already contain this track — one query instead of P.
         already_linked = set(
             PlaylistItem.objects.filter(audio=audio, playlist__owner=user)
             .values_list('playlist_id', flat=True)
         )
+        # Restores create memberships before the file exists, including on custom
+        # playlists and YouTube playlists whose listing cache has since expired.
+        for playlist_id in sorted(already_linked):
+            with transaction.atomic():
+                current = owned.select_for_update().filter(pk=playlist_id).first()
+                if current is None:
+                    continue
+                # A removal while we waited must not recreate this membership.
+                item = current.items.filter(audio=audio).first()
+                if item is not None:
+                    current.refresh_member(item, created=False)
 
         linked = 0
-        for playlist in playlists:
+        for playlist in playlists.only('pk', 'listing_token'):
             if playlist.id in already_linked:
                 continue
 
             # Resolve membership from the cached id list for this playlist (no yt-dlp).
             # No cache entry (not synced recently) -> skip; the periodic sync will link
             # it later. This is what removes the per-track YouTube fetches.
-            cached_ids = cache.get(f'{PLAYLIST_YTIDS_CACHE_PREFIX}{playlist.playlist_id}')
+            cached_ids = cache.get(_playlist_video_ids_key(playlist))
             if not cached_ids or audio.youtube_id not in cached_ids:
                 continue
 
@@ -1342,14 +1484,19 @@ def link_audio_to_playlists(audio_id, user_id):
             except ValueError:
                 position = PlaylistItem.objects.filter(playlist=playlist).count()
 
-            PlaylistItem.objects.get_or_create(
-                playlist=playlist,
-                audio=audio,
-                defaults={'position': position},
-            )
-
-            playlist.refresh_local_counts()
-            linked += 1
+            # A complete refresh may have detached this track since the cache read.
+            with transaction.atomic():
+                current = playlists.select_for_update().filter(
+                    pk=playlist.pk, listing_token=playlist.listing_token,
+                ).first()
+                if current is None:
+                    continue
+                item, created = PlaylistItem.objects.get_or_create(
+                    playlist=current, audio=audio, defaults={'position': position},
+                )
+                current.refresh_member(item, created=created)
+            if created:
+                linked += 1
 
         return f"Linked audio {audio.youtube_id} to {linked} playlist(s)"
     except Exception as e:
@@ -1381,6 +1528,7 @@ def reset_stuck_downloads():
         status='failed',
         error_message='Download stuck, reset for retry',
         claim_token=None,
+        reserved_bytes=0,
         lease_expires_at=None,
     )
 
@@ -1406,10 +1554,18 @@ def retry_failed_downloads():
     retried = 0
 
     for download in failed_downloads[:20]:  # Limit to 20 per cycle
-        download.retry_count += 1
-        download.status = 'pending'
-        download.error_message = f'Retry attempt {download.retry_count}: {download.error_message or "Auto-retry"}'
-        download.save()
+        # Unsubscribe may have deleted this job since the batch was read. A
+        # full save can reinsert it or overwrite a new request for the same URL.
+        attempt = download.retry_count + 1
+        updated = DownloadQueue.objects.filter(
+            pk=download.pk, owner_id=download.owner_id, source_channel_id=download.source_channel_id,
+            status='failed', retry_count=download.retry_count,
+        ).update(
+            retry_count=attempt, status='pending',
+            error_message=f'Retry attempt {attempt}: {download.error_message or "Auto-retry"}',
+        )
+        if not updated:
+            continue
 
         # Trigger the download task
         download_audio_task.delay(download.id)

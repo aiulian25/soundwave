@@ -41,7 +41,7 @@ class PlaylistSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Playlist
-        exclude = ['remote_video_ids']
+        exclude = ['remote_video_ids', 'refresh_token', 'listing_token']
         read_only_fields = ['owner', 'created_date', 'last_updated', 'last_refresh', 'remote_unavailable_count']
 
     def get_item_count(self, obj):
@@ -77,5 +77,5 @@ class PlaylistItemSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PlaylistItem
-        fields = '__all__'
+        exclude = ['file_available']
         read_only_fields = ['added_date']

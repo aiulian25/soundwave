@@ -1,6 +1,7 @@
 """Serializers for local audio files"""
 
 from django.core.files.images import get_image_dimensions
+from django.db import transaction
 from rest_framework import serializers
 
 from audio.artwork_images import MAX_ARTWORK_BYTES, MAX_ARTWORK_PIXELS
@@ -87,6 +88,20 @@ class LocalAudioSerializer(serializers.ModelSerializer):
             'last_played',
         ]
     
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        # Multipart PUT treats an omitted checkbox as false. A rename alone must
+        # leave the favorite unchanged, including one set during validation.
+        if 'is_favorite' not in self.initial_data:
+            validated_data.pop('is_favorite', None)
+        current = LocalAudio.objects.select_for_update().get(pk=instance.pk, owner_id=instance.owner_id)
+        if validated_data:
+            for field, value in validated_data.items():
+                setattr(current, field, value)
+            # Keep FileField's upload handling and the metadata modification time.
+            current.save(update_fields=[*validated_data, 'modified_date'])
+        return current
+
     def validate_cover_art(self, value):
         return bounded_cover_image(value)
 

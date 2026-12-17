@@ -10,9 +10,10 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.exceptions import PermissionDenied
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.http import Http404
 from django.utils import timezone
 from django.db.models import Count, F, Prefetch, Q, Sum, Value
-from django.db.models.functions import Greatest
+from django.db.models.functions import Coalesce, Greatest
 
 from audio.models_local import (
     InvalidItemOrder,
@@ -29,6 +30,7 @@ from audio.serializers_local import (
     LocalAudioPlaylistSerializer,
     LocalAudioPlaylistItemSerializer,
 )
+from audio.views import toggle_favorite_response
 from common.pagination import PAGE_SIZE, paginated_response
 from common.permissions import IsOwnerOrAdmin
 
@@ -178,7 +180,11 @@ class LocalAudioViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         """A replaced cover counts against the owner's quota like any other upload."""
-        _save_within_quota(serializer, serializer.instance.owner_id, TRACK_COVER_FIELDS)
+        try:
+            _save_within_quota(serializer, serializer.instance.owner_id, TRACK_COVER_FIELDS)
+        except LocalAudio.DoesNotExist as exc:
+            # The cover quota check also reloads the track before saving it.
+            raise Http404 from exc
 
     def perform_destroy(self, instance):
         """Release the owner's quota when a local file is removed."""
@@ -193,23 +199,19 @@ class LocalAudioViewSet(viewsets.ModelViewSet):
     def play(self, request, pk=None):
         """Increment play count"""
         audio = self.get_object()
-        audio.play_count += 1
-        audio.last_played = timezone.now()
-        audio.save()
-        
+        now = timezone.now()
+        updated = LocalAudio.objects.filter(pk=audio.pk, owner_id=audio.owner_id).update(
+            play_count=F('play_count') + 1,
+            last_played=Greatest(Coalesce('last_played', now), now),
+        )
+        if not updated:
+            raise Http404
         return Response({'message': 'Play count updated'})
     
     @action(detail=True, methods=['post'])
     def toggle_favorite(self, request, pk=None):
         """Toggle favorite status"""
-        audio = self.get_object()
-        audio.is_favorite = not audio.is_favorite
-        audio.save()
-        
-        return Response({
-            'message': 'Favorite status updated',
-            'is_favorite': audio.is_favorite
-        })
+        return toggle_favorite_response(self.get_object())
     
     @action(detail=False, methods=['get'])
     def artists(self, request):

@@ -24,8 +24,11 @@ def paginated_response(request, queryset, serializer_class):
     count = queryset.count()
     start = (page - FIRST_PAGE) * PAGE_SIZE
     end = start + PAGE_SIZE
+    # The count already answers an out-of-range request. Even a valid Python
+    # integer can be too large to represent as a database OFFSET.
+    data = serializer_class(queryset[start:end], many=True).data if start < count else []
     return Response({
-        'data': serializer_class(queryset[start:end], many=True).data,
+        'data': data,
         'paginate': True,
         'count': count,
         'page': page,

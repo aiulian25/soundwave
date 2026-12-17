@@ -35,6 +35,10 @@ class DownloadQueue(models.Model):
     youtube_id = models.CharField(max_length=50, blank=True)
     title = models.CharField(max_length=500, blank=True)
     channel_name = models.CharField(max_length=200, blank=True)
+    source_channel_id = models.CharField(
+        max_length=50, null=True, blank=True, editable=False,
+        help_text="Channel subscription that queued this row",
+    )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     error_message = models.TextField(blank=True)
     retry_count = models.PositiveIntegerField(
@@ -65,6 +69,9 @@ class DownloadQueue(models.Model):
 
     class Meta:
         ordering = ['-auto_start', 'added_date']
+        indexes = [
+            models.Index(fields=['owner', 'source_channel_id'], name='download_owner_channel_idx'),
+        ]
         constraints = [
             models.UniqueConstraint(fields=['owner', 'url'], name='download_queue_unique_owner_url'),
         ]

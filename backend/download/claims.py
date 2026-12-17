@@ -16,6 +16,8 @@ from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from audio.storage_service import lock_storage_owner
+from common.youtube_urls import YOUTUBE_WATCH_HOSTS
 from download.models import DownloadQueue
 
 logger = logging.getLogger(__name__)
@@ -26,7 +28,6 @@ HEARTBEAT_INTERVAL_SECONDS = 60
 # Rows claimed before leases existed have none; give their old worker the old allowance.
 LEGACY_STUCK_AGE = timedelta(minutes=30)
 
-YOUTUBE_WATCH_HOSTS = {'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'}
 YOUTUBE_SHORT_HOST = 'youtu.be'
 YOUTUBE_SHORTS_PREFIX = '/shorts/'
 YOUTUBE_COLLECTION_PREFIXES = ('/playlist', '/channel/', '/c/', '/user/', '/@')
@@ -60,6 +61,7 @@ def claim_download(queue_id):
     claimed = DownloadQueue.objects.filter(pk=queue_id, status='pending').update(
         status='downloading',
         claim_token=token,
+        reserved_bytes=0,  # An earlier attempt's estimate must never count against this claim.
         lease_expires_at=now + LEASE_DURATION,
         started_date=now,
     )
@@ -81,14 +83,29 @@ def fail_claim(queue_id, token, error_message):
         status='failed',
         error_message=error_message,
         claim_token=None,
+        reserved_bytes=0,
         lease_expires_at=None,
     )
     return failed > 0
 
 
 def locked_claim(queue_id, token):
-    """The row, locked, if this worker may still publish. Call inside a transaction."""
-    return _held_claim(queue_id, token).select_for_update().first()
+    """Lock the owner, then the still-current claim for publication inside a transaction."""
+    if token is None:
+        return None
+    claim = _held_claim(queue_id, token)
+    owner_id = claim.values_list('owner_id', flat=True).first()
+    if owner_id is None:
+        return None
+    owner = lock_storage_owner(owner_id)
+    if owner is None:
+        return None
+
+    # The claim could have changed while we waited for another download to finish.
+    row = claim.filter(owner_id=owner.pk).select_for_update().first()
+    if row is not None:
+        row.owner = owner
+    return row
 
 
 def expired_claims():
@@ -111,10 +128,11 @@ def _make_pending_to_start(queue_item, changed_fields=()):
 
 
 def requeue_if_failed(queue_item):
-    """A failed row needs to be pending again before a new delivery may claim it."""
+    """A download requested from a track's page now belongs to that request."""
     if queue_item.status != 'failed':
         return
-    _make_pending_to_start(queue_item)
+    queue_item.source_channel_id = None
+    _make_pending_to_start(queue_item, changed_fields=['source_channel_id'])
 
 
 def requeue_for_manual_retry(queue_item):
@@ -122,9 +140,6 @@ def requeue_for_manual_retry(queue_item):
     queue_item.error_message = f'Manual retry: {queue_item.error_message or ""}'
     queue_item.retry_count = 0
     _make_pending_to_start(queue_item, changed_fields=['error_message', 'retry_count'])
-
-
-IN_PROGRESS_STATUSES = ('pending', 'downloading')
 
 
 def _track_is_in_library(queue_item):
@@ -135,19 +150,28 @@ def _track_is_in_library(queue_item):
 
 
 def requeue_for_explicit_request(queue_item):
-    """The owner asked for this link again. Returns True if the row was made pending.
+    """Return True only when this request should dispatch the locked row.
 
-    A failed or dismissed row, or a finished one whose track has since gone, would otherwise
-    stay as it is and the request would silently do nothing.
+    A pending row may be parked or already waiting for a worker. Mark the former
+    as wanted so the periodic sweep can recover it if dispatch fails.
     """
-    if queue_item.status in IN_PROGRESS_STATUSES:
+    if queue_item.status == 'pending':
+        if queue_item.auto_start:
+            return False
+        queue_item.auto_start = True
+        queue_item.save(update_fields=['auto_start'])
+        return True
+    if queue_item.status == 'downloading':
         return False
     if queue_item.status == 'completed' and _track_is_in_library(queue_item):
         return False
     queue_item.error_message = ''
     queue_item.retry_count = 0
     queue_item.completed_date = None
-    _make_pending_to_start(queue_item, changed_fields=['error_message', 'retry_count', 'completed_date'])
+    queue_item.source_channel_id = None
+    _make_pending_to_start(queue_item, changed_fields=[
+        'error_message', 'retry_count', 'completed_date', 'source_channel_id',
+    ])
     return True
 
 
@@ -186,15 +210,15 @@ def queue_requested_downloads(owner, urls, auto_start):
     rows = []
     rows_to_start = []
     with transaction.atomic():
-        # The lock serialises one owner's requests, so concurrent ones cannot overshoot together.
-        account = type(owner).objects.select_for_update().get(pk=owner.pk)
+        # Serialize submissions without blocking workers checking the owner foreign key.
+        account = type(owner).objects.select_for_update(no_key=True).get(pk=owner.pk)
         _refuse_if_queue_would_overflow(account, canonical_urls)
         for url in canonical_urls:
-            row, created = DownloadQueue.objects.get_or_create(
+            # A worker can claim a pending row independently of the account lock.
+            row, created = DownloadQueue.objects.select_for_update().get_or_create(
                 owner=owner, url=url, defaults={'auto_start': auto_start},
             )
             rows.append(row)
-            # Start a new row, or one that is stuck in a state that would never produce the track
             if auto_start and (created or requeue_for_explicit_request(row)):
                 rows_to_start.append(row)
     return rows, rows_to_start
@@ -218,12 +242,17 @@ def keep_deleted_track_away(owner, youtube_id):
     )
 
 
-def cancel_unfinished_downloads(owner, **source):
+def cancel_unfinished_downloads(owner, *, source_playlist_id=None, source_channel_id=None):
     """Removing a subscription cancels work it started; deleting the row is what cancels it.
 
     Finished tracks and `ignored` tombstones are left alone.
     """
-    return DownloadQueue.objects.filter(owner=owner, status__in=UNFINISHED_STATUSES, **source).delete()[0]
+    if bool(source_playlist_id) == bool(source_channel_id):
+        raise ValueError('Cancellation requires exactly one nonempty subscription ID.')
+    rows = DownloadQueue.objects.filter(owner=owner, status__in=UNFINISHED_STATUSES)
+    if source_channel_id:
+        return rows.filter(source_channel_id=source_channel_id).delete()[0]
+    return rows.filter(source_playlist_id=source_playlist_id).delete()[0]
 
 
 @contextmanager

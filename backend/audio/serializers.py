@@ -48,6 +48,16 @@ class AudioSerializer(serializers.ModelSerializer):
         return data
 
 
+class CompactAudioSerializer(AudioSerializer):
+    """Keep queue and menu fields. The player fetches full details for the current track."""
+    has_multiple_chapters = serializers.BooleanField(read_only=True)
+
+    class Meta(AudioSerializer.Meta):
+        fields = [
+            field for field in AudioSerializer.Meta.fields if field not in ('description', 'chapters')
+        ] + ['has_multiple_chapters']
+
+
 class RatingSerializer(serializers.Serializer):
     """The stars a track is given; UNRATED takes the rating away."""
     rating = serializers.IntegerField(min_value=UNRATED, max_value=HIGHEST_RATING)
@@ -72,6 +82,15 @@ class AudioProgressUpdateSerializer(serializers.Serializer):
     """Update audio progress"""
     position = serializers.IntegerField(min_value=0)
     completed = serializers.BooleanField(default=False)
+    writer_id = serializers.UUIDField(default=None)
+    play_number = serializers.IntegerField(min_value=1, max_value=2**31 - 1, default=None)
+    sequence = serializers.IntegerField(min_value=1, max_value=2**31 - 1, default=None)
+
+    def validate(self, attrs):
+        order = (attrs['writer_id'], attrs['play_number'], attrs['sequence'])
+        if any(order) and not all(order):
+            raise serializers.ValidationError('Supply writer_id, play_number and sequence together.')
+        return attrs
 
 
 class AudioListQuerySerializer(serializers.Serializer):

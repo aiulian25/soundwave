@@ -38,7 +38,7 @@ from task.tasks import (
 )
 from user.models import Account
 from common.ytdlp_session import INTERNAL_ADDRESS_MESSAGE
-from download.claims import canonical_download_url, claim_download, keep_claim_alive, renew_claim
+from download.claims import canonical_download_url, claim_download, keep_claim_alive, queue_requested_downloads, renew_claim
 from download.cookie_health import (
     COOKIES_FILE_ACCESS_MARKER,
     COOKIES_FILE_NOT_ACCESSIBLE,
@@ -214,6 +214,18 @@ class LostDispatchRecoveryTests(TestCase):
         self.assertEqual(response.status_code, 500)
         self.assertEqual(self.resumed_ids(), [row.id])
 
+    def test_sweep_recovers_only_the_parked_link_explicitly_started_during_an_outage(self):
+        wanted, parked = [_queue(self.alice, url, auto_start=False) for url in self.LINKS[:2]]
+        response = self.post_while_the_broker_is_down('/api/download/', {'urls': [wanted.url], 'auto_start': True})
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(self.resumed_ids(), [wanted.pk])
+        self.assertIsNotNone(claim_download(wanted.pk))
+        self.assertIsNone(claim_download(wanted.pk))
+        self.assertEqual(self.resumed_ids(), [])
+        parked.refresh_from_db()
+        self.assertFalse(parked.auto_start)
+
     def test_a_track_download_whose_dispatch_is_lost_is_started_by_the_sweep(self):
         youtube_id = 'LOST_YT_0000'
         Audio.objects.create(
@@ -228,7 +240,7 @@ class LostDispatchRecoveryTests(TestCase):
         self.assertEqual(self.resumed_ids(), [row.id])
 
     def test_a_successful_retry_keeps_its_response_and_resets_the_retry_budget(self):
-        row = self.failed_row(self.LINKS[0], error_message='boom', retry_count=2)
+        row = self.failed_row(self.LINKS[0], error_message='boom', retry_count=2, source_channel_id='UC_retry')
 
         with mock.patch('task.tasks.download_audio_task.delay') as delay:
             response = self.client.post(self.RETRY_URL, {'id': row.id}, format='json')
@@ -237,6 +249,7 @@ class LostDispatchRecoveryTests(TestCase):
         delay.assert_called_once_with(row.id)
         row.refresh_from_db()
         self.assertEqual((row.status, row.retry_count, row.error_message), ('pending', 0, 'Manual retry: boom'))
+        self.assertEqual(row.source_channel_id, 'UC_retry')
 
     def test_a_row_queued_without_auto_start_and_never_retried_is_not_started(self):
         _queue(self.alice, self.LINKS[0], status='pending', auto_start=False)
@@ -889,13 +902,14 @@ class QueueIdentityTests(WorkerTestMixin, TestCase):
         for label, fields in stale_rows.items():
             with self.subTest(label):
                 DownloadQueue.objects.filter(owner=self.owner).delete()
-                row = self.queue_row(self.owner, **fields)
+                row = self.queue_row(self.owner, source_channel_id='UC_old', **fields)
 
                 response, delay = self._add_again()
 
                 row.refresh_from_db()
                 self.assertEqual(response.status_code, 201, response.content)
                 self.assertEqual((row.status, row.error_message, row.retry_count), ('pending', '', 0))
+                self.assertIsNone(row.source_channel_id)
                 delay.assert_called_once_with(row.pk)
 
     def test_adding_a_track_that_is_in_the_library_starts_nothing(self):
@@ -909,15 +923,46 @@ class QueueIdentityTests(WorkerTestMixin, TestCase):
         row.refresh_from_db()
         self.assertEqual(row.status, 'completed')
 
-    def test_adding_a_link_that_is_already_downloading_starts_nothing(self):
-        for in_progress in ('pending', 'downloading'):
-            with self.subTest(in_progress):
-                DownloadQueue.objects.filter(owner=self.owner).delete()
-                self.queue_row(self.owner, status=in_progress)
+    def test_only_the_first_explicit_start_dispatches_a_parked_link(self):
+        other = Account.objects.create_user('other_listener', 'other_listener@example.test')
+        self.queue_row(other, auto_start=False)
+        with mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                mock.patch('download.serializers.check_public_http_url', return_value=(True, None)):
+            def submit(urls, start):
+                response = self.client.post('/api/download/', {'urls': urls, 'auto_start': start}, format='json')
+                self.assertEqual(response.status_code, 201, response.content)
+                return [(row['id'], row['status'], row['auto_start']) for row in response.json()]
 
-                _response, delay = self._add_again()
+            parked = submit([self.URL_SPELLINGS[-1]], False)
+            row = DownloadQueue.objects.get(owner=self.owner, url=WATCH_URL)
+            self.assertEqual(parked, [(row.pk, 'pending', False)])
+            self.assertEqual(submit([WATCH_URL], False), parked)
+            delay.assert_not_called()
 
-                delay.assert_not_called()
+            queued = [(row.pk, 'pending', True)]
+            self.assertEqual(submit(list(self.URL_SPELLINGS), True), queued * len(self.URL_SPELLINGS))
+            delay.assert_called_once_with(row.pk)
+            self.assertEqual(submit([WATCH_URL], True), queued)
+            self.assertEqual(submit([WATCH_URL], False), queued)
+            delay.assert_called_once_with(row.pk)
+        self.assertTrue(DownloadQueue.objects.get(owner=self.owner).auto_start)
+        self.assertFalse(DownloadQueue.objects.get(owner=other).auto_start)
+
+    def test_an_already_wanted_pending_link_starts_nothing(self):
+        self.queue_row(self.owner, status='pending', auto_start=True)
+        response, delay = self._add_again()
+        self.assertEqual(response.json()[0]['status'], 'pending')
+        delay.assert_not_called()
+
+    def test_an_explicit_start_preserves_a_running_claim_even_if_auto_start_is_false(self):
+        row = self.queue_row(self.owner, auto_start=False)
+        token = claim_download(row.pk)
+        self.assertIsNotNone(token)
+        response, delay = self._add_again()
+        self.assertEqual(response.json()[0]['status'], 'downloading')
+        delay.assert_not_called()
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.claim_token, row.auto_start), ('downloading', token, False))
 
     def test_database_refuses_a_duplicate(self):
         self.queue_row(self.owner)
@@ -934,7 +979,7 @@ class QueueIdentityTests(WorkerTestMixin, TestCase):
         row = self.queue_row(self.owner, claim_token=uuid.uuid4(), status='downloading')
         data = self.client.get('/api/download/', {'filter': 'all'}).json()['data'][0]
         self.assertEqual(data['id'], row.pk)
-        self.assertFalse({'claim_token', 'lease_expires_at', 'source_playlist_id'} & set(data))
+        self.assertFalse({'claim_token', 'lease_expires_at', 'source_playlist_id', 'source_channel_id'} & set(data))
 
     def _redownload_through_audio_view(self, audio):
         with mock.patch('task.tasks.download_audio_task.delay') as delay:
@@ -946,10 +991,12 @@ class QueueIdentityTests(WorkerTestMixin, TestCase):
             owner=self.owner, youtube_id=YOUTUBE_ID, title='T', channel_id='UC', channel_name='C',
             duration=1, file_path='', file_size=0, published_date=timezone.now(),
         )
-        row = self.queue_row(self.owner, status='failed')
+        row = self.queue_row(self.owner, status='failed', source_channel_id='UC_old')
         response, delay = self._redownload_through_audio_view(audio)
         self.assertEqual(response.status_code, 202, response.content)
         delay.assert_called_once_with(row.pk)
+        row.refresh_from_db()
+        self.assertIsNone(row.source_channel_id)
         self.assertIsNotNone(claim_download(row.pk))
 
     def test_a_row_submitted_with_no_youtube_id_is_found_not_duplicated(self):
@@ -982,8 +1029,8 @@ class SubscriptionRemovalTests(WorkerTestMixin, TestCase):
 
     def test_unsubscribing_cancels_work_it_started(self):
         Channel.objects.create(owner=self.owner, channel_id='UC_subs', channel_name='Subscribed Channel')
-        rows = self.rows_by_status(channel_name='Subscribed Channel')
-        unrelated = self.queue_row(self.owner, url=f'{WATCH_URL}-other', channel_name='Another Channel')
+        rows = self.rows_by_status(channel_name='Original name', source_channel_id='UC_subs')
+        unrelated = self.queue_row(self.owner, url=f'{WATCH_URL}-other', channel_name='Subscribed Channel')
         self.assertEqual(self.client.delete('/api/channel/UC_subs/').status_code, 200)
         self.assert_only_finished_and_tombstones_remain(rows)
         self.assertTrue(DownloadQueue.objects.filter(pk=unrelated.pk).exists())
@@ -998,7 +1045,7 @@ class SubscriptionRemovalTests(WorkerTestMixin, TestCase):
 
     def test_cancelling_does_not_reach_another_owner(self):
         other = Account.objects.create_user('subs_v', 'subs_v@test.local', 'Subspw_2026!')
-        theirs = self.queue_row(other, channel_name='Subscribed Channel')
+        theirs = self.queue_row(other, channel_name='Subscribed Channel', source_channel_id='UC_subs')
         Channel.objects.create(owner=self.owner, channel_id='UC_subs', channel_name='Subscribed Channel')
         self.client.delete('/api/channel/UC_subs/')
         self.assertTrue(DownloadQueue.objects.filter(pk=theirs.pk).exists())
@@ -1016,7 +1063,8 @@ class PlaylistSyncTombstoneTests(WorkerTestMixin, TestCase):
 
     def sync(self, force=False):
         with mock.patch('task.tasks.yt_dlp.YoutubeDL', self.EntriesYDL), \
-                mock.patch('task.tasks.download_audio_task.delay') as delay:
+                mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                self.captureOnCommitCallbacks(execute=True):
             download_playlist_task(self.playlist.pk, force=force)
         return delay
 
@@ -1027,10 +1075,17 @@ class PlaylistSyncTombstoneTests(WorkerTestMixin, TestCase):
         self.assertEqual(row.status, 'ignored')
 
     def test_explicit_force_recheck_brings_it_back(self):
-        row = self.queue_row(self.owner, status='ignored')
+        row = self.queue_row(self.owner, status='ignored', source_channel_id='UC_old')
         self.sync(force=True).assert_called_once_with(row.pk)
         row.refresh_from_db()
         self.assertEqual(row.status, 'pending')
+        self.assertEqual((row.source_playlist_id, row.source_channel_id), ('PL_tomb', None))
+
+    def test_playlist_repair_does_not_inherit_a_completed_channel_source(self):
+        row = self.queue_row(self.owner, status='completed', source_channel_id='UC_old')
+        self.sync().assert_called_once_with(row.pk)
+        row.refresh_from_db()
+        self.assertEqual((row.source_playlist_id, row.source_channel_id), ('PL_tomb', None))
 
     def test_sync_leaves_active_work_alone_however_old(self):
         row = self.queue_row(
@@ -1106,7 +1161,7 @@ class PlaylistSyncTombstoneTests(WorkerTestMixin, TestCase):
 class QueueIdentityMigrationTests(TransactionTestCase):
     before = [('download', '0002_downloadqueue_retry_count')]
     # The whole app: the assertions below read rows through the current model.
-    after = [('download', '0004_downloadqueue_reserved_bytes')]
+    after = [('download', '0005_queue_channel_source')]
 
     def tearDown(self):
         executor = MigrationExecutor(connection)
@@ -1145,6 +1200,51 @@ class QueueIdentityMigrationTests(TransactionTestCase):
         self.assertEqual(rows[untouched_other_owner.pk].url, 'https://www.youtube.com/watch?v=AAA')
         self.assertEqual(rows[untouched_playlist.pk].url, 'https://www.youtube.com/playlist?list=PL')
 
+    def test_only_unambiguous_legacy_channel_work_gets_a_source(self):
+        before = [('download', '0004_downloadqueue_reserved_bytes')]
+        executor = MigrationExecutor(connection)
+        executor.migrate(before)
+        OldQueue = executor.loader.project_state(before).apps.get_model('download', 'DownloadQueue')
+        owner = Account.objects.create_user('legacy', 'legacy@example.invalid')
+        other = Account.objects.create_user('other', 'other@example.invalid')
+        channel = Channel.objects.create(owner=owner, channel_id='UC_one', channel_name='Solo')
+        Channel.objects.create(owner=other, channel_id='UC_other', channel_name='Solo')
+        Channel.objects.create(owner=other, channel_id='UC_foreign', channel_name='Foreign')
+        for key in ('UC_A', 'UC_B'):
+            Channel.objects.create(owner=owner, channel_id=key, channel_name='Music')
+
+        def enqueue(video, account=owner, label='Solo', url=None, auto_start=True, **fields):
+            return OldQueue.objects.create(
+                owner_id=account.pk, youtube_id=video, title=video, channel_name=label,
+                url=url or f'https://www.youtube.com/watch?v={video}', auto_start=auto_start, **fields,
+            )
+
+        # A restore and a manual track download can stamp the same name as a sync.
+        Audio.objects.create(
+            owner=owner, youtube_id='restored', title='restored', channel_id='UC_one', channel_name='Solo',
+            duration=10, published_date=timezone.now(), file_path='', file_size=0,
+        )
+        attributed = enqueue('new')
+        other_job = enqueue('restored', account=other)
+        enqueue('restored')
+        enqueue('ambiguous', label='Music')
+        enqueue('foreign', label='Foreign')
+        enqueue('manual', auto_start=False)
+        enqueue('playlist', source_playlist_id='PL_list')
+        enqueue('mismatch', url='https://www.youtube.com/watch?v=different')
+        enqueue('done', status='completed')
+        enqueue('dismissed', status='ignored')
+        early = enqueue('before_subscription')
+        OldQueue.objects.filter(pk=early.pk).update(added_date=channel.created_date - timedelta(days=1))
+        expected = dict.fromkeys(OldQueue.objects.values_list('pk', flat=True))
+        expected[attributed.pk] = 'UC_one'
+        expected[other_job.pk] = 'UC_other'
+
+        MigrationExecutor(connection).migrate(self.after)
+        # An old writer can still enqueue during the rolling upgrade.
+        expected[enqueue('old_writer').pk] = None
+        self.assertEqual(dict(DownloadQueue.objects.values_list('pk', 'source_channel_id')), expected)
+
 
 @skipUnless(connection.vendor == 'postgresql', 'Row locking cannot be established on SQLite')
 class PostgresConcurrencyTests(WorkerTestMixin, TransactionTestCase):
@@ -1181,6 +1281,20 @@ class PostgresConcurrencyTests(WorkerTestMixin, TransactionTestCase):
     def test_simultaneous_submits_create_one_row(self):
         self.run_together(lambda: DownloadQueue.objects.get_or_create(owner=self.owner, url=WATCH_URL))
         self.assertEqual(DownloadQueue.objects.filter(owner=self.owner).count(), 1)
+
+    def test_simultaneous_starts_of_a_parked_link_dispatch_once(self):
+        self.THREADS = 2
+        row = self.queue_row(self.owner, auto_start=False)
+
+        def start():
+            rows, dispatch = queue_requested_downloads(self.owner, [WATCH_URL], auto_start=True)
+            self.assertEqual([(r.pk, r.auto_start) for r in rows], [(row.pk, True)])
+            return [r.pk for r in dispatch]
+
+        self.assertCountEqual(self.run_together(start), [[row.pk], []])
+        self.assertTrue(DownloadQueue.objects.get(owner=self.owner).auto_start)
+        tokens = self.run_together(lambda: claim_download(row.pk))
+        self.assertEqual(sum(token is not None for token in tokens), 1)
 
     def test_publication_and_clearing_never_both_win(self):
         for attempt in range(10):

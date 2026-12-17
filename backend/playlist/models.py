@@ -1,14 +1,20 @@
 """Playlist models"""
 
-from django.db import models
+from itertools import islice
+
 from django.contrib.auth import get_user_model
+from django.db import models, transaction
+from django.db.models.signals import pre_delete
+from django.dispatch import receiver
+
 from audio.models import Audio
-from audio.storage_service import count_files_on_disk
+from audio.storage_service import media_file_present
 
 User = get_user_model()
 
 
 ARTWORK_PATH_TEMPLATE = '/api/playlist/{playlist_id}/artwork/'
+COUNT_BATCH_SIZE = 500
 
 
 class Playlist(models.Model):
@@ -40,6 +46,9 @@ class Playlist(models.Model):
     # Status tracking (inspired by TubeArchivist)
     active = models.BooleanField(default=True, help_text="Playlist is active and available")
     last_refresh = models.DateTimeField(null=True, blank=True, help_text="Last time playlist metadata was refreshed")
+    # A new scan supersedes the worker, but only a committed scan replaces the linkage cache.
+    refresh_token = models.UUIDField(null=True, editable=False)
+    listing_token = models.UUIDField(null=True, editable=False)
     sync_status = models.CharField(
         max_length=20,
         choices=[
@@ -94,14 +103,89 @@ class Playlist(models.Model):
             return None
         return self.item_count
 
-    def refresh_local_counts(self):
-        tracks = Audio.objects.filter(playlist_items__playlist=self)
-        self.downloaded_count = count_files_on_disk(tracks)
-        changed_fields = ['downloaded_count']
+    def _local_counts(self, *, record):
+        """Verify the whole list, including swaps that leave the aggregate unchanged."""
+        rows = self.items.order_by('pk').values_list('pk', 'file_available', 'audio__file_path')
+        members = rows.iterator(chunk_size=COUNT_BATCH_SIZE)
+        total = downloaded = 0
+        while batch := list(islice(members, COUNT_BATCH_SIZE)):
+            total += len(batch)
+            changed = {True: [], False: []}
+            for pk, previous, path in batch:
+                available = media_file_present(path)
+                downloaded += available
+                if record and previous != available:
+                    changed[available].append(pk)
+            for available, ids in changed.items():
+                if ids:
+                    self.items.filter(pk__in=ids).update(file_available=available)
+        counts = {'downloaded_count': downloaded}
         if self.playlist_type == 'custom':
-            self.item_count = tracks.count()
-            changed_fields.append('item_count')
-        self.save(update_fields=changed_fields)
+            counts['item_count'] = total
+        return counts
+
+    @transaction.atomic
+    def refresh_local_counts(self):
+        counts = self._local_counts(record=True)
+        for field, value in counts.items():
+            setattr(self, field, value)
+        self.save(update_fields=counts)
+
+    def _adjust_local_counts(self, downloaded, members):
+        fields = []
+        if downloaded:
+            self.downloaded_count += downloaded
+            fields.append('downloaded_count')
+        if members and self.playlist_type == 'custom':
+            self.item_count += members
+            fields.append('item_count')
+        if fields:
+            self.save(update_fields=fields)
+
+    def refresh_member(self, item, *, created):
+        """Apply one file transition while the caller holds the playlist row lock."""
+        # Older memberships have no known contribution. Establish a baseline
+        # once, without assuming a nonempty path was counted by the last scan.
+        unverified = self.items.filter(file_available__isnull=True)
+        if created:
+            unverified = unverified.exclude(pk=item.pk)
+        if unverified.exists():
+            self.refresh_local_counts()
+            return
+
+        # Publication can repair the path while a delivery waits for the lock.
+        path = Audio.objects.values_list('file_path', flat=True).get(pk=item.audio_id)
+        available = media_file_present(path)
+        if item.file_available == available:
+            return
+        previous = bool(item.file_available)
+        item.file_available = available
+        item.save(update_fields=['file_available'])
+        self._adjust_local_counts(downloaded=int(available) - int(previous), members=int(created))
+
+    def detach_for_snapshot(self, video_ids):
+        """The locked sync recounts all remaining members in the same transaction."""
+        obsolete = self.items.exclude(audio__youtube_id__in=video_ids)
+        # Django passes this specific queryset as the deletion signal's origin.
+        # Skip per-item adjustments only for this batch, never for concurrent edits.
+        obsolete.playlist_recount_pending = True
+        detached, _ = obsolete.delete()
+        return detached
+
+    @classmethod
+    def recount(cls, pk, owner_id, *, apply=True):
+        """Return whether the local counts differ. Serialize writers before checking the files."""
+        rows = cls.objects.filter(pk=pk, owner_id=owner_id).only('playlist_type', 'downloaded_count', 'item_count')
+        with transaction.atomic():
+            playlist = rows.select_for_update().first() if apply else rows.first()
+            if playlist is None:
+                return False
+            counts = playlist._local_counts(record=apply)
+            if all(getattr(playlist, field) == value for field, value in counts.items()):
+                return False
+            if apply:
+                rows.update(**counts)
+            return True
 
 
 class PlaylistItem(models.Model):
@@ -109,11 +193,41 @@ class PlaylistItem(models.Model):
     playlist = models.ForeignKey(Playlist, on_delete=models.CASCADE, related_name='items')
     audio = models.ForeignKey(Audio, on_delete=models.CASCADE, related_name='playlist_items')
     position = models.IntegerField(default=0)
+    # The contribution included in this playlist's downloaded_count. NULL means unverified.
+    file_available = models.BooleanField(null=True, editable=False)
     added_date = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         unique_together = ('playlist', 'audio')
         ordering = ['position']
+        indexes = [
+            models.Index(fields=['playlist'], condition=models.Q(file_available__isnull=True),
+                         name='playlist_unverified_members'),
+        ]
 
     def __str__(self):
         return f"{self.playlist.title} - {self.audio.title}"
+
+
+@receiver(pre_delete, sender=PlaylistItem)
+def remove_member_contribution(sender, instance, origin, **kwargs):
+    """Withdraw a membership's recorded contribution, including on Audio deletion."""
+    if getattr(origin, 'model', type(origin)) in (Playlist, User):
+        return  # The playlist itself is being deleted.
+    if getattr(origin, 'playlist_recount_pending', False):
+        return
+
+    # Django collects rows before deleting them. A file may have been repaired
+    # since collection, so read the contribution again under the worker's lock.
+    playlist = Playlist.objects.select_for_update().only(
+        'playlist_type', 'item_count', 'downloaded_count',
+    ).filter(pk=instance.playlist_id).first()
+    if playlist is None:
+        return
+    # All pre_delete notifications precede the first SQL deletion. Establish
+    # the baseline before the first subtraction, even if only a later row is new.
+    if playlist.items.filter(file_available__isnull=True).exists():
+        playlist.refresh_local_counts()
+    available = playlist.items.filter(pk=instance.pk).values_list('file_available', flat=True).first()
+    if available is not None:
+        playlist._adjust_local_counts(downloaded=-int(available), members=-1)

@@ -70,6 +70,11 @@ class Channel(models.Model):
         help_text="Reason why this subscription was auto-disabled"
     )
     downloaded_count = models.IntegerField(default=0, help_text="Downloaded videos count")
+    # Only a complete scan at the selected depth can establish these counts.
+    window_depth = models.PositiveIntegerField(null=True, editable=False)
+    window_total = models.PositiveIntegerField(null=True, editable=False)
+    window_available = models.PositiveIntegerField(null=True, editable=False)
+    refresh_token = models.UUIDField(null=True, editable=False)
     
     # Download settings per channel
     auto_download = models.BooleanField(default=True, help_text="Auto-download new videos from this channel")

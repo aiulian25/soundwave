@@ -1,10 +1,11 @@
 """Channel API views"""
 
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.response import Response
 from audio.artwork_archive import CHANNEL
-from audio.views import kept_artwork_response
+from audio.views import audio_list_page, compact_audio, kept_artwork_response
 from channel.models import Channel
 from channel.serializers import ChannelSerializer, ChannelSyncDepthSerializer
 from download.claims import cancel_unfinished_downloads
@@ -52,11 +53,11 @@ class ChannelListView(ApiBaseView):
         # Validate URL
         url_serializer = ChannelSubscribeSerializer(data=request.data)
         url_serializer.is_valid(raise_exception=True)
-        channel_url = request.data['url']
+        reference = url_serializer.validated_data['url']
         
         # Trigger async Celery task (TubeArchivist pattern)
         from task.tasks import subscribe_to_channel
-        task = subscribe_to_channel.delay(request.user.id, channel_url)
+        task = subscribe_to_channel.delay(request.user.id, reference)
         
         return Response(
             {
@@ -72,27 +73,31 @@ class ChannelDetailView(ApiBaseView):
     permission_classes = [AuthenticatedOwnerAccess]
 
     def get(self, request, channel_id):
-        """Get channel details with audio files"""
+        """An explicit page selects the v2 embed. Legacy players queue the entire v1 array."""
         from audio.models import Audio
-        from audio.serializers import AudioSerializer
-        
+        from audio.serializers import AudioSerializer, CompactAudioSerializer
+
         channel = get_object_or_404(Channel, channel_id=channel_id, owner=request.user)
-        serializer = ChannelSerializer(channel)
-        
-        # Get audio files for this channel
-        audio_files = Audio.objects.filter(
-            owner=request.user, 
-            channel_id=channel_id
-        ).order_by('-published_date')
-        
-        audio_serializer = AudioSerializer(audio_files, many=True)
-        
-        # Combine channel data with audio files
-        data = serializer.data
-        data['audio_files'] = audio_serializer.data
-        data['audio_count'] = audio_files.count()
-        
-        return Response(data)
+        tracks = Audio.objects.filter(owner=request.user, channel_id=channel.channel_id)
+        data = ChannelSerializer(channel).data
+        if 'page' in request.query_params:
+            page = audio_list_page(request, tracks, compact=True).data
+            # "Go to channel" can point well beyond the first page. Resolve
+            # that one track separately so it never moves the queue boundary.
+            highlight = request.query_params.get('highlight')
+            if highlight and highlight.isprintable() and page['page'] == 1 and page['next'] and not any(
+                row['youtube_id'] == highlight for row in page['data']
+            ):
+                target = compact_audio(tracks).filter(youtube_id=highlight).first()
+                if target:
+                    data['highlighted_audio'] = CompactAudioSerializer(target).data
+            return Response({
+                **data, 'audio_version': 2, 'audio_files': page['data'], 'audio_count': page['count'],
+                'page': page['page'], 'page_size': page['page_size'], 'next': page['next'],
+            })
+
+        files = AudioSerializer(tracks.order_by('-published_date', 'pk'), many=True).data
+        return Response({**data, 'audio_version': 1, 'audio_files': files, 'audio_count': len(files)})
 
     def patch(self, request, channel_id):
         """Update per-channel sync settings (currently the sync depth)."""
@@ -105,9 +110,12 @@ class ChannelDetailView(ApiBaseView):
 
     def delete(self, request, channel_id):
         """Unsubscribe: stops syncing and cancels unfinished work; its tracks stay in the library"""
-        channel = get_object_or_404(Channel, channel_id=channel_id, owner=request.user)
-        cancel_unfinished_downloads(request.user, channel_name=channel.channel_name)
-        channel.delete()
+        with transaction.atomic():
+            channel = get_object_or_404(
+                Channel.objects.select_for_update(), channel_id=channel_id, owner=request.user,
+            )
+            cancel_unfinished_downloads(request.user, source_channel_id=channel.channel_id)
+            channel.delete()
         
         return Response({
             'message': 'Unsubscribed from channel. Its tracks were kept.'

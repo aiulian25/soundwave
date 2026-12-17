@@ -111,7 +111,8 @@ class OwnerPathTests(MediaLifecycleTestCase):
                 return {'entries': [{'id': YOUTUBE_ID, 'title': 'Listed'}]}
 
         with mock.patch('task.tasks.yt_dlp.YoutubeDL', ListedYoutubeDL), \
-                mock.patch('task.tasks.download_audio_task.delay') as delay:
+                mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                self.captureOnCommitCallbacks(execute=True):
             download_playlist_task(playlist.pk, force=True)
         delay.assert_not_called()
 

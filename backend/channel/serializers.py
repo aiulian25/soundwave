@@ -1,9 +1,10 @@
 """Channel serializers"""
 
+from django.core.validators import URLValidator
 from rest_framework import serializers
 from channel.models import Channel
+from common.youtube_urls import parse_channel_reference
 from download.models import DownloadQueue, outstanding_counts
-import re
 
 
 # Allowed per-channel sync depths (0 = entire channel history). The allow-list bounds
@@ -12,29 +13,14 @@ ALLOWED_SYNC_DEPTHS = (0, 25, 50, 100, 200)
 
 
 class ChannelSubscribeSerializer(serializers.Serializer):
-    """Channel subscription from URL"""
-    url = serializers.URLField(required=True, help_text="YouTube channel URL")
+    """Channel subscription from a URL or stable channel ID."""
+    url = serializers.CharField(max_length=URLValidator.max_length, help_text="YouTube channel URL or ID")
 
     def validate_url(self, value):
-        """Extract channel ID from URL"""
-        # Match various YouTube channel URL patterns
-        patterns = [
-            r'youtube\.com/channel/(UC[\w-]+)',
-            r'youtube\.com/@([\w-]+)',
-            r'youtube\.com/c/([\w-]+)',
-            r'youtube\.com/user/([\w-]+)',
-        ]
-        
-        for pattern in patterns:
-            match = re.search(pattern, value)
-            if match:
-                return match.group(1)
-        
-        # If it's just a channel ID
-        if value.startswith('UC') and len(value) == 24:
-            return value
-            
-        raise serializers.ValidationError("Invalid YouTube channel URL")
+        try:
+            return parse_channel_reference(value)
+        except ValueError as exc:
+            raise serializers.ValidationError("Invalid YouTube channel URL or ID") from exc
 
 
 class ChannelSyncDepthSerializer(serializers.Serializer):
@@ -58,20 +44,24 @@ class ChannelSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Channel
-        fields = '__all__'
+        exclude = ['window_depth', 'refresh_token']
         read_only_fields = ['created_date', 'last_refreshed']
     
     def get_progress_percent(self, obj):
-        """Share of the videos this channel's sync depth reaches that are playable locally"""
-        reachable = min(obj.video_count, obj.sync_depth) if obj.sync_depth else obj.video_count
-        if reachable <= 0:
+        """Share of the last complete window with a local file at scan time."""
+        if obj.window_depth != obj.sync_depth or not obj.window_total:
             return 0
-        return min(100, int((obj.downloaded_count / reachable) * 100))
+        return obj.window_available * 100 // obj.window_total
 
     def to_representation(self, instance):
-        queue_rows = DownloadQueue.objects.filter(owner_id=instance.owner_id, channel_name=instance.channel_name)
+        queue_rows = DownloadQueue.objects.filter(owner_id=instance.owner_id, source_channel_id=instance.channel_id)
+        data = super().to_representation(instance)
+        if instance.window_depth != instance.sync_depth:
+            # Keep progress_percent numeric for older clients. Null counts mean
+            # the newly selected depth hasn't been verified yet.
+            data.update(window_available=None, window_total=None)
         return {
-            **super().to_representation(instance),
+            **data,
             'channel_thumbnail': instance.artwork_url,
             **outstanding_counts(queue_rows),
         }

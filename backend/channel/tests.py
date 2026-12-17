@@ -7,28 +7,144 @@ owner-scoping and an allow-list on the accepted values.
 Run: python manage.py test channel --settings=config.settings_test
 """
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 from pathlib import Path
-from unittest import mock
+from unittest import mock, skipUnless
+from urllib.parse import quote
 
 from django.apps import apps
 from django.conf import settings
-from django.db import connection
-from django.test import TestCase, override_settings
+from django.db import OperationalError, connection, transaction
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from audio.models import Audio
 
-from user.models import Account
+from user.models import Account, UserConfig
 from channel.models import Channel
 from channel.serializers import ChannelSerializer
+from download.claims import cancel_unfinished_downloads
 from download.models import DownloadQueue
+from task.tasks import _resolve_download_quality, download_channel_task, retry_failed_downloads, subscribe_to_channel
 
 
 def _make_channel(owner, channel_id, name='Test Channel', **extra):
     return Channel.objects.create(owner=owner, channel_id=channel_id, channel_name=name, **extra)
+
+
+class ChannelSubscriptionTests(TestCase):
+    def setUp(self):
+        self.owner = Account.objects.create_user('listener', 'listener@example.invalid')
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+        self.enqueue = self.enterContext(mock.patch('task.tasks.subscribe_to_channel.delay'))
+        self.download = self.enterContext(mock.patch('task.tasks.download_channel_task.delay'))
+        session = self.enterContext(mock.patch('common.src.youtube_metadata.youtube_session'))
+        self.extract = session.return_value.__enter__.return_value.extract_info
+
+    def submit(self, url):
+        self.enqueue.reset_mock()
+        response = self.client.post('/api/channel/', {'url': url}, format='json')
+        self.assertEqual(response.status_code, 202, response.data)
+        self.enqueue.assert_called_once()
+        return subscribe_to_channel(*self.enqueue.call_args.args, **self.enqueue.call_args.kwargs)
+
+    def test_shared_prefix_handles_reach_distinct_channels(self):
+        ids = {'@artist': 'UC' + 'a' * 22, '@artist.live': 'UC' + 'b' * 22}
+
+        def metadata(url, download):
+            self.assertFalse(download)
+            name = url.removeprefix('https://www.youtube.com/')
+            return {'channel_id': ids[name], 'channel': name}
+
+        self.extract.side_effect = metadata
+        self.submit('https://www.youtube.com/@artist')
+        self.submit('https://music.youtube.com/@artist.live/videos?view=0#top')
+        self.assertEqual(dict(Channel.objects.values_list('channel_name', 'channel_id')), ids)
+        self.enqueue.assert_called_once_with(self.owner.pk, 'artist.live')
+        self.assertEqual(self.download.call_count, 2)
+
+    def test_resolved_handle_does_not_require_provider_counts(self):
+        self.extract.return_value = {
+            'channel_id': 'UC' + 'a' * 22, 'channel': 'Artist',
+            'playlist_count': None, 'channel_follower_count': None,
+        }
+        self.submit('https://youtube.com/@artist.live')
+        channel = Channel.objects.get(channel_id=self.extract.return_value['channel_id'])
+        self.assertEqual((channel.video_count, channel.subscriber_count), (0, 0))
+        self.download.assert_called_once_with(channel.pk)
+
+    def test_queued_url_and_encoded_handle_resolve_to_the_same_existing_subscription(self):
+        channel_id = 'UC' + 'x' * 22
+        original = _make_channel(self.owner, channel_id, name='Original')
+        self.extract.return_value = {'channel_id': channel_id, 'channel': 'Changed'}
+        handle = '音楽-étoile.live'
+        subscribe_to_channel(self.owner.pk, f'https://youtube.com/@{handle}/shorts/')
+        self.submit(f'https://m.youtube.com/@{quote(handle)}/videos')
+        lookup = mock.call(f'https://www.youtube.com/@{handle}', download=False)
+        self.assertEqual(self.extract.call_args_list, [lookup, lookup])
+        self.assertEqual(Channel.objects.get().pk, original.pk)
+        original.refresh_from_db()
+        self.assertEqual(original.channel_name, 'Original')
+        self.download.assert_not_called()
+
+    def test_stable_id_and_same_spelling_on_other_routes_stay_distinct(self):
+        channel_id = 'UC' + 'A_-01234567' * 2
+        base = 'https://www.youtube.com/'
+        self.extract.return_value = {'channel_id': channel_id}
+        self.submit(channel_id)
+        self.extract.assert_called_with(base + 'channel/' + channel_id, download=False)
+        for route in ('channel/', '@', 'c/', 'user/'):
+            with self.subTest(route=route):
+                self.submit(base + route + channel_id + '/videos')
+                self.extract.assert_called_with(base + route + channel_id, download=False)
+        self.download.assert_called_once()
+
+    def test_invalid_segments_never_resolve_a_prefix(self):
+        base = 'https://youtube.com/'
+        invalid = [
+            base + '@artist+live', base + '@artist%2Flive', base + '@artist%FF',
+            base + '@artist%252Elive', base + '@artist/../other', base + '@/videos',
+            base + '@artist.live/videos/extra', base + '@artist.live/unknown',
+            base + 'channel/UCshort', base + 'channel/UC' + 'x' * 22 + '.extra',
+            'https://notyoutube.com/@artist', 'https://example.org/?next=youtube.com/@artist',
+        ]
+        for url in invalid:
+            with self.subTest(url=url):
+                response = self.client.post('/api/channel/', {'url': url}, format='json')
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('url', response.data)
+                with self.assertRaises(ValueError):
+                    subscribe_to_channel(self.owner.pk, url)
+        self.enqueue.assert_not_called()
+        self.extract.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_malformed_job_arguments_do_not_reach_the_resolver(self):
+        with mock.patch('common.src.youtube_metadata.get_channel_metadata', return_value=None) as lookup:
+            for reference in ('artist+live', 'artist/videos', 'user/artist/extra', '@artist%2Flive'):
+                with self.subTest(reference=reference), self.assertRaises(ValueError):
+                    subscribe_to_channel(self.owner.pk, reference)
+        lookup.assert_not_called()
+
+    def test_unresolved_handle_never_becomes_a_stored_id(self):
+        for info in ({'id': '@artist.live'}, {'channel_id': 'artist'}, {'channel_id': None}):
+            with self.subTest(info=info):
+                self.extract.return_value = info
+                with self.assertRaisesRegex(ValueError, 'Failed to fetch channel metadata'):
+                    self.submit('https://youtube.com/@artist.live')
+        self.assertFalse(Channel.objects.exists())
+        self.download.assert_not_called()
+
+    def test_direct_id_cannot_be_replaced_by_a_different_provider_id(self):
+        self.extract.return_value = {'channel_id': 'UC' + 'a' * 22}
+        with self.assertRaisesRegex(ValueError, 'Failed to fetch channel metadata'):
+            self.submit('UC' + 'b' * 22)
+        self.assertFalse(Channel.objects.exists())
+        self.download.assert_not_called()
 
 
 class _CapturingYDL:
@@ -233,16 +349,157 @@ class ChannelPaginationTests(TestCase):
                 self.assertEqual(self.client.get('/api/channel/', {'page': bad_page}).status_code, 400)
 
 
-class _ListingYDL(_CapturingYDL):
-    """Stand-in for yt_dlp.YoutubeDL returning a fixed channel listing."""
-    entries = [{'id': 'LISTED_1', 'title': 'One'}, {'id': 'LISTED_2', 'title': 'Two'}]
+class ChannelQueueSourceTests(TestCase):
+    def setUp(self):
+        self.owner = Account.objects.create_user('sources', 'sources@example.invalid')
+        UserConfig.objects.create(user=self.owner, audio_quality='high')
+        self.a = _make_channel(self.owner, 'UC_A', name='Music', download_quality='low')
+        self.b = _make_channel(self.owner, 'UC_B', name='Music', download_quality='ultra')
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+        self.delay = self.enterContext(mock.patch('task.tasks.download_audio_task.delay'))
+        self.provider = self.enterContext(mock.patch('task.tasks.youtube_session')).return_value.__enter__.return_value
 
-    def extract_info(self, url, download=False):
-        return {'entries': self.entries}
+    def sync(self, channel, *videos):
+        self.provider.extract_info.return_value = {'entries': [{'id': video, 'title': video} for video in videos]}
+        with self.captureOnCommitCallbacks(execute=True):
+            download_channel_task(channel.pk)
+
+    def restore(self, *videos):
+        payload = {
+            'app': 'soundwave', 'schema_version': 1,
+            'audio': [{'youtube_id': video, 'channel_id': 'UC_A', 'channel_name': 'Music'} for video in videos],
+        }
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post('/api/appsettings/restore/', payload, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+
+    def test_unsubscribe_only_cancels_the_issuing_subscription(self):
+        self.sync(self.a, 'A', 'done', 'inflight')
+        self.sync(self.b, 'B')
+        rows = DownloadQueue.objects.filter(owner=self.owner)
+        rows.filter(youtube_id='done').update(status='completed')
+        rows.filter(youtube_id='inflight').update(status='downloading')
+        rows.create(owner=self.owner, url='https://www.youtube.com/watch?v=manual', channel_name='Music')
+        self.restore('restored')
+        stranger = Account.objects.create_user('other', 'other@example.invalid')
+        self.sync(_make_channel(stranger, 'UC_A', name='Music'), 'A')
+
+        self.assertEqual(self.client.delete('/api/channel/UC_A/').status_code, 200)
+        self.assertCountEqual(rows.values_list('youtube_id', 'status'), [
+            ('', 'pending'), ('B', 'pending'), ('done', 'completed'), ('restored', 'pending'),
+        ])
+        self.assertTrue(DownloadQueue.objects.filter(owner=stranger, youtube_id='A', status='pending').exists())
+
+    def test_counts_and_quality_follow_the_source_across_a_rename(self):
+        self.sync(self.a, 'A', 'failed')
+        self.sync(self.b, 'B')
+        self.restore('restored')
+        DownloadQueue.objects.filter(youtube_id='failed').update(status='failed')
+        DownloadQueue.objects.filter(youtube_id='A').update(status='downloading')
+        for label in ('Music', 'Renamed'):
+            self.a.channel_name = label
+            self.a.save(update_fields=['channel_name'])
+            with self.subTest(label=label, check='counts'):
+                counts = self.client.get('/api/channel/').json()['data']
+                self.assertEqual({c['channel_id']: (c['pending'], c['failed']) for c in counts},
+                                 {'UC_A': (1, 1), 'UC_B': (1, 0)})
+            with self.subTest(label=label, check='quality'):
+                quality = {row.youtube_id: _resolve_download_quality(row) for row in DownloadQueue.objects.all()}
+                self.assertEqual(quality, {'A': 'low', 'failed': 'low', 'B': 'ultra', 'restored': 'high'})
+
+        self.assertEqual(self.client.delete('/api/channel/UC_A/').status_code, 200)
+        self.assertCountEqual(DownloadQueue.objects.values_list('youtube_id', flat=True), ['B', 'restored'])
+
+    def test_sync_does_not_take_over_an_existing_job_or_a_restore_restart(self):
+        self.sync(self.a, 'failed', 'completed')
+        for status in ('failed', 'completed'):
+            DownloadQueue.objects.filter(youtube_id=status).update(status=status)
+        self.restore('failed', 'completed')
+        manual = DownloadQueue.objects.create(
+            owner=self.owner, url='https://www.youtube.com/watch?v=manual', channel_name='Music',
+        )
+        self.sync(self.a, 'manual')
+        self.assertEqual(self.client.delete('/api/channel/UC_A/').status_code, 200)
+        self.assertTrue(DownloadQueue.objects.filter(pk=manual.pk, auto_start=False).exists())
+        self.assertCountEqual(DownloadQueue.objects.filter(auto_start=True, status='pending').values_list(
+            'youtube_id', flat=True,
+        ), ['failed', 'completed'])
+
+    def test_unsubscribe_during_lookup_cannot_publish_stale_work(self):
+        def unsubscribe(*args, **kwargs):
+            self.client.delete('/api/channel/UC_A/')
+            _make_channel(self.owner, 'UC_A', name='New subscription')
+            return {'entries': [{'id': 'stale'}]}
+
+        self.provider.extract_info.side_effect = unsubscribe
+        self.sync(self.a)
+        self.assertEqual(Channel.objects.get(owner=self.owner, channel_id='UC_A').channel_name, 'New subscription')
+        self.delay.assert_not_called()
+        self.assertFalse(DownloadQueue.objects.exists())
+
+    def test_rename_during_a_capped_fetch_keeps_the_source_and_the_last_full_count(self):
+        def edit(*args, **kwargs):
+            Channel.objects.filter(pk=self.a.pk).update(channel_name='Renamed', sync_depth=0)
+            return {'entries': [{'id': 'first'}]}
+
+        Channel.objects.filter(pk=self.a.pk).update(video_count=450)
+        self.provider.extract_info.side_effect = edit
+        self.sync(self.a)
+        self.a.refresh_from_db()
+        self.assertEqual(self.a.video_count, 450)
+        self.assertEqual(self.a.sync_status, 'stale')
+        self.assertIsNone(ChannelSerializer(self.a).data['window_total'])
+        row = DownloadQueue.objects.get()
+        self.assertEqual((row.source_channel_id, row.channel_name), ('UC_A', 'Renamed'))
+        self.delay.assert_called_once_with(row.pk)
+
+    def test_retry_batch_cannot_recreate_a_cancelled_channel_job(self):
+        self.sync(self.b, 'B')
+        self.sync(self.a, 'A')
+        DownloadQueue.objects.update(status='failed')
+        self.delay.reset_mock()
+        # Both failures have been read when B is dispatched. Cancel A before its turn.
+        self.delay.side_effect = lambda pk: self.client.delete('/api/channel/UC_A/')
+        retry_failed_downloads()
+        self.assertEqual(list(DownloadQueue.objects.values_list('youtube_id', 'status')), [('B', 'pending')])
+        self.delay.assert_called_once_with(DownloadQueue.objects.get().pk)
+
+
+@skipUnless(connection.vendor == 'postgresql', 'Requires PostgreSQL row locks')
+class ChannelCancellationTests(TransactionTestCase):
+    def test_unsubscribe_locks_the_subscription_and_rolls_back_cancellation(self):
+        owner = Account.objects.create_user('cancel', 'cancel@example.invalid')
+        channel = _make_channel(owner, 'UC_cancel')
+        job = DownloadQueue.objects.create(
+            owner=owner, source_channel_id=channel.channel_id, url='https://www.youtube.com/watch?v=job',
+        )
+        client = APIClient()
+        client.force_authenticate(owner)
+
+        def competing_sync():
+            try:
+                with transaction.atomic():
+                    Channel.objects.select_for_update(nowait=True).get(pk=channel.pk)
+            finally:
+                connection.close()
+
+        def interrupt(*args, **kwargs):
+            with ThreadPoolExecutor(1) as pool, self.assertRaises(OperationalError):
+                pool.submit(competing_sync).result(timeout=5)
+            self.assertEqual(cancel_unfinished_downloads(*args, **kwargs), 1)
+            raise RuntimeError('interrupted unsubscribe')
+
+        with mock.patch('channel.views.cancel_unfinished_downloads', side_effect=interrupt), \
+                self.assertLogs('django.request', level='ERROR'), \
+                self.assertRaisesRegex(RuntimeError, 'interrupted unsubscribe'):
+            client.delete('/api/channel/UC_cancel/')
+        self.assertTrue(Channel.objects.filter(pk=channel.pk).exists())
+        self.assertTrue(DownloadQueue.objects.filter(pk=job.pk, status='pending').exists())
 
 
 class ChannelCountTests(TestCase):
-    """SW-012: a channel's counts describe that channel, not everything its owner has."""
+    """Channel totals and playable tracks in the selected sync window."""
 
     def setUp(self):
         media_root = tempfile.TemporaryDirectory()
@@ -264,10 +521,11 @@ class ChannelCountTests(TestCase):
             published_date=timezone.now(),
         )
 
-    def _sync(self):
-        from task.tasks import download_channel_task
-        with mock.patch('task.tasks.yt_dlp.YoutubeDL', _ListingYDL), \
-                mock.patch('task.tasks.download_audio_task.delay'):
+    def _sync(self, entries=None, **listing):
+        if entries is None:
+            entries = [{'id': 'LISTED_1', 'title': 'One'}, {'id': 'LISTED_2', 'title': 'Two'}]
+        with mock.patch('task.tasks.youtube_session') as session, mock.patch('task.tasks.download_audio_task.delay'):
+            session.return_value.__enter__.return_value.extract_info.return_value = {'entries': entries, **listing}
             download_channel_task(self.channel.id)
         self.channel.refresh_from_db()
 
@@ -299,25 +557,121 @@ class ChannelCountTests(TestCase):
         self._sync()
         self.assertEqual(self.channel.video_count, 9)
 
-    def test_progress_measures_what_the_sync_depth_can_reach(self):
-        self.channel.video_count = 1000
-        self.channel.sync_depth = 50
-        self.channel.downloaded_count = 25
-        self.assertEqual(ChannelSerializer(self.channel).data['progress_percent'], 50)
+    def assert_window(self, available, total, percent):
+        data = ChannelSerializer(self.channel).data
+        self.assertEqual(data['progress_percent'], percent)
+        self.assertEqual((data['window_available'], data['window_total']), (available, total))
+        self.assertNotIn('refresh_token', data)
 
-        self.channel.downloaded_count = 80
+    def test_capped_window_rolls_forward_without_losing_older_files(self):
+        self.channel.video_count = 100
+        self.channel.sync_depth = 25
+        self.channel.save()
+        older = [{'id': f'old{i}'} for i in range(25)]
+        latest = [{'id': f'new{i}'} for i in range(25)]
+        for entry in older:
+            self._track(self.owner, entry['id'])
+        self._sync(older, playlist_count=100)
         self.assertEqual(ChannelSerializer(self.channel).data['progress_percent'], 100)
+        self._sync(latest, playlist_count=100)
+        self.assert_window(0, 25, 0)
+        self.assertEqual(self.channel.sync_status, 'success')
+        self.assertEqual(self.channel.video_count, 100)
+        self.assertEqual(DownloadQueue.objects.filter(status='pending').count(), 25)
+        self._track(self.owner, 'new0')
+        self._sync(latest, playlist_count=100)
+        self.assert_window(1, 25, 4)
+        client = APIClient()
+        client.force_authenticate(self.owner)
+        data = client.get('/api/channel/').json()['data'][0]
+        self.assertEqual((data['local_available'], data['downloaded_count'], data['progress_percent']), (26, 26, 4))
+        self.assertEqual(Audio.objects.filter(owner=self.owner).count(), 26)
+
+    def test_limit_applies_before_deduplication_and_stops_lazy_iteration(self):
+        self.channel.sync_depth = 25
+        self.channel.save()
+        self._track(self.owner, 'kept')
+
+        def entries():
+            yield {'id': 'kept'}
+            yield {'id': 'kept'}
+            for index in range(23):
+                yield {'id': f'new{index}'}
+            self.fail('Read beyond the selected depth')
+
+        self._sync(entries(), playlist_count=100)
+        self.assert_window(1, 24, 4)
+        self.assertEqual(DownloadQueue.objects.count(), 23)
+
+    def test_depth_change_waits_for_a_complete_window_at_the_new_depth(self):
+        self._track(self.owner, 'LISTED_1')
+        self._sync()
+        self.assert_window(1, 2, 50)
+        client = APIClient()
+        client.force_authenticate(self.owner)
+        url = '/api/channel/UC_counted/'
+        response = client.patch(url, {'sync_depth': 25}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['progress_percent'], 0)
+        self.assertIsNone(response.data['window_total'])
+        self._sync([{'id': 'LISTED_1'}], playlist_count=100)
+        self.assert_window(None, None, 0)
+        self._sync([{'id': 'LISTED_1'}, {'id': 'LISTED_2'}, {'id': 'third'}], playlist_count=3)
+        self.assert_window(1, 3, 33)
+        self.assertEqual(client.get(url, {'page': 1}).json()['window_available'], 1)
+
+    def test_only_playable_files_from_this_owner_and_channel_count_once(self):
+        self._track(self.owner, 'kept')
+        self._track(self.owner, 'older')
+        self._track(self.owner, 'missing', on_disk=False)
+        self._track(self.owner, 'wrong_source', channel_id='UC_other')
+        self._track(self.stranger, 'other_owner')
+        self._sync([
+            {'id': 'kept', 'title': '[Private video]'}, {'id': 'kept'},
+            {'id': 'gone', 'availability': 'private'}, {'id': 'deleted', 'title': '[Deleted video]'},
+            {'id': 'missing'}, {'id': 'wrong_source'}, {'id': 'other_owner'},
+        ], playlist_count=7)
+        self.assert_window(1, 6, 16)
+        self.assertEqual((self.channel.downloaded_count, self.channel.video_count), (2, 6))
+        self.assertEqual(list(DownloadQueue.objects.values_list('youtube_id', flat=True)), ['other_owner'])
+
+    def test_incomplete_or_failed_fetch_keeps_the_last_verified_window(self):
+        self._track(self.owner, 'LISTED_1')
+        self._sync()
+        for extra in ([], [None], [{}]):
+            with self.subTest(extra=extra):
+                self._sync([{'id': 'LISTED_1'}, *extra], playlist_count=None if extra else 2)
+                self.assertEqual(self.channel.sync_status, 'stale')
+                self.assert_window(1, 2, 50)
+        self._sync(iter(()))
+        self.assertEqual(self.channel.sync_status, 'failed')
+        self.assert_window(1, 2, 50)
+
+    def test_an_older_fetch_cannot_overwrite_a_newer_complete_window(self):
+        self._track(self.owner, 'LISTED_1')
+
+        def finish_newer_sync(*args, **kwargs):
+            self._sync()
+            return {'entries': [{'id': 'LISTED_1'}]}
+
+        with mock.patch('task.tasks.youtube_session') as session:
+            session.return_value.__enter__.return_value.extract_info.side_effect = finish_newer_sync
+            download_channel_task(self.channel.id)
+        self.channel.refresh_from_db()
+        self.assert_window(1, 2, 50)
+        self.assertEqual(self.channel.video_count, 2)
 
     def test_outstanding_work_is_this_owners_rows_for_this_channel(self):
         rows = [
-            (self.owner, 'Counted', 'P', 'pending'),
-            (self.owner, 'Counted', 'F', 'failed'),
-            (self.owner, 'Other', 'O', 'failed'),
-            (self.stranger, 'Counted', 'S', 'failed'),
+            (self.owner, 'UC_counted', 'P', 'pending'),
+            (self.owner, 'UC_counted', 'F', 'failed'),
+            (self.owner, 'UC_other', 'O', 'failed'),
+            (self.stranger, 'UC_counted', 'S', 'failed'),
+            (self.owner, None, 'unknown', 'pending'),
         ]
-        for owner, channel_name, youtube_id, status in rows:
+        for owner, source, youtube_id, status in rows:
             DownloadQueue.objects.create(
-                owner=owner, channel_name=channel_name, youtube_id=youtube_id, status=status,
+                owner=owner, channel_name='Counted', source_channel_id=source, youtube_id=youtube_id, status=status,
                 url=f'https://www.youtube.com/watch?v={youtube_id}',
             )
 

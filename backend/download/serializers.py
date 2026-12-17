@@ -30,7 +30,7 @@ class DownloadQueueSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = DownloadQueue
-        exclude = ['claim_token', 'lease_expires_at', 'source_playlist_id', 'reserved_bytes']
+        exclude = ['claim_token', 'lease_expires_at', 'source_playlist_id', 'source_channel_id', 'reserved_bytes']
         read_only_fields = ['added_date', 'started_date', 'completed_date']
 
 

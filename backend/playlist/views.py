@@ -140,10 +140,13 @@ class PlaylistDetailView(ApiBaseView):
 
     def delete(self, request, playlist_id):
         """Delete the playlist and its memberships and cancel unfinished work; its tracks stay in the library"""
-        playlist = get_object_or_404(Playlist, playlist_id=playlist_id, owner=request.user)
-        playlist_title = playlist.title
-        cancel_unfinished_downloads(request.user, source_playlist_id=playlist.playlist_id)
-        playlist.delete()
+        with transaction.atomic():
+            playlist = get_object_or_404(
+                Playlist.objects.select_for_update(), playlist_id=playlist_id, owner=request.user,
+            )
+            playlist_title = playlist.title
+            cancel_unfinished_downloads(request.user, source_playlist_id=playlist.playlist_id)
+            playlist.delete()
 
         return Response({
             'message': f'Playlist "{playlist_title}" deleted successfully. Its tracks were kept.'
@@ -167,10 +170,11 @@ class PlaylistItemsView(ApiBaseView):
         playlist = get_object_or_404(Playlist, playlist_id=playlist_id, owner=request.user)
         return paginated_response(request, _ordered_items(playlist), PlaylistTrackSerializer)
     
+    @transaction.atomic
     def post(self, request, playlist_id):
         """Add a track to a playlist"""
         try:
-            playlist = get_object_or_404(Playlist, playlist_id=playlist_id, owner=request.user)
+            playlist = get_object_or_404(Playlist.objects.select_for_update(), playlist_id=playlist_id, owner=request.user)
             
             youtube_id = request.data.get('youtube_id')
             if not youtube_id:
@@ -194,7 +198,7 @@ class PlaylistItemsView(ApiBaseView):
                 position=next_position
             )
             
-            playlist.refresh_local_counts()
+            playlist.refresh_member(item, created=True)
             
             from audio.serializers import AudioSerializer
             return Response({
@@ -204,6 +208,7 @@ class PlaylistItemsView(ApiBaseView):
                 'audio': AudioSerializer(item.audio).data
             }, status=status.HTTP_201_CREATED)
         except Exception as e:
+            transaction.set_rollback(True)
             logger.exception(f"Error adding track to playlist {playlist_id}: {str(e)}")
             return Response({'error': 'Failed to add track to playlist'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
     
@@ -223,8 +228,6 @@ class PlaylistItemsView(ApiBaseView):
         
         if deleted == 0:
             return Response({'error': 'Track not in playlist'}, status=status.HTTP_404_NOT_FOUND)
-        
-        playlist.refresh_local_counts()
         
         return Response(status=status.HTTP_204_NO_CONTENT)
 

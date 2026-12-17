@@ -135,12 +135,25 @@ class AudioProgress(models.Model):
     position = models.IntegerField(default=0, help_text="Current position in seconds")
     completed = models.BooleanField(default=False)
     last_updated = models.DateTimeField(auto_now=True)
+    # Older clients have no ordering information. Each player page starts its own counters.
+    writer_id = models.UUIDField(null=True, editable=False)
+    play_number = models.PositiveIntegerField(null=True, editable=False)
+    sequence = models.PositiveIntegerField(null=True, editable=False)
 
     class Meta:
         unique_together = ('user', 'audio')
         indexes = [
             models.Index(fields=['user', 'audio']),
         ]
+
+    def accepts_report(self, report):
+        """Only a new play can reopen a completion from the same writer."""
+        if self.writer_id is None or self.writer_id != report['writer_id']:
+            return True
+        if self.play_number != report['play_number']:
+            return report['play_number'] > self.play_number
+        # Position can move backwards on a seek, so compare send order instead.
+        return not self.completed and report['sequence'] > self.sequence
 
     def __str__(self):
         return f"{self.user.username} - {self.audio.title}"

@@ -2,6 +2,7 @@
 
 from typing import Dict, Optional
 
+from common.youtube_urls import is_channel_id
 from common.ytdlp_session import youtube_session
 
 
@@ -55,18 +56,17 @@ def get_channel_metadata(channel_id: str) -> Optional[Dict]:
     Fetch channel metadata from YouTube
     
     Args:
-        channel_id: YouTube channel ID or handle
+        channel_id: Parsed YouTube channel ID, handle or legacy c/ or user/ path
         
     Returns:
         Dictionary with channel metadata or None if failed
     """
-    # Build URL based on channel_id format
-    if channel_id.startswith('UC') and len(channel_id) == 24:
+    by_id = is_channel_id(channel_id)
+    if by_id:
         url = f"https://www.youtube.com/channel/{channel_id}"
-    elif channel_id.startswith('@'):
+    elif channel_id.startswith(('@', 'c/', 'user/')):
         url = f"https://www.youtube.com/{channel_id}"
     else:
-        # Assume it's a username or custom URL
         url = f"https://www.youtube.com/@{channel_id}"
     
     ydl_opts = {
@@ -83,8 +83,10 @@ def get_channel_metadata(channel_id: str) -> Optional[Dict]:
             if not info:
                 return None
             
-            # Get actual channel ID if we used a handle
-            actual_channel_id = info.get('channel_id', channel_id)
+            # An alias is never a fallback ID. A direct ID must resolve to itself.
+            actual_channel_id = info.get('channel_id', channel_id if by_id else None)
+            if not is_channel_id(actual_channel_id) or (by_id and actual_channel_id != channel_id):
+                return None
             
             # Extract thumbnails
             thumbnail = None
@@ -96,8 +98,9 @@ def get_channel_metadata(channel_id: str) -> Optional[Dict]:
                 'channel_name': info.get('channel', info.get('uploader', f'Channel {channel_id[:8]}')),
                 'channel_description': info.get('description', ''),
                 'channel_thumbnail': thumbnail or '',
-                'subscriber_count': info.get('channel_follower_count', 0),
-                'video_count': info.get('playlist_count', 0),
+                # A flat channel lookup can include explicit nulls for unknown counts.
+                'subscriber_count': info.get('channel_follower_count') or 0,
+                'video_count': info.get('playlist_count') or 0,
             }
     except Exception as e:
         print(f"Failed to fetch channel metadata for {channel_id}: {e}")

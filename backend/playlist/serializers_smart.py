@@ -72,8 +72,8 @@ class SmartPlaylistSerializer(serializers.ModelSerializer):
         return count
 
 
-class SmartPlaylistCreateSerializer(serializers.ModelSerializer):
-    """Serializer for creating smart playlists with rules"""
+class SmartPlaylistDefinitionSerializer(serializers.ModelSerializer):
+    """Validate a complete definition independently of the destination account."""
     rules = SmartPlaylistRuleSerializer(many=True, required=False)
     
     class Meta:
@@ -81,19 +81,21 @@ class SmartPlaylistCreateSerializer(serializers.ModelSerializer):
         fields = ['name', 'description', 'icon', 'color', 'match_mode', 'order_by', 'limit', 'rules']
         extra_kwargs = {'limit': TRACK_LIMIT_BOUNDS}
     
-    def validate_name(self, value):
-        """Ensure unique name per user"""
-        user = self.context['request'].user
-        if SmartPlaylist.objects.filter(owner=user, name=value).exists():
-            raise serializers.ValidationError("A smart playlist with this name already exists.")
-        return value
-    
     def create(self, validated_data):
         rules_data = validated_data.pop('rules', [])
         with transaction.atomic():
             smart_playlist = SmartPlaylist.objects.create(**validated_data)
             smart_playlist.replace_rules(rules_data)
         return smart_playlist
+
+
+class SmartPlaylistCreateSerializer(SmartPlaylistDefinitionSerializer):
+    def validate_name(self, value):
+        """Ensure unique name per user"""
+        user = self.context['request'].user
+        if SmartPlaylist.objects.filter(owner=user, name=value).exists():
+            raise serializers.ValidationError("A smart playlist with this name already exists.")
+        return value
 
 
 class SmartPlaylistUpdateSerializer(serializers.ModelSerializer):

@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import unittest
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -21,7 +22,8 @@ from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP
 
 from django.core.cache import cache
 from django.conf import settings
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.db import OperationalError, connection, transaction
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from datetime import timedelta
@@ -35,6 +37,7 @@ from audio.models_radio import RadioTrackFeedback
 from audio.models_segments import AudioSegment
 from audio.radio_features import RADIO_FEEDBACK_RETENTION_DAYS
 from download.models import DownloadQueue
+from download.claims import cancel_unfinished_downloads
 from playlist.models import Playlist, PlaylistItem
 from playlist.serializers import PlaylistSerializer
 from stats.models import ListeningHistory
@@ -46,8 +49,8 @@ from task.tasks import (
     INCOMPLETE_SCAN_MESSAGE,
     MAX_AUTO_RETRIES,
     PERMANENT_ERROR_PATTERNS,
-    PLAYLIST_YTIDS_CACHE_PREFIX,
     _cache_playlist_video_ids,
+    _playlist_video_ids_key,
     _postprocessor_for_quality,
     _resolve_download_quality,
     _stored_format,
@@ -58,6 +61,7 @@ from task.tasks import (
     link_audio_to_playlists,
     mark_cookie_errors,
     prune_radio_feedback_task,
+    resume_pending_downloads,
     retry_failed_downloads,
 )
 from channel.models import Channel
@@ -240,7 +244,8 @@ class AutoRetryBudgetTests(TestCase):
                 mock.patch('task.tasks.download_audio_task.delay', side_effect=self._fail_again) as dispatch:
             youtube_dl.return_value.__enter__.return_value.extract_info.return_value = flat_playlist
             for _ in range(runs):
-                download_playlist_task(self.playlist.id, force=force)
+                with self.captureOnCommitCallbacks(execute=True):
+                    download_playlist_task(self.playlist.id, force=force)
         return dispatch
 
     def test_retry_failed_downloads_stops_at_the_budget(self):
@@ -298,7 +303,8 @@ class UntitledPlaylistEntryTests(TestCase):
         playlist = Playlist.objects.create(owner=owner, playlist_id='PL_untitled', title='Untitled')
 
         with mock.patch('task.tasks.yt_dlp.YoutubeDL', _UntitledEntryYDL), \
-                mock.patch('task.tasks.download_audio_task.delay') as delay:
+                mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                self.captureOnCommitCallbacks(execute=True):
             download_playlist_task(playlist.pk)
 
         queued = dict(DownloadQueue.objects.filter(owner=owner).values_list('youtube_id', 'title'))
@@ -331,7 +337,8 @@ class ForceRecheckKeepsTrackTests(TestCase):
     def _recheck(self, force=True, file_present=False):
         with mock.patch('task.tasks.yt_dlp.YoutubeDL', _PlaylistEntriesYDL), \
                 mock.patch('task.tasks.os.path.isfile', return_value=file_present), \
-                mock.patch('task.tasks.download_audio_task.delay') as delay:
+                mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                self.captureOnCommitCallbacks(execute=True):
             download_playlist_task(self.playlist.pk, force=force)
         return delay
 
@@ -416,7 +423,9 @@ class RedownloadRepairsInPlaceTests(TestCase):
                 mock.patch('task.tasks._resolve_download_quality', return_value='opus'), \
                 mock.patch('task.tasks._postprocessor_for_quality', return_value={}), \
                 mock.patch('task.tasks.link_audio_to_playlists.delay'), \
-                mock.patch('task.tasks.measure_loudness_task.delay') as loudness:
+                mock.patch('task.tasks.measure_loudness_task.delay') as loudness, \
+                mock.patch('task.tasks.extract_features_task.delay') as features, \
+                self.captureOnCommitCallbacks(execute=True):
             download_audio_task(self.queue_item.pk)
 
         self.audio.refresh_from_db()
@@ -426,6 +435,7 @@ class RedownloadRepairsInPlaceTests(TestCase):
         self.assertEqual(Audio.objects.filter(owner=self.owner).count(), 1)
         self.assertEqual(AudioProgress.objects.get(pk=self.progress.pk).audio_id, self.audio.pk)
         loudness.assert_not_called()
+        features.assert_not_called()
 
 
 class _SnapshotYDL:
@@ -448,6 +458,139 @@ class _SnapshotYDL:
 
 def _entry(video_id, title='A track'):
     return {'id': video_id, 'title': title}
+
+
+class IncrementalPlaylistCountTests(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(override_settings(MEDIA_ROOT=self.root))
+        self.owner = Account.objects.create_user('link', 'link@example.invalid')
+        self.playlist = Playlist.objects.create(owner=self.owner, playlist_id='PL_link', item_count=1200)
+        self.addCleanup(cache.delete, _playlist_video_ids_key(self.playlist))
+
+    def _link(self, audio):
+        result = link_audio_to_playlists(audio.pk, self.owner.pk)
+        self.assertTrue(result.startswith('Linked audio'), result)
+
+    def _counts(self, playlist):
+        playlist.refresh_from_db()
+        return playlist.item_count, playlist.downloaded_count
+
+    def test_incremental_links_and_redeliveries_check_only_the_delivered_files(self):
+        ids = [f'link_{i}' for i in range(1000)]
+        tracks = Audio.objects.bulk_create([
+            Audio(owner=self.owner, youtube_id=key, title=key, channel_id='c', channel_name='Channel',
+                  duration=10, file_path=key, file_size=1, published_date=timezone.now())
+            for key in ids
+        ])
+        _cache_playlist_video_ids(self.playlist, ids)
+        checks = 0
+        is_file = Path.is_file
+
+        def count_check(path):
+            nonlocal checks
+            if path.parent == self.root:
+                checks += 1
+            return is_file(path)
+
+        # Leave a real path missing at each checkpoint. Count filesystem calls,
+        # not elapsed time, and keep the original is_file result.
+        missing = {8, 100, 1000}
+        with mock.patch.object(Path, 'is_file', count_check):
+            for size, track in enumerate(tracks, start=1):
+                if size not in missing:
+                    (self.root / track.file_path).touch()
+                self._link(track)
+                if size in missing:
+                    with self.subTest(size=size):
+                        self.assertEqual(self.playlist.items.count(), size)
+                        self.assertEqual(self._counts(self.playlist), (1200, size - sum(i <= size for i in missing)))
+                        self.assertEqual(checks, size)
+
+            checks = 0
+            for track in tracks:
+                self._link(track)
+            self.assertEqual(checks, len(tracks))
+        self.assertEqual(self._counts(self.playlist), (1200, 997))
+        self.assertEqual(list(self.playlist.items.values_list('audio__youtube_id', flat=True)), ids)
+
+    def test_repeated_repairs_and_removals_with_no_listing_cache(self):
+        custom = Playlist.objects.create(owner=self.owner, playlist_id='mine', playlist_type='custom')
+        track = _make_audio(self.owner, 'placeholder', file_path='')
+        for playlist in (custom, self.playlist):
+            PlaylistItem.objects.create(playlist=playlist, audio=track)
+        self._link(track)
+        self.assertEqual(self._counts(custom), (1, 0))
+        track.file_path = 'repaired'
+        track.save(update_fields=['file_path'])
+        for present in (True, False, True):
+            path = self.root / track.file_path
+            if present:
+                path.touch()
+            else:
+                path.unlink()
+            self._link(track)
+            self._link(track)
+            self.assertEqual(self._counts(self.playlist), (1200, int(present)))
+            self.assertEqual(self._counts(custom), (1, int(present)))
+
+        client = APIClient()
+        client.force_authenticate(self.owner)
+        response = client.delete('/api/playlist/mine/items/', {'youtube_id': track.youtube_id}, format='json')
+        self.assertEqual(response.status_code, 204)
+        self._link(track)
+        self.assertEqual(self._counts(custom), (0, 0))
+        self.assertFalse(custom.items.exists())
+        self.assertEqual(self._counts(self.playlist), (1200, 1))
+
+    def test_reconciliation_records_swapped_files_even_if_the_total_is_unchanged(self):
+        a = _make_audio(self.owner, 'first', file_path='first')
+        b = _make_audio(self.owner, 'second', file_path='second')
+        for track in (a, b):
+            PlaylistItem.objects.create(playlist=self.playlist, audio=track)
+        (self.root / 'first').touch()
+        self.assertTrue(Playlist.recount(self.playlist.pk, self.owner.pk, apply=False))
+        self.assertEqual(self._counts(self.playlist), (1200, 0))
+        self._link(a)
+        self.assertEqual(self._counts(self.playlist), (1200, 1))
+        (self.root / 'first').rename(self.root / 'second')
+        Playlist.recount(self.playlist.pk, self.owner.pk)
+        for track in (a, b):
+            self._link(track)
+            self.assertEqual(self._counts(self.playlist), (1200, 1))
+        (self.root / 'second').unlink()
+        self.assertTrue(Playlist.recount(self.playlist.pk, self.owner.pk, apply=False))
+        self._link(b)
+        self.assertEqual(self._counts(self.playlist), (1200, 0))
+
+    def test_rollback_and_track_deletion_do_not_leave_a_counted_member(self):
+        track = _make_audio(self.owner, 'transient', file_path='transient')
+        (self.root / track.file_path).touch()
+        _cache_playlist_video_ids(self.playlist, [track.youtube_id])
+        with transaction.atomic():
+            self._link(track)
+            self.assertEqual(self._counts(self.playlist), (1200, 1))
+            transaction.set_rollback(True)
+        self.assertEqual(self._counts(self.playlist), (1200, 0))
+        self.assertFalse(self.playlist.items.exists())
+        self._link(track)
+        track.delete()
+        self.assertFalse(self.playlist.items.exists())
+        self.assertEqual(self._counts(self.playlist), (1200, 0))
+
+    def test_removing_verified_and_unverified_members_together(self):
+        tracks = [_make_audio(self.owner, key, file_path=key) for key in ('a', 'b', 'c', 'd')]
+        for track in tracks:
+            (self.root / track.file_path).touch()
+        _cache_playlist_video_ids(self.playlist, ['a', 'b'])
+        for track in tracks[:2]:
+            self._link(track)
+        # A restore can insert members before its on-commit recount has run.
+        for track in tracks[2:]:
+            PlaylistItem.objects.create(playlist=self.playlist, audio=track)
+        self.playlist.items.filter(audio__in=[tracks[0], tracks[2]]).delete()
+        self.assertEqual(self.playlist.items.count(), 2)
+        self.assertEqual(self._counts(self.playlist), (1200, 2))
 
 
 class PlaylistSnapshotTests(TestCase):
@@ -480,9 +623,11 @@ class PlaylistSnapshotTests(TestCase):
     def _sync(self, entries, **listing):
         _SnapshotYDL.info = {'entries': entries, **listing}
         with mock.patch('task.tasks.yt_dlp.YoutubeDL', _SnapshotYDL), \
-                mock.patch('task.tasks.download_audio_task.delay') as delay:
+                mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                self.captureOnCommitCallbacks(execute=True):
             download_playlist_task(self.playlist.pk)
         self.playlist.refresh_from_db()
+        self.addCleanup(cache.delete, _playlist_video_ids_key(self.playlist))
         return delay
 
     def _positions(self):
@@ -521,8 +666,19 @@ class PlaylistSnapshotTests(TestCase):
         self.assertEqual(DownloadQueue.objects.filter(owner=self.owner, youtube_id='SNAP_NEW').count(), 1)
 
     def test_track_gone_from_a_complete_list_is_detached_but_stays_in_the_library(self):
-        self._sync([_entry('SNAP_A')], playlist_count=1)
+        checked = []
+        is_file = Path.is_file
 
+        def record_check(path):
+            if path.parent == Path(settings.MEDIA_ROOT):
+                checked.append(path.name)
+            return is_file(path)
+
+        with mock.patch.object(Path, 'is_file', record_check):
+            self._sync([_entry('SNAP_A')], playlist_count=1)
+
+        self.assertEqual(checked, [self.track_a.file_path])
+        self.assertEqual(self.playlist.downloaded_count, 1)
         self.assertEqual(self._positions(), {'SNAP_A': 0})
         self.assertTrue(Audio.objects.filter(pk=self.track_b.pk).exists())
         self.assertTrue(absolute_media_path(self.track_b.file_path).is_file())
@@ -544,6 +700,72 @@ class PlaylistSnapshotTests(TestCase):
 
         self.assertEqual(delay.call_count, 1)
         self._assert_last_snapshot_kept()
+        self.assertEqual(cache.get(_playlist_video_ids_key(self.playlist)), ['SNAP_NEW'])
+        track = self._stored_track('SNAP_NEW')
+        link_audio_to_playlists(track.pk, self.owner.pk)
+        self.assertIn('SNAP_NEW', self._positions())
+
+    def test_only_a_complete_list_retires_its_own_obsolete_pending_work(self):
+        def queued(video_id, source, status='pending'):
+            return DownloadQueue.objects.create(
+                owner=self.owner, youtube_id=video_id, url=f'https://www.youtube.com/watch?v={video_id}',
+                status=status, source_playlist_id=source, auto_start=True,
+            )
+
+        source = self.playlist.playlist_id
+        queued('OLD', source)
+        queued('OTHER', 'another_playlist')
+        queued('MANUAL', '')
+        queued('RUNNING', source, 'downloading')
+        queued('DISMISSED', source, 'ignored')
+        queued('DONE', source, 'completed')
+        self._sync([_entry('SNAP_A'), None])
+        self.assertTrue(DownloadQueue.objects.filter(youtube_id='OLD').exists())
+        self._sync([_entry('SNAP_A')])
+        self.assertCountEqual(
+            DownloadQueue.objects.values_list('youtube_id', flat=True),
+            ['OTHER', 'MANUAL', 'RUNNING', 'DISMISSED', 'DONE'],
+        )
+
+    def test_complete_scan_preserves_pending_work_shared_with_another_playlist(self):
+        self._sync([_entry('SHARED')])
+        job = DownloadQueue.objects.get(owner=self.owner, youtube_id='SHARED')
+        first = self.playlist
+        self.playlist = Playlist.objects.create(owner=self.owner, playlist_id='PL_other', title='Other')
+        self._sync([_entry('SHARED')])
+        other = self.playlist
+        self.playlist = first
+        self._sync([_entry('SNAP_A')])
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'pending')
+        self.playlist = other
+        self._sync([_entry('SNAP_B')])
+        self.assertFalse(DownloadQueue.objects.filter(pk=job.pk).exists())
+
+    def test_new_subscription_with_same_public_id_cannot_link_from_a_previous_listing(self):
+        self._sync([_entry('SNAP_NEW')])
+        self.playlist.delete()
+        replacement = Playlist.objects.create(owner=self.owner, playlist_id='PL_snap', title='Replacement')
+        track = self._stored_track('SNAP_NEW')
+        link_audio_to_playlists(track.pk, self.owner.pk)
+        self.assertFalse(replacement.items.exists())
+
+    def test_a_new_listing_wins_even_if_an_old_cache_read_is_in_progress(self):
+        self._sync([_entry('SNAP_NEW')])
+        track = self._stored_track('SNAP_NEW')
+        old_key = _playlist_video_ids_key(self.playlist)
+        real_get = cache.get
+
+        def read_then_refresh(key):
+            result = real_get(key)
+            if key == old_key:
+                self._sync([_entry('SNAP_A')])
+            return result
+
+        with mock.patch('task.tasks.cache.get', side_effect=read_then_refresh):
+            link_audio_to_playlists(track.pk, self.owner.pk)
+        self.assertEqual(self._positions(), {'SNAP_A': 0})
+        self.assertEqual(self.playlist.downloaded_count, 1)
 
     def test_more_entries_than_declared_is_complete(self):
         self._sync([_entry('SNAP_B'), _entry('SNAP_A')], playlist_count=1)
@@ -559,6 +781,17 @@ class PlaylistSnapshotTests(TestCase):
         )
 
     def test_reconciliation_is_all_or_nothing(self):
+        self._sync([_entry('SNAP_A'), _entry('SNAP_B')])
+        before = Playlist.objects.values().get(pk=self.playlist.pk)
+        memberships = list(self.playlist.items.values())
+        self._stored_track('SNAP_STORED')
+        DownloadQueue.objects.create(
+            owner=self.owner, url='https://www.youtube.com/watch?v=RETRY', youtube_id='RETRY',
+            status='failed', retry_count=1, error_message='Temporary error',
+        )
+        previous_queue = list(DownloadQueue.objects.values())
+        cache_key = _playlist_video_ids_key(self.playlist)
+        self.assertEqual(cache.get(cache_key), ['SNAP_A', 'SNAP_B'])
         real_save = Playlist.save
 
         def fail_when_recording_snapshot(playlist, *args, **kwargs):
@@ -567,9 +800,70 @@ class PlaylistSnapshotTests(TestCase):
             return real_save(playlist, *args, **kwargs)
 
         with mock.patch.object(Playlist, 'save', fail_when_recording_snapshot), \
-                self.assertRaises(RuntimeError):
-            self._sync([_entry('SNAP_B')], playlist_count=1)
+                mock.patch('task.tasks.youtube_session') as session, \
+                mock.patch('task.tasks.cache.set', wraps=cache.set) as publish, \
+                mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                self.captureOnCommitCallbacks(execute=True):
+            session.return_value.__enter__.return_value.extract_info.return_value = {
+                'entries': [_entry('SNAP_B'), _entry('SNAP_STORED'), _entry('RETRY'),
+                            _entry('NEW'), _entry('GONE', '[Private video]')],
+                'thumbnail': 'https://example.invalid/changed.jpg',
+            }
+            with self.assertRaisesRegex(RuntimeError, 'database went away'):
+                download_playlist_task(self.playlist.pk)
 
+        current = Playlist.objects.values().get(pk=self.playlist.pk)
+        self.assertEqual(current, {**before, 'sync_status': 'failed', 'error_message': 'database went away'})
+        self.assertEqual(list(self.playlist.items.values()), memberships)
+        self.assertEqual(self._positions(), {'SNAP_A': 0, 'SNAP_B': 1})
+        self.assertEqual(list(DownloadQueue.objects.values()), previous_queue)
+        self.assertEqual(cache.get(cache_key), ['SNAP_A', 'SNAP_B'])
+        publish.assert_not_called()
+        delay.assert_not_called()
+
+        # Simulate the mismatch left behind by the old error handler on a surviving row.
+        Playlist.objects.filter(pk=self.playlist.pk).update(
+            remote_video_ids=['SNAP_B'], item_count=1, downloaded_count=99, remote_unavailable_count=1,
+        )
+        self._sync([_entry('SNAP_STORED'), _entry('SNAP_A')])
+        self.assertEqual(self._positions(), {'SNAP_STORED': 0, 'SNAP_A': 1})
+        self.assertEqual(self.playlist.downloaded_count, 2)
+        self.assertEqual(self.playlist.item_count, 2)
+        self.assertEqual(self.playlist.remote_unavailable_count, 0)
+        self.assertEqual(self.playlist.sync_status, 'success')
+        self.assertEqual(self.playlist.remote_video_ids, ['SNAP_STORED', 'SNAP_A'])
+        self.assertIsNone(cache.get(cache_key))
+        self.assertEqual(cache.get(_playlist_video_ids_key(self.playlist)), ['SNAP_STORED', 'SNAP_A'])
+        self.assertTrue(absolute_media_path(self.track_b.file_path).exists())
+
+    def test_a_deleted_subscription_is_not_recreated_after_provider_io(self):
+        def listing(*args, **kwargs):
+            Playlist.objects.filter(pk=self.playlist.pk).delete()
+            return {'entries': [_entry('NEW')]}
+
+        with mock.patch('task.tasks.youtube_session') as session, \
+                mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                self.captureOnCommitCallbacks(execute=True):
+            session.return_value.__enter__.return_value.extract_info.side_effect = listing
+            download_playlist_task(self.playlist.pk)
+
+        self.assertFalse(Playlist.objects.filter(pk=self.playlist.pk).exists())
+        self.assertFalse(DownloadQueue.objects.filter(owner=self.owner).exists())
+        delay.assert_not_called()
+
+    def test_rollback_of_outer_transaction_publishes_nothing(self):
+        with mock.patch('task.tasks.youtube_session') as session, \
+                mock.patch('task.tasks.download_audio_task.delay') as delay, \
+                mock.patch('task.tasks._cache_playlist_video_ids') as publish, \
+                self.captureOnCommitCallbacks(execute=True):
+            session.return_value.__enter__.return_value.extract_info.return_value = {'entries': [_entry('NEW')]}
+            with transaction.atomic():
+                download_playlist_task(self.playlist.pk)
+                self.assertTrue(DownloadQueue.objects.filter(youtube_id='NEW').exists())
+                transaction.set_rollback(True)
+        publish.assert_not_called()
+        delay.assert_not_called()
+        self.assertFalse(DownloadQueue.objects.filter(youtube_id='NEW').exists())
         self.assertEqual(self._positions(), {'SNAP_A': 0, 'SNAP_B': 1})
 
     def test_archived_deleted_track_stays_and_only_unheld_ones_count_as_unavailable(self):
@@ -620,10 +914,11 @@ class PlaylistSnapshotTests(TestCase):
         self.assertEqual(data['pending'], 2)
         self.assertEqual(data['failed'], 1)
         self.assertNotIn('remote_video_ids', data)
+        self.assertNotIn('refresh_token', data)
+        self.assertNotIn('listing_token', data)
 
     def test_link_after_download_counts_the_new_file(self):
-        _cache_playlist_video_ids(self.playlist.playlist_id, ['SNAP_A', 'SNAP_B', 'SNAP_NEW'])
-        self.addCleanup(cache.delete, f'{PLAYLIST_YTIDS_CACHE_PREFIX}{self.playlist.playlist_id}')
+        self._sync([_entry('SNAP_A'), _entry('SNAP_B'), _entry('SNAP_NEW')])
         new_track = self._stored_track('SNAP_NEW')
 
         link_audio_to_playlists(new_track.pk, self.owner.pk)
@@ -661,6 +956,206 @@ class PlaylistSnapshotTests(TestCase):
         data = PlaylistSerializer(custom).data
         self.assertIsNone(data['remote_total'])
         self.assertEqual(data['progress_percent'], 100)
+
+
+@unittest.skipUnless(connection.vendor == 'postgresql', 'Requires concurrent PostgreSQL transactions')
+class PlaylistRefreshRaceTests(TransactionTestCase):
+    def setUp(self):
+        self.owner = Account.objects.create(username='refresh', email='refresh@example.invalid')
+        self.playlist = Playlist.objects.create(
+            owner=self.owner, playlist_id='PL_race', title='Subscription', subscribed=True, auto_download=True,
+        )
+        self.delay = self.enterContext(mock.patch('task.tasks.download_audio_task.delay'))
+        self.publish = self.enterContext(mock.patch(
+            'task.tasks._cache_playlist_video_ids', wraps=_cache_playlist_video_ids,
+        ))
+        self.addCleanup(self._remove_test_keys)
+
+    def _remove_test_keys(self):
+        for call in self.publish.call_args_list:
+            cache.delete(_playlist_video_ids_key(call.args[0]))
+
+    def test_simultaneous_links_count_each_file_once(self):
+        from threading import Barrier
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(override_settings(MEDIA_ROOT=root))
+        tracks = [_make_audio(self.owner, key, file_path=key) for key in ('first', 'second')]
+        for track in tracks:
+            (root / track.file_path).touch()
+        _cache_playlist_video_ids(self.playlist, [track.youtube_id for track in tracks])
+        self.addCleanup(cache.delete, _playlist_video_ids_key(self.playlist))
+        ready = Barrier(3)
+        get = cache.get
+
+        def simultaneous_read(key):
+            result = get(key)
+            ready.wait(timeout=10)
+            return result
+
+        def link(track):
+            try:
+                return link_audio_to_playlists(track.pk, self.owner.pk)
+            finally:
+                connection.close()
+
+        with mock.patch('task.tasks.cache.get', side_effect=simultaneous_read), ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(link, [tracks[0], tracks[0], tracks[1]]))
+        for result in results:
+            self.assertTrue(result.startswith('Linked audio'), result)
+        self.playlist.refresh_from_db()
+        self.assertEqual(self.playlist.items.count(), 2)
+        self.assertEqual(self.playlist.downloaded_count, 2)
+
+    def _elsewhere(self, action):
+        def run():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout = '3s'")
+                return action()
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(run).result(timeout=10)
+
+    def _delete(self):
+        client = APIClient()
+        client.force_authenticate(self.owner)
+        self.assertEqual(client.delete('/api/playlist/PL_race/').status_code, 200)
+
+    def _refresh(self, video, during_lookup=None):
+        def listing(*args, **kwargs):
+            if during_lookup:
+                self._elsewhere(during_lookup)
+            if video is None:
+                raise OSError('interrupted provider')
+            return {'entries': [_entry(video)]}
+
+        with mock.patch('task.tasks.youtube_session') as session:
+            session.return_value.__enter__.return_value.extract_info.side_effect = listing
+            return download_playlist_task(self.playlist.pk)
+
+    def _after_commit_before_publication(self, action):
+        # The first callback runs after commit and lock release, before the worker's callbacks.
+        with transaction.atomic():
+            transaction.on_commit(lambda: self._elsewhere(action))
+            self._refresh('OLD')
+            self.assertTrue(DownloadQueue.objects.filter(youtube_id='OLD').exists())
+            self.publish.assert_not_called()
+            self.delay.assert_not_called()
+
+    def _assert_deleted(self):
+        self.assertFalse(Playlist.objects.filter(pk=self.playlist.pk).exists())
+        self.assertFalse(DownloadQueue.objects.filter(owner=self.owner).exists())
+        resume_pending_downloads()
+        self.publish.assert_not_called()
+        self.delay.assert_not_called()
+
+    def _assert_new_won(self):
+        self.playlist.refresh_from_db()
+        self.assertEqual(self.playlist.sync_status, 'success')
+        self.assertEqual(self.playlist.error_message, '')
+        self.assertEqual(self.playlist.remote_video_ids, ['NEW'])
+        self.assertEqual(cache.get(_playlist_video_ids_key(self.playlist)), ['NEW'])
+        self.assertEqual(self.publish.call_count, 1)
+        row = DownloadQueue.objects.get(owner=self.owner)
+        self.assertEqual((row.youtube_id, row.status, row.auto_start), ('NEW', 'pending', True))
+        self.delay.assert_called_once_with(row.pk)
+
+    def test_delete_during_lookup(self):
+        self._refresh('OLD', self._delete)
+        self._assert_deleted()
+
+    def test_newer_refresh_during_lookup(self):
+        self._refresh('OLD', lambda: self._refresh('NEW'))
+        self._assert_new_won()
+
+    def test_settings_changed_during_lookup_release_only_the_obsolete_attempt(self):
+        for result in ('OLD', None):
+            with self.subTest(result=result):
+                row = Playlist.objects.filter(pk=self.playlist.pk)
+                row.update(auto_download=True)
+                self._refresh(result, lambda: row.update(auto_download=False))
+                self.playlist.refresh_from_db()
+                self.assertFalse(self.playlist.auto_download)
+                self.assertEqual(self.playlist.sync_status, 'stale')
+                self.assertIsNone(self.playlist.refresh_token)
+                self.assertFalse(DownloadQueue.objects.exists())
+                self.publish.assert_not_called()
+                self.delay.assert_not_called()
+
+    def test_a_second_lookup_that_fails_does_not_hide_the_committed_listing(self):
+        # Delay the first scan's callbacks until the second scan is reading the provider.
+        callbacks = []
+        with mock.patch('task.tasks.transaction.on_commit', side_effect=lambda fn, **kw: callbacks.append(fn)):
+            self._refresh('OLD')
+
+        def publish_committed():
+            for callback in callbacks:
+                callback()
+
+        self.assertEqual(self._refresh(None, publish_committed), 'Failed to fetch playlist')
+        self.playlist.refresh_from_db()
+        self.assertEqual(self.playlist.sync_status, 'failed')
+        self.assertEqual(cache.get(_playlist_video_ids_key(self.playlist)), ['OLD'])
+        self.delay.assert_called_once_with(DownloadQueue.objects.get().pk)
+
+    def test_late_provider_error_cannot_fail_the_newer_refresh(self):
+        self.assertEqual(self._refresh(None, lambda: self._refresh('NEW')), 'Failed to fetch playlist')
+        self._assert_new_won()
+
+    def test_delete_after_commit_before_publication(self):
+        self._after_commit_before_publication(self._delete)
+        self._assert_deleted()
+
+    def test_dispatch_failure_preserves_committed_work_and_does_not_block_the_next_job(self):
+        attempts = []
+
+        def notify(queue_id):
+            self.playlist.refresh_from_db()
+            video = DownloadQueue.objects.get(pk=queue_id).youtube_id
+            attempts.append((video, connection.in_atomic_block, cache.get(_playlist_video_ids_key(self.playlist))))
+            if video == 'OLD':
+                raise OSError('broker unavailable')
+
+        self.delay.side_effect = notify
+        with mock.patch('task.tasks.youtube_session') as session, self.assertLogs('django.db.backends', level='ERROR'):
+            session.return_value.__enter__.return_value.extract_info.return_value = {
+                'entries': [_entry('OLD'), _entry('NEW')],
+            }
+            download_playlist_task(self.playlist.pk)
+        self.assertEqual(self.playlist.sync_status, 'success')
+        self.assertEqual(attempts, [('OLD', False, ['OLD', 'NEW']), ('NEW', False, ['OLD', 'NEW'])])
+        pending = DownloadQueue.objects.filter(auto_start=True, status='pending')
+        self.assertEqual(pending.count(), 2)
+        self.delay.reset_mock(side_effect=True)
+        resume_pending_downloads()
+        self.assertCountEqual([call.args[0] for call in self.delay.call_args_list], pending.values_list('pk', flat=True))
+
+    def test_superseded_after_commit_before_publication(self):
+        self._after_commit_before_publication(lambda: self._refresh('NEW'))
+        self._assert_new_won()
+
+    def test_cancel_holds_the_playlist_lock_and_rolls_back_with_delete(self):
+        self._refresh('OLD')
+
+        def take_lock():
+            with transaction.atomic():
+                Playlist.objects.select_for_update(nowait=True).get(pk=self.playlist.pk)
+
+        def cancel_then_fail(*args, **kwargs):
+            with self.assertRaises(OperationalError):
+                self._elsewhere(take_lock)
+            self.assertEqual(cancel_unfinished_downloads(*args, **kwargs), 1)
+            raise RuntimeError('interrupted deletion')
+
+        with mock.patch('playlist.views.cancel_unfinished_downloads', side_effect=cancel_then_fail), \
+                self.assertLogs('django.request', level='ERROR'), \
+                self.assertRaisesRegex(RuntimeError, 'interrupted deletion'):
+            self._delete()
+        self.assertTrue(Playlist.objects.filter(pk=self.playlist.pk).exists())
+        self.assertTrue(DownloadQueue.objects.filter(youtube_id='OLD').exists())
 
 
 class FailureClassifierTests(TestCase):
@@ -846,4 +1341,16 @@ class DownloadQualitySettingTests(TestCase):
             owner=self.owner, channel_id='UC_QUALITY', channel_name='Talks', subscribed=True, download_quality='original',
         )
 
-        self.assertEqual(_resolve_download_quality(self._queued(channel_name='Talks')), 'original')
+        row = self._queued(channel_name='Old title', source_channel_id='UC_QUALITY')
+        self.assertEqual(_resolve_download_quality(row), 'original')
+
+    def test_missing_or_foreign_source_uses_the_account_preference(self):
+        UserConfig.objects.create(user=self.owner, audio_quality='high')
+        other = Account.objects.create_user('foreign_quality', 'foreign@example.invalid')
+        Channel.objects.create(owner=other, channel_id='UC_foreign', channel_name='Talks', download_quality='low')
+        Channel.objects.create(owner=self.owner, channel_id='UC_here', channel_name='Talks', download_quality='ultra')
+        row = self._queued(channel_name='Talks')
+        for source in (None, 'UC_foreign', 'UC_removed'):
+            with self.subTest(source=source):
+                row.source_channel_id = source
+                self.assertEqual(_resolve_download_quality(row), 'high')

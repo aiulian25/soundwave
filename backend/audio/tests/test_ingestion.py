@@ -8,17 +8,20 @@ Run: python manage.py test audio.tests.test_ingestion --settings=config.settings
 import shutil
 import tempfile
 import threading
+import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, StringIO
 from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
 from unittest import mock, skipUnless
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
-from django.db import connection
+from django.db import connection, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
@@ -37,13 +40,17 @@ from audio.storage_service import (
     reserve_download,
 )
 from channel.models import Channel
-from download.claims import claim_download
+from download.claims import claim_download, fail_claim, requeue_for_manual_retry
 from download.models import DownloadQueue
 from playlist.models import Playlist
-from task.tasks import download_audio_task, subscribe_to_channel, subscribe_to_playlist
+from task.tasks import (
+    _publish_download,
+    download_audio_task, reset_stuck_downloads, retry_failed_downloads, subscribe_to_channel, subscribe_to_playlist,
+)
 from user.models import Account
 
 GIGABYTE = 1024 ** 3
+MIB = 1024 ** 2
 URL = 'https://www.youtube.com/watch?v=INGEST_YT_01'
 YOUTUBE_ID = 'INGEST_YT_01'
 DISK_USAGE = 'audio.storage_service.shutil.disk_usage'
@@ -94,6 +101,46 @@ class AccountingTests(TemporaryMediaTestCase):
                 DownloadQueue.objects.filter(pk=row.pk).update(status=status_value)
                 self.assertEqual(self.owner.storage_used_bytes(), 0)
                 row.delete()
+
+    @mock.patch(DISK_USAGE, return_value=PLENTY_OF_DISK)
+    def test_replacing_an_estimate_keeps_other_claims_and_stored_bytes(self, _disk):
+        make_audio(self.owner, 'MOST', 900 * MIB)
+        other = DownloadQueue.objects.create(owner=self.owner, url=f'{URL}x')
+        other_token = claim_download(other.pk)
+        self.assertTrue(reserve_download(other.pk, self.owner.pk, 24 * MIB, claim_token=other_token))
+        row = DownloadQueue.objects.create(owner=self.owner, url=URL, reserved_bytes=100 * MIB)
+        token = claim_download(row.pk)
+        self.assertEqual(self.owner.storage_used_bytes(), 924 * MIB)
+
+        for size in (100, 100, 80, 100):
+            self.assertTrue(reserve_download(row.pk, self.owner.pk, size * MIB, claim_token=token))
+            self.assertEqual(self.owner.storage_used_bytes(), (924 + size) * MIB)
+        self.assertIsNone(claim_download(row.pk))
+        with self.assertRaisesRegex(IngestionRefused, 'quota_exceeded'):
+            reserve_download(row.pk, self.owner.pk, 101 * MIB, claim_token=token)
+        self.assertEqual(self.owner.storage_used_bytes(), GIGABYTE)
+        self.assertTrue(fail_claim(row.pk, token, 'interrupted'))
+        row.refresh_from_db()
+        self.assertEqual(row.reserved_bytes, 0)
+        self.assertEqual(self.owner.storage_used_bytes(), 924 * MIB)
+
+    def test_invalid_claims_cannot_change_an_estimate_even_with_no_free_disk(self):
+        other = Account.objects.create_user('other', 'other@test.local', 'Ingestpw_2026!')
+        row = DownloadQueue.objects.create(owner=self.owner, url=URL)
+        token = claim_download(row.pk)
+        queue = DownloadQueue.objects.filter(pk=row.pk)
+        queue.update(reserved_bytes=17)
+        with mock.patch(DISK_USAGE, return_value=mock.Mock(free=0)):
+            self.assertFalse(reserve_download(row.pk, other.pk, 9, claim_token=token))
+            queue.update(status='ignored')
+            self.assertFalse(reserve_download(row.pk, self.owner.pk, 9, claim_token=token))
+            queue.update(status='downloading', claim_token=None)
+            self.assertFalse(reserve_download(row.pk, self.owner.pk, 9, claim_token=None))
+            self.assertFalse(reserve_download(row.pk, self.owner.pk, 9, claim_token=token))
+            row.refresh_from_db()
+            self.assertEqual(row.reserved_bytes, 17)
+            queue.delete()
+            self.assertFalse(reserve_download(row.pk, self.owner.pk, 9, claim_token=token))
 
     def test_account_fetch_no_longer_erases_local_file_usage(self):
         LocalAudio.objects.create(owner=self.owner, title='L', file='l.wav', file_size=GIGABYTE, duration=1, audio_format='wav')
@@ -201,6 +248,25 @@ class WorkerTests(TemporaryMediaTestCase):
         download_audio_task(self.row.pk)
         existing.refresh_from_db()
         self.assertEqual(existing.file_size, self.output_path().stat().st_size)
+
+    def test_quota_lowered_during_transfer_preserves_an_over_limit_library(self):
+        Account.objects.filter(pk=self.owner.pk).update(storage_quota_gb=2)
+        existing = make_audio(self.owner, 'PRIOR', 1040 * MIB)
+        prior_path = self.media_root / existing.file_path
+        prior_path.parent.mkdir()
+        with prior_path.open('wb') as prior:
+            prior.truncate(existing.file_size)
+
+        def lower_quota(options):
+            Account.objects.filter(pk=self.owner.pk).update(storage_quota_gb=1)
+            return self._write_real_audio(options)
+
+        FakeDownloader.result = staticmethod(lower_quota)
+        self.assert_refused_with(QUOTA_EXCEEDED_MARKER, transfers=1)
+        self.assertFalse(self.output_path().exists())
+        self.assertEqual(prior_path.stat().st_size, 1040 * MIB)
+        self.assertEqual(self.owner.storage_used_bytes(), 1040 * MIB)
+        self.assertEqual(self.owner.calculate_storage_usage(), round(1040 / 1024, 2))
 
     def test_admin_has_no_quota(self):
         make_audio(self.owner, 'FULL', 5 * GIGABYTE)
@@ -313,6 +379,89 @@ class WorkerTests(TemporaryMediaTestCase):
         claim_download(self.row.pk)
         self.row.refresh_from_db()
         self.assertEqual(self.row.reserved_bytes, 0)
+
+    def assert_retry_at_limit(self, *, manual=False):
+        with mock.patch('task.tasks.download_audio_task.delay') as dispatch:
+            if manual:
+                client = APIClient()
+                client.force_authenticate(self.owner)
+                response = client.post('/api/download/retry/', {'id': self.row.pk}, format='json')
+                self.assertEqual(response.status_code, 200)
+            else:
+                retry_failed_downloads()
+            dispatch.assert_called_once_with(self.row.pk)
+
+        def finish(options):
+            self.assertEqual(self.owner.storage_used_bytes(), GIGABYTE)
+            return self._write_real_audio(options)
+
+        FakeDownloader.source['duration'] = 0  # Unknown duration reserves 100 MiB.
+        FakeDownloader.result = staticmethod(finish)
+        download_audio_task(self.row.pk)
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.status, 'completed', self.row.error_message)
+        self.assertEqual(self.owner.storage_used_bytes(), 924 * MIB + self.output_path().stat().st_size)
+
+    def test_manual_retry_at_limit_drops_a_legacy_estimate(self):
+        make_audio(self.owner, 'MOST', 924 * MIB)
+        DownloadQueue.objects.filter(pk=self.row.pk).update(status='failed', reserved_bytes=100 * MIB)
+        self.assert_retry_at_limit(manual=True)
+
+    def test_automatic_retry_at_limit_after_interrupted_transfer(self):
+        make_audio(self.owner, 'MOST', 924 * MIB)
+        FakeDownloader.source['duration'] = 0
+        FakeDownloader.result = mock.Mock(side_effect=RuntimeError('interrupted'))
+        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            download_audio_task(self.row.pk)
+        self.assert_retry_at_limit()
+
+    def test_expired_lease_retry_at_limit(self):
+        make_audio(self.owner, 'MOST', 924 * MIB)
+        claim_download(self.row.pk)
+        DownloadQueue.objects.filter(pk=self.row.pk).update(
+            reserved_bytes=100 * MIB, lease_expires_at=timezone.now() - timedelta(seconds=1),
+        )
+        reset_stuck_downloads()
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.reserved_bytes, 0)
+        self.assert_retry_at_limit()
+
+    def test_worker_replaced_during_metadata_cannot_reserve_or_transfer(self):
+        def takeover(*args, **kwargs):
+            row = DownloadQueue.objects.filter(pk=self.row.pk)
+            self.row.refresh_from_db()
+            row.update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+            reset_stuck_downloads()
+            with mock.patch('task.tasks.download_audio_task.delay'):
+                retry_failed_downloads()
+            claim_download(self.row.pk)
+            row.update(reserved_bytes=17 * MIB)
+            return FakeDownloader.source
+
+        with mock.patch.object(FakeDownloader, 'extract_info', side_effect=takeover):
+            download_audio_task(self.row.pk)
+        self.assertFalse(fail_claim(self.row.pk, self.row.claim_token, 'late failure'))
+        current = DownloadQueue.objects.get(pk=self.row.pk)
+        self.assertIsNotNone(current.claim_token)
+        self.assertNotEqual(current.claim_token, self.row.claim_token)
+        self.assertEqual(current.status, 'downloading')
+        self.assertEqual(current.reserved_bytes, 17 * MIB)
+        self.assertEqual(FakeDownloader.transfers, 0)
+
+    def test_actual_1025_mib_is_refused_after_an_exact_fit_estimate(self):
+        make_audio(self.owner, 'MOST', 924 * MIB)
+        FakeDownloader.source['duration'] = 0
+
+        def larger_output(options):
+            result = self._write_real_audio(options)
+            with self.output_path().open('r+b') as output:
+                output.truncate(101 * MIB)  # Sparse file, real size check.
+            return result
+
+        FakeDownloader.result = staticmethod(larger_output)
+        self.assert_refused_with(QUOTA_EXCEEDED_MARKER, transfers=1)
+        self.assertEqual(self.owner.storage_used_bytes(), 924 * MIB)
+        self.assertFalse(self.output_path().exists())
 
 
 class SubmissionTests(TemporaryMediaTestCase):
@@ -453,11 +602,63 @@ class ReconcileCommandTests(TemporaryMediaTestCase):
         call_command('reconcile_media_sizes', *args, stdout=out)
         return out.getvalue()
 
-    def prepared_row(self):
-        audio = make_audio(self.owner, 'SIZE', 0)
+    def prepared_row(self, youtube_id='SIZE', stored=0, actual=2048):
+        audio = make_audio(self.owner, youtube_id, stored)
         (self.media_root / 'x').mkdir(exist_ok=True)
-        (self.media_root / audio.file_path).write_bytes(b'x' * 2048)
+        (self.media_root / audio.file_path).write_bytes(b'x' * actual)
         return audio
+
+    def last_pk(self, output):
+        line = output.splitlines()[-1]
+        self.assertTrue(line.startswith('last_pk='), output)
+        return line.removeprefix('last_pk=')
+
+    def test_one_row_batches_resume_after_the_last_visited_key(self):
+        first = self.prepared_row('FIRST', stored=4, actual=7)
+        second = self.prepared_row('SECOND', stored=4, actual=7)
+        sizes = Audio.objects.order_by('pk').values_list('file_size', flat=True)
+
+        cursor = self.last_pk(self.run_command('--limit', '1', '--apply'))
+        self.assertEqual(cursor, str(first.pk))
+        self.assertEqual(list(sizes.all()), [7, 4])
+
+        cursor = self.last_pk(self.run_command('--limit', '1', '--start-after', cursor, '--apply'))
+        self.assertEqual(cursor, str(second.pk))
+        self.assertEqual(list(sizes.all()), [7, 7])
+        self.assertEqual(self.owner.stored_bytes(), 14)
+        self.assertEqual(self.last_pk(self.run_command('--limit', '1', '--start-after', cursor)), 'none')
+
+    def test_correct_and_missing_files_advance_the_cursor(self):
+        correct = self.prepared_row('CORRECT', stored=7, actual=7)
+        missing = make_audio(self.owner, 'MISSING', 77)
+        later = self.prepared_row('LATER', stored=4, actual=7)
+
+        cursor = self.last_pk(self.run_command('--limit', '1', '--apply'))
+        self.assertEqual(cursor, str(correct.pk))
+        output = self.run_command('--limit', '1', '--start-after', cursor, '--apply')
+        self.assertIn('1 file(s) missing', output)
+        cursor = self.last_pk(output)
+        self.assertEqual(cursor, str(missing.pk))
+
+        resumed = self.run_command('--start-after', cursor, '--apply')
+        self.assertIn('0 file(s) missing', resumed)
+        self.assertEqual(self.last_pk(resumed), str(later.pk))
+        missing.refresh_from_db()
+        later.refresh_from_db()
+        self.assertEqual((missing.file_size, later.file_size), (77, 7))
+
+    def test_dry_run_resumes_without_writing_or_counting_empty_paths(self):
+        first = self.prepared_row('FIRST', stored=4, actual=7)
+        placeholder = make_audio(self.owner, 'PLACEHOLDER', 0)
+        Audio.objects.filter(pk=placeholder.pk).update(file_path='')
+        second = self.prepared_row('SECOND', stored=4, actual=7)
+
+        cursor = self.last_pk(self.run_command('--limit', '1'))
+        self.assertEqual(cursor, str(first.pk))
+        output = self.run_command('--limit', '1', '--start-after', cursor)
+        self.assertEqual(self.last_pk(output), str(second.pk))
+        self.assertIn('Would update 1 row(s)', output)
+        self.assertEqual(self.owner.stored_bytes(), 8)
 
     def test_dry_run_changes_nothing(self):
         audio = self.prepared_row()
@@ -582,16 +783,16 @@ class PostgresQuotaConcurrencyTests(TransactionTestCase):
 
     def test_concurrent_reservations_cannot_overspend(self):
         rows = [
-            DownloadQueue.objects.create(owner=self.owner, url=f'{URL}{index}', status='downloading')
+            DownloadQueue.objects.create(owner=self.owner, url=f'{URL}{index}')
             for index in range(self.THREADS)
         ]
+        tokens = [claim_download(row.pk) for row in rows]
         # Each reservation is 40% of the quota, so exactly two fit.
         reservation = int(0.4 * GIGABYTE)
 
         def reserve(index):
             try:
-                reserve_download(rows[index].pk, self.owner.pk, reservation)
-                return True
+                return reserve_download(rows[index].pk, self.owner.pk, reservation, claim_token=tokens[index])
             except IngestionRefused:
                 return False
 
@@ -599,6 +800,105 @@ class PostgresQuotaConcurrencyTests(TransactionTestCase):
             outcomes = self.run_together(reserve)
         self.assertEqual(sum(outcomes), 2)
         self.assertLessEqual(self.owner.storage_used_bytes(), GIGABYTE)
+
+    def assert_concurrent_publications(self, size_mib, expected_states, expected_mib):
+        make_audio(self.owner, 'PRIOR', 900 * MIB)
+        claims = []
+        with mock.patch(DISK_USAGE, return_value=PLENTY_OF_DISK):
+            for index in range(2):
+                row = DownloadQueue.objects.create(owner=self.owner, url=f'{URL}{index}')
+                token = claim_download(row.pk)
+                self.assertTrue(reserve_download(row.pk, self.owner.pk, 40 * MIB, claim_token=token))
+                claims.append((row.pk, token))
+        self.assertEqual(self.owner.storage_used_bytes(), 980 * MIB)
+
+        start = threading.Barrier(2, timeout=10)
+
+        def publish(claim):
+            queue_id, token = claim
+            video_id = f'item{queue_id}'
+            info = {'id': video_id, 'title': video_id, 'channel': 'C', 'duration': 1049}
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute('SELECT pg_backend_pid()')
+                    pid = cursor.fetchone()[0]
+                start.wait()  # Both connections ready, before either publication transaction.
+                try:
+                    self.assertTrue(_publish_download(
+                        queue_id, token, info, f'{video_id}.wav', 'wav', size_mib * MIB,
+                    ))
+                except IngestionRefused as refusal:
+                    self.assertIn(QUOTA_EXCEEDED_MARKER, str(refusal))
+                    self.assertTrue(fail_claim(queue_id, token, str(refusal)))
+                return pid
+            finally:
+                connection.close()
+
+        with mock.patch('task.tasks.archive_track_artwork'), \
+                mock.patch('task.tasks.link_audio_to_playlists.delay'), \
+                mock.patch('task.tasks.measure_loudness_task.delay'), \
+                mock.patch('task.tasks.extract_features_task.delay'), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(len(set(pool.map(publish, claims))), 2)
+
+        rows = list(DownloadQueue.objects.filter(owner=self.owner))
+        self.assertCountEqual([row.status for row in rows], expected_states)
+        self.assertEqual(self.owner.stored_bytes(), expected_mib * MIB)
+        self.assertEqual(self.owner.storage_used_bytes(), expected_mib * MIB)
+        for row in rows:
+            self.assertEqual((row.claim_token, row.lease_expires_at, row.reserved_bytes), (None, None, 0))
+            track = Audio.objects.filter(owner=self.owner, youtube_id=f'item{row.pk}')
+            if row.status == 'completed':
+                self.assertEqual(track.get().file_size, size_mib * MIB)
+            else:
+                self.assertIn(QUOTA_EXCEEDED_MARKER, row.error_message)
+                self.assertFalse(track.exists())
+
+    def test_concurrent_publications_cannot_overspend(self):
+        self.assert_concurrent_publications(70, ['completed', 'failed'], 970)
+
+    def test_concurrent_publications_can_fill_the_quota_exactly(self):
+        self.assert_concurrent_publications(62, ['completed', 'completed'], 1024)
+
+    @mock.patch(DISK_USAGE, return_value=PLENTY_OF_DISK)
+    def test_reservation_waiting_on_reclaim_leaves_new_estimate_intact(self, _disk):
+        row = DownloadQueue.objects.create(owner=self.owner, url=URL)
+        old_token = claim_download(row.pk)
+        worker_pid = Queue()
+
+        def delayed_reservation():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute('SELECT pg_backend_pid()')
+                    worker_pid.put(cursor.fetchone()[0])
+                return reserve_download(row.pk, self.owner.pk, 3 * MIB, claim_token=old_token)
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(1) as pool:
+            with transaction.atomic(), connection.cursor() as cursor:
+                self.assertTrue(fail_claim(row.pk, old_token, 'interrupted'))
+                row.refresh_from_db()
+                requeue_for_manual_retry(row)
+                new_token = claim_download(row.pk)
+                self.assertIsNotNone(new_token)
+                DownloadQueue.objects.filter(pk=row.pk).update(reserved_bytes=17 * MIB)
+
+                # Commit only once the old worker is waiting on the uncommitted takeover.
+                pending = pool.submit(delayed_reservation)
+                pid = worker_pid.get(timeout=5)
+                deadline = time.monotonic() + 5
+                while True:
+                    cursor.execute('SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))', [pid])
+                    if cursor.fetchone()[0]:
+                        break
+                    if pending.done() or time.monotonic() >= deadline:
+                        self.fail('The old worker did not wait for the replacement claim')
+                    time.sleep(0.01)
+
+            self.assertIs(pending.result(timeout=5), False)
+        row.refresh_from_db()
+        self.assertEqual(row.claim_token, new_token)
+        self.assertEqual(row.reserved_bytes, 17 * MIB)
 
     def test_concurrent_channel_subscriptions_cannot_exceed_the_limit(self):
         def metadata(channel_id):
