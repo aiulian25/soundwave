@@ -29,6 +29,7 @@ import { useTranslation } from 'react-i18next';
 import { exportJobAPI, playlistAPI } from '../api/client';
 import { useExportJob } from '../hooks/useExportJob';
 import { exportErrorMessage } from '../utils/exportErrors';
+import { exportFilename } from '../utils/exportFilename';
 
 interface PlaylistExportDialogProps {
   open: boolean;
@@ -97,14 +98,7 @@ export default function PlaylistExportDialog({
         return;
       }
 
-      let filename = `${playlistTitle || 'playlist'}.zip`;
-      const contentDisposition = response.headers['content-disposition'];
-      if (contentDisposition) {
-        const match = contentDisposition.match(/filename="(.+)"/);
-        if (match) {
-          filename = match[1];
-        }
-      }
+      const filename = exportFilename(response.headers['content-disposition'], playlistTitle || 'playlist', 'zip');
 
       triggerBrowserDownload(response.data, filename);
       onExported?.();

@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { createInstance } from 'i18next';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { formatWeekday } from './utils/formatDate';
 
 type Translations = { [key: string]: string | Translations };
 
@@ -68,5 +70,32 @@ describe('translations', () => {
     expect(romanian['library.trackCount_one']).toBe('{{count}} melodie în biblioteca ta');
     expect(romanian['library.trackCount_few']).toBe('{{count}} melodii în biblioteca ta');
     expect(romanian['library.trackCount_other']).toBe('{{count}} de melodii în biblioteca ta');
+  });
+});
+
+describe('favorite weekdays in listening statistics', () => {
+  const i18n = createInstance();
+  beforeAll(async () => {
+    await i18n.init({
+      fallbackLng: false,
+      resources: { en: { translation: load('en') }, ro: { translation: load('ro') } },
+    });
+  });
+
+  it.each([
+    ['Sunday', 'Duminică'], ['Monday', 'Luni'], ['Tuesday', 'Marți'], ['Wednesday', 'Miercuri'],
+    ['Thursday', 'Joi'], ['Friday', 'Vineri'], ['Saturday', 'Sâmbătă'],
+  ])('renders %s in the selected language', (day, translated) => {
+    expect(formatWeekday(day, i18n.getFixedT('en'))).toBe(day);
+    expect(formatWeekday(day, i18n.getFixedT('ro'))).toBe(translated);
+  });
+
+  it('normalizes known names, preserves unknown labels and leaves empty data to the page', () => {
+    const t = i18n.getFixedT('ro');
+    expect(formatWeekday('  SUNDAY ', t)).toBe('Duminică');
+    expect(formatWeekday('Someday', t)).toBe('Someday');
+    for (const absent of ['', '  ', null, undefined]) {
+      expect(formatWeekday(absent, t)).toBe('');
+    }
   });
 });

@@ -23,6 +23,7 @@ export interface Audio {
   bitrate?: number;
   loudness_lufs?: number | null;
   chapters?: Chapter[];
+  has_multiple_chapters?: boolean;
   play_count: number;
   last_played?: string;
   is_favorite?: boolean;

@@ -114,7 +114,7 @@ export default function TrackActionsMenu({
 
   // "Split into tracks" is offered for long mixes or already-chaptered tracks (F3).
   const canSplit = !!track.youtube_id
-    && (((track.duration || 0) > 600) || ((track.chapters?.length || 0) > 1));
+    && (track.duration > 600 || (track.chapters?.length ?? 0) > 1 || track.has_multiple_chapters);
 
   const handleSplit = async (event: React.MouseEvent) => {
     event.stopPropagation();

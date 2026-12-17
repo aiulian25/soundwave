@@ -98,10 +98,11 @@ export const audioAPI = {
   download: (youtubeId: string) => api.post(`/audio/${youtubeId}/`, { action: 'download' }),
   toggleFavorite: (youtubeId: string) => api.post(`/audio/${youtubeId}/`, { action: 'toggle_favorite' }),
   setRating: (youtubeId: string, rating: number) => api.post(`/audio/${youtubeId}/`, { action: 'set_rating', rating }),
-  downloadFile: async (youtubeId: string) => {
+  downloadFile: async (youtubeId: string, signal?: AbortSignal) => {
     await ensureCsrfCookie();
     const response = await fetch(`/api/audio/${youtubeId}/download/`, {
       credentials: 'include',
+      signal,
     });
     if (!response.ok) throw new Error('Download failed');
     const blob = await response.blob();
@@ -144,7 +145,8 @@ export const audioAPI = {
 // Channel API
 export const channelAPI = {
   list: (params?: any, config?: { signal?: AbortSignal }) => api.get('/channel/', { params, ...config }),
-  get: (channelId: string) => api.get(`/channel/${channelId}/`),
+  get: (channelId: string, { signal, ...params }: { page?: number; highlight?: string | null; signal?: AbortSignal } = {}) =>
+    api.get(`/channel/${channelId}/`, { params, signal }),
   subscribe: (data: any) => api.post('/channel/', data),
   unsubscribe: (channelId: string) => api.delete(`/channel/${channelId}/`),
   updateSyncDepth: (channelId: string, syncDepth: number) =>
@@ -339,9 +341,9 @@ export const userAPI = {
 export const settingsAPI = {
   config: () => api.get('/appsettings/config/'),
   backup: () => api.get('/appsettings/backup/'),
-  createBackup: () => api.post('/appsettings/backup/'),
-  restorePreview: (data: any) => api.post('/appsettings/restore/?dry_run=1', data),
-  restore: (data: any) => api.post('/appsettings/restore/', data),
+  createBackup: () => api.post<Blob>('/appsettings/backup/', undefined, { responseType: 'blob' }),
+  restorePreview: (file: File) => api.post('/appsettings/restore/?dry_run=1&recover_legacy=1', file),
+  restore: (file: File) => api.post('/appsettings/restore/?recover_legacy=1', file),
 };
 
 // Playback Sync API - Cross-device playback continuity

@@ -1056,6 +1056,7 @@
       "downloadLrc": "Descarcă LRC modificat",
       "save": "Salvează sincronizarea",
       "draftRestored": "Ciorna nesalvată a fost restabilită de pe acest dispozitiv.",
+      "draftFailed": "Ciorna nu a putut fi salvată pe acest dispozitiv. Lasă editorul deschis și încearcă din nou sau descarcă fișierul LRC revizuit.",
       "offlineDraft": "Ești offline. Modificările rămân pe acest dispozitiv; salvează din nou când revii online.",
       "saveFailed": "Sincronizarea nu a putut fi salvată. Modificările rămân pe acest dispozitiv.",
       "stampLine": "Marchează această linie la poziția curentă",
@@ -1180,6 +1181,7 @@
       "usernameMinLength": "Numele de utilizator trebuie să aibă cel puțin 3 caractere",
       "usernamePattern": "Numele de utilizator poate conține doar litere, cifre și underscore",
       "updateFailed": "Actualizarea profilului a eșuat",
+      "conflict": "Profilul s-a modificat. Verifică datele salvate și încearcă din nou.",
       "fillAllPasswordFields": "Completează toate câmpurile de parolă",
       "passwordsDoNotMatch": "Parolele noi nu se potrivesc",
       "passwordMinLength": "Parola trebuie să aibă cel puțin 8 caractere",
@@ -1327,7 +1329,8 @@
       "videos": "Video-uri",
       "downloaded": "Descărcate"
     },
-    "downloadProgress": "Progres descărcare",
+    "downloadProgress": "Ultima sincronizare",
+    "waitingForSync": "Se așteaptă sincronizarea",
     "actions": {
       "syncChannel": "Sincronizează canalul",
       "removeChannel": "Elimină canalul"
@@ -1510,6 +1513,7 @@
   },
   "listeningHistory": {
     "title": "Istoric de ascultare",
+    "syncFailed": "Unele ascultări nu s-au sincronizat. Sunt salvate pe acest dispozitiv și poți încerca din nou.",
     "groups": {
       "today": "Astăzi",
       "yesterday": "Ieri",
@@ -1572,13 +1576,23 @@
       "offlinePlaylists": "Playlisturi offline"
     },
     "storage": {
+      "audio": "Fișiere audio salvate · {{size}}",
       "used": "Spațiu folosit",
       "available": "Disponibil",
       "usageOfQuota": "{{percent}}% din {{quota}} folosit"
     },
+    "review": {
+      "open": "Verifică fișierele din afara playlisturilor ({{total}})",
+      "description": "Este posibil să fi salvat intenționat aceste copii. Ele se păstrează când ștergi playlisturile. Elimină doar copiile de care nu mai ai nevoie.",
+      "confirm": "Elimini copia offline a fișierului „{{name}}”?",
+      "effect": "Se elimină copia stocată în acest browser. Fișierele din dosarul Descărcări al dispozitivului rămân intacte.",
+      "inUse": "Fișierul a fost păstrat deoarece este folosit de un playlist sau o salvare este în curs. Actualizează lista pentru a verifica din nou.",
+      "unavailable": "Nu s-au putut verifica fișierele audio salvate. Actualizează lista pentru a încerca din nou."
+    },
     "actions": {
       "refresh": "Actualizează",
       "clearAll": "Șterge tot",
+      "retry": "Încearcă din nou",
       "browsePlaylists": "Răsfoiește playlisturile",
       "remove": "Elimină"
     },
@@ -1588,13 +1602,13 @@
       "description": "Sigur vrei să elimini \"{{title}}\" din stocarea offline? Va trebui să-l descarci din nou pentru redare offline."
     },
     "clearAllDialog": {
-      "title": "Ștergi toate datele offline?",
-      "description": "Această acțiune elimină toate playlisturile din cache și eliberează spațiu. Va trebui să le descarci din nou pentru uz offline.",
-      "warning": "Această acțiune nu poate fi anulată."
+      "title": "Elimini toate playlisturile offline?",
+      "description": "Se elimină de pe acest dispozitiv copiile offline ale playlisturilor și melodiile descărcate pentru ele. Se păstrează modificările de sincronizare a versurilor și redările care nu au fost încă trimise.",
+      "warning": "Va trebui să descarci din nou playlisturile pentru a le asculta offline."
     },
     "errors": {
       "removeOfflineDataFailed": "Eliminarea datelor offline a eșuat",
-      "clearAllFailed": "Ștergerea tuturor datelor offline a eșuat"
+      "clearAllFailed": "Unele descărcări nu au putut fi eliminate. Încearcă din nou sau anulează pentru a verifica playlisturile rămase."
     },
     "empty": {
       "title": "Nu există playlisturi în cache pentru offline"
@@ -2021,7 +2035,7 @@
     "title": "Setări",
     "backup": {
       "title": "Backup și restaurare",
-      "description": "Exportă definiția bibliotecii (melodii, playlist-uri, reguli de playlist inteligent, favorite și abonări la canale) într-un fișier JSON sau restaureaz-o în acest cont. Audio se descarcă din nou pe baza ID-urilor video salvate, așa că videoclipurile șterse sau devenite private între timp nu mai pot fi recuperate, iar versurile tale, istoricul de ascultare și fișierele audio nu sunt incluse. Pentru o copie completă, vezi docs/BACKUP_RESTORE.md.",
+      "description": "Salvează melodiile, playlisturile, regulile playlisturilor inteligente, favoritele și abonamentele la canale într-un singur fișier JSON de cel mult 20 MiB. Copiile mari au mai multe părți în același fișier. La restaurare, melodiile se descarcă din nou pe baza ID-urilor salvate, așa că videoclipurile șterse sau private pot fi indisponibile. Copia exclude fișierele media și locale, versurile tale, istoricul de ascultare și playlisturile inteligente predefinite. Pentru o copie completă, vezi docs/BACKUP_RESTORE.md.",
       "create": "Creează backup",
       "restore": "Restaurează din fișier",
       "summary": "Previzualizare restaurare",
@@ -2029,8 +2043,11 @@
       "created": "Backup descărcat",
       "createFailed": "Backup-ul nu a putut fi creat",
       "restored": "Restaurarea a pornit",
+      "downloadsDeferred": "Biblioteca a fost restaurată. Descărcările în așteptare vor fi reluate automat.",
       "restoreFailed": "Restaurarea a eșuat",
       "invalidFile": "Alege un fișier de backup SoundWave valid (.json)",
+      "tooLarge": "Fișierul depășește limita de 20 MiB. Păstrează originalul și consultă docs/BACKUP_RESTORE.md pentru opțiunile de recuperare.",
+      "legacyRecovery": "Această copie mai veche necesită recuperare. Verifică previzualizarea înainte de restaurare. Fișierul original va rămâne neschimbat.",
       "counts": {
         "playlists": "Playlist-uri: {{count}} noi din {{total}}",
         "smartPlaylists": "Playlist-uri inteligente: {{count}} noi din {{total}}",
@@ -2287,7 +2304,9 @@
     "success": "Adresa ta de email a fost confirmată.",
     "goToApp": "Mergi la SoundWave",
     "pendingNotice": "Am trimis un link de confirmare către {{email}}. Adresa se va schimba după ce o confirmi.",
+    "awaitingConfirmation": "Se așteaptă confirmarea adresei {{email}}.",
     "errors": {
+      "sendFailed": "Nu am putut trimite emailul de confirmare. Nicio modificare nu a fost salvată.",
       "expired": "Acest link de confirmare a expirat. Te rugăm să soliciți din nou schimbarea.",
       "invalid": "Acest link de confirmare este invalid sau a fost deja folosit.",
       "emailTaken": "Această adresă de email este deja folosită.",
@@ -2379,7 +2398,8 @@
       "subscribeToPlaylist": "Abonează-te la playlist"
     },
     "outcome": {
-      "downloadStarted": "Adăugat. Va fi în bibliotecă atunci când descărcarea se termină.",
+      "downloadQueued": "Piesa este în coada de descărcare.",
+      "alreadyDownloading": "Această piesă se descarcă deja.",
       "alreadyInLibrary": "Această piesă este deja în biblioteca ta.",
       "subscribedToPlaylist": "Te-ai abonat. Playlistul apare în scurt timp, iar piesele se descarcă în fundal.",
       "subscribedToChannel": "Te-ai abonat. Canalul apare în scurt timp, iar piesele se descarcă în fundal."

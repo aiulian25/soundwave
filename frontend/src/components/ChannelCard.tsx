@@ -32,6 +32,8 @@ interface ChannelCardProps {
     error_message: string;
     active: boolean;
     progress_percent: number;
+    window_available?: number | null;
+    window_total?: number | null;
   };
   selectionMode?: boolean;
   isSelected?: boolean;
@@ -61,6 +63,7 @@ export default function ChannelCard({
   onToggleSelect,
 }: ChannelCardProps) {
   const { t } = useTranslation();
+  const hasWindow = channel.window_available != null && channel.window_total != null;
   const getStatusColor = (status: string): 'default' | 'primary' | 'success' | 'error' | 'warning' => {
     switch (status) {
       case 'syncing': return 'primary';
@@ -308,32 +311,42 @@ export default function ChannelCard({
           </Box>
         </Box>
 
-        {/* Progress Bar */}
-        <Box sx={{ mb: 2 }}>
-          <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 0.5 }}>
-            <Typography variant="caption" color="text.secondary">
-              {t('channelCard.downloadProgress')}
-            </Typography>
-            <Typography variant="caption" color="primary.main" fontWeight={600}>
-              {channel.progress_percent}%
-            </Typography>
-          </Box>
-          <LinearProgress
-            variant="determinate"
-            value={channel.progress_percent}
-            sx={{
-              height: 6,
-              borderRadius: 3,
-              bgcolor: 'rgba(255,255,255,0.1)',
-              '& .MuiLinearProgress-bar': {
+        {/* The downloaded statistic includes older files outside this sync. */}
+        {hasWindow ? (
+          <Box sx={{ mb: 2 }}>
+            <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 0.5 }}>
+              <Typography variant="caption" color="text.secondary">
+                {t('channelCard.downloadProgress')}
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                {channel.window_available}/{channel.window_total}
+              </Typography>
+              <Typography variant="caption" color="primary.main" fontWeight={600}>
+                {channel.progress_percent}%
+              </Typography>
+            </Box>
+            <LinearProgress
+              variant="determinate"
+              aria-label={t('channelCard.downloadProgress')}
+              value={channel.progress_percent}
+              sx={{
+                height: 6,
                 borderRadius: 3,
-                background: channel.progress_percent === 100
-                  ? 'linear-gradient(90deg, #00C853, #69F0AE)'
-                  : 'linear-gradient(90deg, #667eea, #764ba2)',
-              },
-            }}
-          />
-        </Box>
+                bgcolor: 'rgba(255,255,255,0.1)',
+                '& .MuiLinearProgress-bar': {
+                  borderRadius: 3,
+                  background: channel.progress_percent === 100
+                    ? 'linear-gradient(90deg, #00C853, #69F0AE)'
+                    : 'linear-gradient(90deg, #667eea, #764ba2)',
+                },
+              }}
+            />
+          </Box>
+        ) : (
+          <Typography variant="caption" display="block" color="text.secondary" sx={{ mb: 2 }}>
+            {t('channelCard.waitingForSync')}
+          </Typography>
+        )}
 
         {/* Actions */}
         <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1 }}>

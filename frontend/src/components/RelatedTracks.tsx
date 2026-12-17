@@ -29,13 +29,14 @@ import {
 } from '@mui/icons-material';
 import { useTranslation } from 'react-i18next';
 import { audioAPI } from '../api/client';
+import { useFavoriteEdits } from '../hooks/useFavoriteEdits';
 import type { Audio } from '../types';
 import ScrollingText from './ScrollingText';
 
 interface RelatedTracksProps {
   currentAudio: Audio;
   onTrackSelect: (audio: Audio) => void;
-  onFavoriteToggle?: (audio: Audio) => void;
+  toggleFavorite: (track: Audio) => void;
   compact?: boolean;
 }
 
@@ -60,12 +61,13 @@ interface SimilarTracksResponse {
 export default function RelatedTracks({ 
   currentAudio, 
   onTrackSelect, 
-  onFavoriteToggle,
+  toggleFavorite,
   compact = false 
 }: RelatedTracksProps) {
   const { t } = useTranslation();
   const [recommendations, setRecommendations] = useState<Audio[]>([]);
   const [similarTracks, setSimilarTracks] = useState<Audio[]>([]);
+  const { edits } = useFavoriteEdits();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [showRecommendations, setShowRecommendations] = useState(true);
@@ -121,12 +123,10 @@ export default function RelatedTracks({
     return `${mins}:${secs.toString().padStart(2, '0')}`;
   };
 
-  const handleFavoriteClick = async (audio: Audio, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (onFavoriteToggle) {
-      onFavoriteToggle(audio);
-    }
-  };
+  // A track can occur in both lists. Its play button needs the saved value too.
+  const withFavorite = (track: Audio) => edits.has(track.id)
+    ? { ...track, is_favorite: edits.get(track.id) }
+    : track;
 
   const renderTrackList = (tracks: Audio[], title: string, icon: React.ReactNode, expanded: boolean, onToggle: () => void) => {
     if (tracks.length === 0) return null;
@@ -155,7 +155,7 @@ export default function RelatedTracks({
         
         <Collapse in={expanded}>
           <List dense disablePadding>
-            {tracks.slice(0, compact ? 3 : 8).map((track) => (
+            {tracks.slice(0, compact ? 3 : 8).map(withFavorite).map((track) => (
               <ListItem key={track.id} disablePadding sx={{ gap: 0.5 }}>
                 <ListItemButton
                   onClick={() => onTrackSelect(track)}
@@ -214,7 +214,10 @@ export default function RelatedTracks({
                   <Tooltip title={track.is_favorite ? t('relatedTracks.actions.removeFromFavorites') : t('relatedTracks.actions.addToFavorites')}>
                     <IconButton
                       size="small"
-                      onClick={(e) => handleFavoriteClick(track, e)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleFavorite(track);
+                      }}
                       sx={{
                         color: track.is_favorite ? '#e91e63' : 'text.disabled',
                         '&:hover': { color: '#e91e63' }

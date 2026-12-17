@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Box,
   Typography,
@@ -52,8 +52,38 @@ interface ChannelDetail {
   error_message: string;
   active: boolean;
   progress_percent: number;
-  audio_files?: Audio[];
-  audio_count?: number;
+  audio_files: Audio[];
+  audio_count: number;
+  highlighted_audio?: Audio;
+  next: number | null;
+}
+
+// Only explicit whole-channel actions follow every continuation. Keep those
+// extra rows out of the table and never hand the player a partial queue.
+async function readChannelTracks(channel: ChannelDetail, all: boolean, signal: AbortSignal) {
+  let next = channel.next;
+  const added: Audio[] = [];
+  if (next === null) return { added, next };
+  const ids = new Set(channel.audio_files.map(track => track.id));
+  while (next !== null) {
+    const { data } = await audioAPI.list({ channel: channel.channel_id, compact: true, page: next }, { signal });
+    signal.throwIfAborted();
+    if (data.count !== channel.audio_count || data.page !== next || !Array.isArray(data.data)
+      || !data.data.length || (data.next !== null && data.next !== next + 1)) {
+      throw new Error('Invalid channel continuation');
+    }
+    for (const track of data.data) {
+      if (ids.has(track.id)) throw new Error('Channel order changed');
+      ids.add(track.id);
+      added.push(track);
+    }
+    next = data.next;
+    if (ids.size > channel.audio_count || (next === null) !== (ids.size === channel.audio_count)) {
+      throw new Error('Incomplete channel page');
+    }
+    if (!all) break;
+  }
+  return { added, next };
 }
 
 interface ChannelDetailPageProps {
@@ -67,31 +97,49 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
   const [channel, setChannel] = useState<ChannelDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const active = useRef<AbortController | null>(null);
+  const [revision, setRevision] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [pageFailed, setPageFailed] = useState(false);
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState('');
 
-  useEffect(() => {
-    if (channelId) {
-      loadChannel();
-    }
-  }, [channelId]);
+  const refresh = () => setRevision(value => value + 1);
 
-  const loadChannel = async () => {
-    try {
-      setLoading(true);
-      const response = await channelAPI.get(channelId!);
-      setChannel(response.data);
+  useEffect(() => {
+    if (!channelId) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const { signal } = controller;
+    setLoading(true);
+    setBusy(false);
+    setPageFailed(false);
+    // Sample the link on entry. Clearing its highlight must not reload the table.
+    const highlight = new URLSearchParams(window.location.search).get('highlight');
+    channelAPI.get(channelId, { page: 1, highlight, signal }).then(({ data }) => {
+      if (signal.aborted) return;
+      // A pre-pagination server ignores page and returns the complete v1 array.
+      const next = data.audio_version === 2 ? data.next : null;
+      if (!Array.isArray(data.audio_files) || data.channel_id !== channelId) {
+        throw new Error('Invalid channel page');
+      }
+      const shown = data.audio_files.length;
+      if (next === null ? shown !== data.audio_count : next !== 2 || !shown || shown >= data.audio_count) {
+        throw new Error('Invalid channel page');
+      }
+      setChannel({ ...data, next });
       setError('');
-    } catch (err: any) {
-      console.error('Failed to load channel:', err);
-      setError(err.response?.data?.detail || t('channelDetail.errors.loadFailed'));
-    } finally {
-      setLoading(false);
-    }
-  };
+    }).catch(err => {
+      if (!signal.aborted) setError(err.response?.data?.detail || t('channelDetail.errors.loadFailed'));
+    }).finally(() => {
+      if (!signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [channelId, revision, t]);
 
   const handleSyncDepthChange = async (event: SelectChangeEvent<number>) => {
-    if (!channel) {
+    const signal = active.current?.signal;
+    if (!channel || !signal) {
       return;
     }
     const nextDepth = Number(event.target.value);
@@ -99,60 +147,68 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
     setChannel({ ...channel, sync_depth: nextDepth });
     try {
       await channelAPI.updateSyncDepth(channel.channel_id, nextDepth);
+      if (signal.aborted) return;
       setSnackbarMessage(t('channelDetail.syncDepth.saved'));
       setSnackbarOpen(true);
     } catch {
-      setChannel({ ...channel, sync_depth: previousDepth });
+      if (signal.aborted) return;
+      setChannel(prev => prev && { ...prev, sync_depth: previousDepth });
       setSnackbarMessage(t('channelDetail.syncDepth.saveFailed'));
       setSnackbarOpen(true);
     }
   };
 
   const handleBackfill = async () => {
-    if (!channel) {
+    const signal = active.current?.signal;
+    if (!channel || !signal) {
       return;
     }
     try {
       await channelAPI.sync(channel.channel_id);
+      if (signal.aborted) return;
       setSnackbarMessage(t('channelDetail.syncDepth.backfillStarted'));
       setSnackbarOpen(true);
-      loadChannel();
+      refresh();
     } catch {
+      if (signal.aborted) return;
       setSnackbarMessage(t('channelDetail.syncDepth.backfillFailed'));
       setSnackbarOpen(true);
     }
   };
 
-  const handlePlayTrack = (audio: Audio) => {
-    if (channel?.audio_files) {
-      // Set up the entire channel as the play queue
-      setCurrentAudio(audio, channel.audio_files);
-    } else {
-      setCurrentAudio(audio);
+  const handleTracks = async (action: 'more' | 'play' | 'shuffle' | 'download', selected?: Audio) => {
+    const signal = active.current?.signal;
+    if (!channel || !signal || signal.aborted || busy) return;
+    setBusy(true);
+    setPageFailed(false);
+    let page;
+    try {
+      page = await readChannelTracks(channel, action !== 'more', signal);
+    } catch {
+      if (!signal.aborted) setPageFailed(true);
+      return;
+    } finally {
+      if (!signal.aborted) setBusy(false);
     }
-  };
-
-  const handlePlayAll = () => {
-    if (channel?.audio_files && channel.audio_files.length > 0) {
-      setCurrentAudio(channel.audio_files[0], channel.audio_files);
-      setSnackbarMessage(t('channelDetail.messages.playingAll', { count: channel.audio_files.length, channel: channel.channel_name }));
+    if (signal.aborted) return;
+    const { added, next } = page;
+    if (action === 'more') {
+      setChannel(prev => prev && { ...prev, audio_files: prev.audio_files.concat(added), next });
+      return;
+    }
+    const tracks = channel.audio_files.concat(added);
+    if (action === 'download') return handleDownloadAll(tracks, signal);
+    if (action === 'shuffle') tracks.sort(() => Math.random() - 0.5);
+    setCurrentAudio(selected ?? tracks[0], tracks);
+    if (!selected) {
+      const message = action === 'shuffle' ? 'channelDetail.messages.shuffling' : 'channelDetail.messages.playingAll';
+      setSnackbarMessage(t(message, { count: tracks.length, channel: channel.channel_name }));
       setSnackbarOpen(true);
     }
   };
 
-  const handlePlayShuffled = () => {
-    if (channel?.audio_files && channel.audio_files.length > 0) {
-      // Create shuffled copy of the audio files
-      const shuffled = [...channel.audio_files].sort(() => Math.random() - 0.5);
-      setCurrentAudio(shuffled[0], shuffled);
-      setSnackbarMessage(t('channelDetail.messages.shuffling', { count: channel.audio_files.length, channel: channel.channel_name }));
-      setSnackbarOpen(true);
-    }
-  };
-
-  const handleDownloadAll = async () => {
-    if (!channel?.audio_files) return;
-    const downloadableTracks = channel.audio_files.filter(audio => audio.file_path && audio.youtube_id);
+  const handleDownloadAll = async (tracks: Audio[], signal: AbortSignal) => {
+    const downloadableTracks = tracks.filter(audio => audio.file_path && audio.youtube_id);
     
     if (downloadableTracks.length === 0) {
       setSnackbarMessage(t('channelDetail.errors.noDownloadedTracks'));
@@ -165,8 +221,10 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
     
     // Download each track with authentication
     for (const audio of downloadableTracks) {
+      if (signal.aborted) return;
       try {
-        const blob = await audioAPI.downloadFile(audio.youtube_id!);
+        const blob = await audioAPI.downloadFile(audio.youtube_id!, signal);
+        if (signal.aborted) return;
         const url = window.URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
@@ -180,15 +238,22 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
         // Stagger downloads to prevent browser blocking
         await new Promise(resolve => setTimeout(resolve, 500));
       } catch (err) {
+        if (signal.aborted) return;
         console.error(`Failed to download ${audio.title}:`, err);
       }
     }
   };
 
   const handleTrackGone = (goneTrack: Audio) => {
+    // A deletion shifts the offset of every later page.
+    if (channel?.next) {
+      refresh();
+      return;
+    }
     setChannel(prev => {
       if (!prev?.audio_files) return prev;
-      return { ...prev, audio_files: prev.audio_files.filter(item => item.id !== goneTrack.id) };
+      const audio_files = prev.audio_files.filter(item => item.id !== goneTrack.id);
+      return { ...prev, audio_files, audio_count: audio_files.length };
     });
   };
 
@@ -198,6 +263,7 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
       if (!prev?.audio_files) return prev;
       return {
         ...prev,
+        highlighted_audio: prev.highlighted_audio?.id === updatedTrack.id ? updatedTrack : prev.highlighted_audio,
         audio_files: prev.audio_files.map(item => 
           item.id === updatedTrack.id ? updatedTrack : item
         )
@@ -243,6 +309,11 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
       </Box>
     );
   }
+
+  // The linked track joins the ordered list only when its actual page arrives.
+  const linked = channel.highlighted_audio;
+  const visibleTracks = linked && channel.next && !channel.audio_files.some(track => track.id === linked.id)
+    ? channel.audio_files.concat(linked) : channel.audio_files;
 
   return (
     <Box>
@@ -311,29 +382,33 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
 
             {/* Action Buttons */}
             <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
-              {channel.audio_files && channel.audio_files.length > 0 && (
+              {channel.audio_files.length > 0 && (
                 <>
                   <Button
                     variant="contained"
                     startIcon={<PlayAllIcon />}
-                    onClick={handlePlayAll}
+                    disabled={busy}
+                    onClick={() => handleTracks('play')}
                   >
                     {t('channelDetail.actions.playAll')}
                   </Button>
                   <Button
                     variant="outlined"
                     startIcon={<ShuffleIcon />}
-                    onClick={handlePlayShuffled}
+                    disabled={busy}
+                    onClick={() => handleTracks('shuffle')}
                   >
                     {t('channelDetail.actions.shuffle')}
                   </Button>
                   <Button
                     variant="outlined"
                     startIcon={<DownloadIcon />}
-                    onClick={handleDownloadAll}
+                    disabled={busy}
+                    onClick={() => handleTracks('download')}
                   >
                     {t('channelDetail.actions.downloadAll')}
                   </Button>
+                  {busy && <CircularProgress size={24} />}
                 </>
               )}
             </Box>
@@ -369,9 +444,9 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
       </Card>
 
       {/* Audio Files Table */}
-      {channel.audio_files && channel.audio_files.length > 0 ? (
+      {channel.audio_files.length > 0 ? (
         <TrackTable
-          items={channel.audio_files}
+          items={visibleTracks}
           rowKey={(audio) => audio.id}
           describe={(audio) => ({
             key: audio.youtube_id,
@@ -380,7 +455,7 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
             artworkUrl: audio.thumbnail_url,
             duration: formatDuration(audio.duration),
           })}
-          onPlay={(audio) => handlePlayTrack(audio)}
+          onPlay={audio => handleTracks('play', audio)}
           columns={[
             { id: 'duration', header: t('channelDetail.columns.duration'), width: 80, align: 'right', showFrom: 'sm', render: (audio) => formatDuration(audio.duration) },
             { id: 'published', header: t('channelDetail.columns.published'), width: 120, showFrom: 'lg', render: (audio) => (audio.published_date ? new Date(audio.published_date).toLocaleDateString(i18n.language === 'ro' ? 'ro-RO' : 'en-US') : t('channelDetail.notAvailable')) },
@@ -393,7 +468,8 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
                 <IconButton
                   size="small"
                   aria-label={t('channelDetail.actions.download')}
-                  onClick={async () => {
+                  onClick={async event => {
+                    event.stopPropagation();
                     try {
                       const blob = await audioAPI.downloadFile(audio.youtube_id!);
                       const url = window.URL.createObjectURL(blob);
@@ -425,6 +501,19 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
           </Typography>
         </Paper>
       )}
+
+      {channel.next !== null && (
+        <Box display="flex" justifyContent="center" py={2}>
+          <Button variant="outlined" disabled={busy} onClick={() => handleTracks('more')}>
+            {t('search.loadMore')}
+          </Button>
+        </Box>
+      )}
+      <Snackbar open={pageFailed} onClose={() => setPageFailed(false)}>
+        <Alert severity="error" action={<Button onClick={refresh}>{t('common.refresh')}</Button>}>
+          {t('channelDetail.errors.loadFailed')}
+        </Alert>
+      </Snackbar>
 
       {/* Success Snackbar */}
       <Snackbar

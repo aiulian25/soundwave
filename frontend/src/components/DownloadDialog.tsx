@@ -31,6 +31,7 @@ import HighQualityIcon from '@mui/icons-material/HighQuality';
 import { useTranslation } from 'react-i18next';
 import api from '../api/client';
 import { exportErrorMessage } from '../utils/exportErrors';
+import { exportFilename } from '../utils/exportFilename';
 
 interface ArtworkSource {
   type: string;
@@ -130,15 +131,9 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
         }
       );
       
-      // Get filename from Content-Disposition header
-      const contentDisposition = response.headers['content-disposition'];
-      let filename = `${options?.title || t('downloadDialog.fallback.audioFilename')}.${format}`;
-      if (contentDisposition) {
-        const match = contentDisposition.match(/filename="(.+)"/);
-        if (match) {
-          filename = match[1];
-        }
-      }
+      const filename = exportFilename(
+        response.headers['content-disposition'], options?.title || t('downloadDialog.fallback.audioFilename'), format,
+      );
       
       // Create download link
       const blob = new Blob([response.data], { 

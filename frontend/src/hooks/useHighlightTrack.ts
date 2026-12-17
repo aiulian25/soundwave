@@ -33,9 +33,14 @@ export function useHighlightTrack(options: UseHighlightTrackOptions = {}) {
       if (!element || highlightedRef.current === youtubeId) return;
       
       highlightedRef.current = youtubeId;
+      // During a route transition the old table can stay mounted after the
+      // URL changes. Its delayed cleanup must never navigate back to it.
+      const originalUrl = window.location.href;
+      const stillHere = () => element.isConnected && window.location.href === originalUrl;
       
       // Scroll to element after a short delay to ensure rendering
       setTimeout(() => {
+        if (!stillHere()) return;
         element.scrollIntoView({ behavior: 'smooth', block: 'center' });
         
         // Add highlight class
@@ -44,6 +49,7 @@ export function useHighlightTrack(options: UseHighlightTrackOptions = {}) {
         // Remove highlight and clear URL param after duration
         setTimeout(() => {
           element.classList.remove('highlight-track');
+          if (!stillHere()) return;
           // Clear the highlight param from URL
           const newParams = new URLSearchParams(searchParams);
           newParams.delete('highlight');

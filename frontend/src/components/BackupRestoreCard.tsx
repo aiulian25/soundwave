@@ -20,9 +20,36 @@ import BackupIcon from '@mui/icons-material/Backup';
 import RestoreIcon from '@mui/icons-material/Restore';
 import { useTranslation } from 'react-i18next';
 import { settingsAPI } from '../api/client';
+import { exportErrorMessage } from '../utils/exportErrors';
 
-const MAX_BACKUP_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_V1_EXPORT_BYTES = 5 * 1024 * 1024;
+const MAX_BACKUP_FILE_BYTES = 20 * 1024 * 1024;
 const BACKUP_FILENAME = 'soundwave_backup.json';
+
+async function readBackup(blob: Blob) {
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(await blob.arrayBuffer());
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+// Validate the response envelope, then download the bytes the server measured.
+// Reformatting JSON can inflate its size or change numeric values.
+async function isBackupExport(blob: Blob) {
+  if (!blob.size || blob.size > MAX_BACKUP_FILE_BYTES) return false;
+  const data = await readBackup(blob);
+  if (data?.app !== 'soundwave' || typeof data.exported_at !== 'string') return false;
+  if (data.schema_version === 1) {
+    return blob.size <= MAX_V1_EXPORT_BYTES &&
+      ['audio', 'playlists', 'smart_playlists', 'channels'].every((key) => Array.isArray(data[key]));
+  }
+  return data.schema_version === 2 && Array.isArray(data.omissions) &&
+    typeof data.checksum === 'string' && /^[0-9a-f]{64}$/.test(data.checksum) &&
+    Array.isArray(data.parts) && data.parts.length > 0 &&
+    data.parts.every((part: { id: string; records: unknown }) => typeof part?.id === 'string' && Array.isArray(part.records));
+}
 
 interface RestoreSummary {
   audio_total?: number;
@@ -34,6 +61,8 @@ interface RestoreSummary {
   channels_total?: number;
   channels_new?: number;
   downloads_to_enqueue?: number;
+  legacy_recovery?: boolean;
+  warnings?: string[];
 }
 
 export default function BackupRestoreCard() {
@@ -44,18 +73,19 @@ export default function BackupRestoreCard() {
   const [applying, setApplying] = useState(false);
   const [snackbar, setSnackbar] = useState('');
   const [error, setError] = useState('');
-  const [pendingBackup, setPendingBackup] = useState<unknown>(null);
+  const [pendingBackup, setPendingBackup] = useState<File | null>(null);
   const [summary, setSummary] = useState<RestoreSummary | null>(null);
-
-  const readServerError = (err: any, fallbackKey: string) =>
-    err?.response?.data?.error || t(fallbackKey);
 
   const handleCreateBackup = async () => {
     try {
       setCreating(true);
       setError('');
-      const response = await settingsAPI.createBackup();
-      const blob = new Blob([JSON.stringify(response.data, null, 2)], { type: 'application/json' });
+      setSnackbar('');
+      const { data: blob } = await settingsAPI.createBackup();
+      if (!(await isBackupExport(blob))) {
+        setError(t('settings.backup.createFailed'));
+        return;
+      }
       const url = window.URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -65,8 +95,8 @@ export default function BackupRestoreCard() {
       document.body.removeChild(link);
       window.URL.revokeObjectURL(url);
       setSnackbar(t('settings.backup.created'));
-    } catch {
-      setError(t('settings.backup.createFailed'));
+    } catch (err) {
+      setError((await exportErrorMessage(err)) || t('settings.backup.createFailed'));
     } finally {
       setCreating(false);
     }
@@ -80,15 +110,12 @@ export default function BackupRestoreCard() {
     if (!file) {
       return;
     }
-    if (!file.name.toLowerCase().endsWith('.json') || file.size > MAX_BACKUP_FILE_BYTES) {
-      setError(t('settings.backup.invalidFile'));
+    setSnackbar('');
+    if (file.size > MAX_BACKUP_FILE_BYTES) {
+      setError(t('settings.backup.tooLarge'));
       return;
     }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await file.text());
-    } catch {
+    if (!file.name.toLowerCase().endsWith('.json') || !file.size) {
       setError(t('settings.backup.invalidFile'));
       return;
     }
@@ -96,11 +123,20 @@ export default function BackupRestoreCard() {
     try {
       setError('');
       setPreviewing(true);
-      const response = await settingsAPI.restorePreview(parsed);
-      setPendingBackup(parsed);
+      if ((await readBackup(file))?.app !== 'soundwave') {
+        setError(t('settings.backup.invalidFile'));
+        return;
+      }
+      // Preview and apply the identical file, including older v1 files above 5 MiB.
+      const response = await settingsAPI.restorePreview(file);
+      if (response.data?.dry_run !== true || !response.data.summary) {
+        setError(t('settings.backup.restoreFailed'));
+        return;
+      }
+      setPendingBackup(file);
       setSummary(response.data.summary);
-    } catch (err: any) {
-      setError(readServerError(err, 'settings.backup.restoreFailed'));
+    } catch (err) {
+      setError((await exportErrorMessage(err)) || t('settings.backup.restoreFailed'));
     } finally {
       setPreviewing(false);
     }
@@ -111,13 +147,20 @@ export default function BackupRestoreCard() {
       return;
     }
     try {
+      setError('');
       setApplying(true);
-      await settingsAPI.restore(pendingBackup);
-      setSnackbar(t('settings.backup.restored'));
+      const response = await settingsAPI.restore(pendingBackup);
+      if (response.data?.dry_run !== false || !response.data.summary) {
+        setError(t('settings.backup.restoreFailed'));
+        return;
+      }
+      setSnackbar(response.data.summary.downloads_deferred > 0
+        ? t('settings.backup.downloadsDeferred')
+        : t('settings.backup.restored'));
       setPendingBackup(null);
       setSummary(null);
-    } catch (err: any) {
-      setError(readServerError(err, 'settings.backup.restoreFailed'));
+    } catch (err) {
+      setError((await exportErrorMessage(err)) || t('settings.backup.restoreFailed'));
     } finally {
       setApplying(false);
     }
@@ -127,6 +170,7 @@ export default function BackupRestoreCard() {
     if (applying) {
       return;
     }
+    setError('');
     setPendingBackup(null);
     setSummary(null);
   };
@@ -149,7 +193,7 @@ export default function BackupRestoreCard() {
             variant="contained"
             startIcon={creating ? <CircularProgress size={18} /> : <BackupIcon />}
             onClick={handleCreateBackup}
-            disabled={creating}
+            disabled={creating || previewing}
           >
             {t('settings.backup.create')}
           </Button>
@@ -157,7 +201,7 @@ export default function BackupRestoreCard() {
             variant="outlined"
             startIcon={previewing ? <CircularProgress size={18} /> : <RestoreIcon />}
             onClick={() => fileInputRef.current?.click()}
-            disabled={previewing}
+            disabled={creating || previewing}
           >
             {t('settings.backup.restore')}
           </Button>
@@ -170,7 +214,7 @@ export default function BackupRestoreCard() {
           />
         </Box>
 
-        {error && (
+        {error && !summary && (
           <Alert severity="error" sx={{ mt: 2 }} onClose={() => setError('')}>
             {error}
           </Alert>
@@ -180,6 +224,11 @@ export default function BackupRestoreCard() {
       <Dialog open={summary !== null} onClose={closeDialog} maxWidth="xs" fullWidth>
         <DialogTitle>{t('settings.backup.summary')}</DialogTitle>
         <DialogContent dividers>
+          {summary?.legacy_recovery && <Alert severity="info">{t('settings.backup.legacyRecovery')}</Alert>}
+          {summary?.warnings?.map((warning, index) => (
+            <Alert key={index} severity="warning" sx={{ mt: 1 }}>{warning}</Alert>
+          ))}
+          {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
           <List dense>
             <ListItem disableGutters>
               <ListItemText primary={t('settings.backup.counts.playlists', { count: summary?.playlists_new ?? 0, total: summary?.playlists_total ?? 0 })} />

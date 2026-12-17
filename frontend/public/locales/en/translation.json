@@ -1015,6 +1015,7 @@
       "downloadLrc": "Download revised LRC",
       "save": "Save timing",
       "draftRestored": "Your unsaved draft was restored from this device.",
+      "draftFailed": "Could not save this draft on this device. Keep the editor open and try again or download the revised LRC.",
       "offlineDraft": "You are offline. Your changes are kept on this device; save again when you are back online.",
       "saveFailed": "Could not save the timing. Your changes are kept on this device.",
       "stampLine": "Stamp this line at the current position",
@@ -1139,6 +1140,7 @@
       "usernameMinLength": "Username must be at least 3 characters long",
       "usernamePattern": "Username can only contain letters, numbers, and underscores",
       "updateFailed": "Failed to update profile",
+      "conflict": "The profile changed. Review the saved details and try again.",
       "fillAllPasswordFields": "Please fill in all password fields",
       "passwordsDoNotMatch": "New passwords do not match",
       "passwordMinLength": "Password must be at least 8 characters long",
@@ -1277,7 +1279,8 @@
       "videos": "Videos",
       "downloaded": "Downloaded"
     },
-    "downloadProgress": "Download progress",
+    "downloadProgress": "Last sync",
+    "waitingForSync": "Waiting for sync",
     "actions": {
       "syncChannel": "Sync channel",
       "removeChannel": "Remove channel"
@@ -1456,6 +1459,7 @@
   },
   "listeningHistory": {
     "title": "Listening History",
+    "syncFailed": "Some plays couldn't sync. They're saved on this device for retry.",
     "groups": {
       "today": "Today",
       "yesterday": "Yesterday",
@@ -1515,13 +1519,23 @@
       "offlinePlaylists": "Offline Playlists"
     },
     "storage": {
+      "audio": "Saved audio · {{size}}",
       "used": "Storage Used",
       "available": "Available",
       "usageOfQuota": "{{percent}}% of {{quota}} used"
     },
+    "review": {
+      "open": "Review files outside playlists ({{total}})",
+      "description": "These copies may have been saved intentionally. Clearing playlists keeps them. Remove only the copies you no longer need.",
+      "confirm": "Remove the offline copy of “{{name}}”?",
+      "effect": "This removes the copy stored in this browser. Files in your device’s Downloads folder are unaffected.",
+      "inUse": "The file was kept because a playlist uses it or a save is in progress. Refresh to check again.",
+      "unavailable": "Could not check saved audio. Refresh to try again."
+    },
     "actions": {
       "refresh": "Refresh",
       "clearAll": "Clear All",
+      "retry": "Try again",
       "browsePlaylists": "Browse Playlists",
       "remove": "Remove"
     },
@@ -1531,13 +1545,13 @@
       "description": "Are you sure you want to remove \"{{title}}\" from offline storage? You'll need to re-download it to play offline."
     },
     "clearAllDialog": {
-      "title": "Clear All Offline Data?",
-      "description": "This will remove all cached playlists and free up storage space. You'll need to re-download playlists to use them offline.",
-      "warning": "This action cannot be undone."
+      "title": "Remove all offline playlists?",
+      "description": "This removes offline copies of playlists and their downloaded tracks from this device. Your unsent lyric timing edits and plays will be kept.",
+      "warning": "You'll need to download the playlists again to play them offline."
     },
     "errors": {
       "removeOfflineDataFailed": "Failed to remove offline data",
-      "clearAllFailed": "Failed to clear all offline data"
+      "clearAllFailed": "Some downloads could not be removed. Try again or cancel to review the remaining playlists."
     },
     "empty": {
       "title": "No playlists cached for offline use"
@@ -1957,7 +1971,7 @@
     "title": "Settings",
     "backup": {
       "title": "Backup & Restore",
-      "description": "Export your library definition (tracks, playlists, smart-playlist rules, favorites, and channel subscriptions) as a JSON file, or restore it into this account. Audio downloads again from the saved video IDs, so videos since deleted or made private cannot come back, and your own lyrics, listening history and audio files are not included. For a complete backup, see docs/BACKUP_RESTORE.md.",
+      "description": "Save tracks, playlists, smart playlist rules, favorites and channel subscriptions in one JSON file up to 20 MiB. Large backups contain multiple parts in the same file. Restore downloads audio again from the saved video IDs, so deleted or private videos may be unavailable. Backups exclude media, local files, your lyrics, listening history and built-in smart playlists. For a full backup, see docs/BACKUP_RESTORE.md.",
       "create": "Create backup",
       "restore": "Restore from file",
       "summary": "Restore preview",
@@ -1965,8 +1979,11 @@
       "created": "Backup downloaded",
       "createFailed": "Couldn't create the backup",
       "restored": "Restore started",
+      "downloadsDeferred": "Library restored. Pending downloads will retry automatically.",
       "restoreFailed": "Couldn't restore the backup",
       "invalidFile": "Please choose a valid SoundWave backup (.json)",
+      "tooLarge": "This file exceeds the 20 MiB limit. Keep the original and see docs/BACKUP_RESTORE.md for recovery options.",
+      "legacyRecovery": "This older backup needs recovery. Review the preview before applying it. Your original file will stay unchanged.",
       "counts": {
         "playlists": "Playlists: {{count}} new of {{total}}",
         "smartPlaylists": "Smart playlists: {{count}} new of {{total}}",
@@ -2216,7 +2233,9 @@
     "success": "Your email address has been confirmed.",
     "goToApp": "Go to SoundWave",
     "pendingNotice": "We sent a confirmation link to {{email}}. Your address will change once you confirm it.",
+    "awaitingConfirmation": "Awaiting confirmation of {{email}}.",
     "errors": {
+      "sendFailed": "We couldn't send the confirmation email. None of your changes were saved.",
       "expired": "This confirmation link has expired. Please request the change again.",
       "invalid": "This confirmation link is invalid or has already been used.",
       "emailTaken": "That email address is already in use.",
@@ -2308,7 +2327,8 @@
       "subscribeToPlaylist": "Subscribe to the playlist"
     },
     "outcome": {
-      "downloadStarted": "Added. It will be in your library when the download finishes.",
+      "downloadQueued": "This track is queued for download.",
+      "alreadyDownloading": "This track is already downloading.",
       "alreadyInLibrary": "This track is already in your library.",
       "subscribedToPlaylist": "Subscribed. The playlist appears shortly and its tracks download in the background.",
       "subscribedToChannel": "Subscribed. The channel appears shortly and its tracks download in the background."

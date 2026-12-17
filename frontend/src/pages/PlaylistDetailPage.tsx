@@ -34,7 +34,7 @@ import { fetchPlaylistItems } from '../utils/fetchAll';
 import PlaylistExportDialog from '../components/PlaylistExportDialog';
 import { usePWA, CacheProgress } from '../context/PWAContext';
 import { offlineStorage } from '../utils/offlineStorage';
-import { offlineAudioUrl, removeOfflinePlaylist, saveOfflinePlaylist, verifiedOfflinePlaylist } from '../utils/offlineLibrary';
+import { offlineAudioUrl, removeOfflinePlaylist, saveOfflinePlaylist, verifiedOfflinePlaylist, withPlaylistSave } from '../utils/offlineLibrary';
 import { audioCache } from '../utils/audioCache';
 import TrackActionsMenu from '../components/TrackActionsMenu';
 import TrackTable from '../components/TrackTable';
@@ -305,13 +305,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
       // Build audio URLs for caching
       const audioUrls = downloadedTracks.map(item => offlineAudioUrl(item.audio.youtube_id!));
 
-      // Cache playlist metadata and audio files via Service Worker with progress callback
-      const result = await cachePlaylist(playlist.playlist_id, audioUrls, (progress) => {
-        setOfflineProgress(progress);
-      });
-      
-      // What is saved and reported comes from the bytes that arrived, not from the attempt.
-      const saved = await saveOfflinePlaylist({
+      const manifest = {
         id: playlist.id,
         playlist_id: playlist.playlist_id,
         title: playlist.title,
@@ -326,7 +320,12 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
           audio: item.audio,
         })),
         offline: true,
-        lastSync: Date.now(),
+      };
+      const { result, saved } = await withPlaylistSave(async () => {
+        const result = await cachePlaylist(manifest.playlist_id, audioUrls, setOfflineProgress);
+        // Record only what actually arrived, including a partially completed fill.
+        const saved = await saveOfflinePlaylist({ ...manifest, lastSync: Date.now() });
+        return { result, saved };
       });
       showOfflineCounts(saved.items.length > 0 ? saved : null);
       await checkOfflineTracks();

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useState, useEffect } from 'react';
 import {
   Box,
   Typography,
@@ -19,6 +19,7 @@ interface UserData {
   id: number;
   username: string;
   email: string;
+  pending_email?: string | null;
   first_name: string;
   last_name: string;
   date_joined: string;
@@ -44,22 +45,26 @@ export default function UserProfileCard() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
 
-  useEffect(() => {
-    loadUserData();
+  const showProfile = useCallback((saved: UserData) => {
+    setUserData(saved);
+    setUsername(saved.username);
+    setFirstName(saved.first_name || '');
+    setLastName(saved.last_name || '');
+    setEmail(saved.email);
   }, []);
 
-  const loadUserData = async () => {
+  const loadUserData = useCallback(async () => {
     try {
       const response = await api.get('/user/account/');
-      setUserData(response.data);
-      setUsername(response.data.username);
-      setFirstName(response.data.first_name || '');
-      setLastName(response.data.last_name || '');
-      setEmail(response.data.email);
+      showProfile(response.data);
     } catch (err: any) {
       setError(t('userProfile.errors.loadFailed'));
     }
-  };
+  }, [showProfile, t]);
+
+  useEffect(() => {
+    loadUserData();
+  }, [loadUserData]);
 
   const handleUpdateProfile = async () => {
     // Check if anything changed
@@ -114,13 +119,8 @@ export default function UserProfileCard() {
 
       const response = await api.patch('/user/profile/', payload);
 
-      // Update local state with response data instead of reloading
       if (response.data.user) {
-        setUserData(response.data.user);
-        setUsername(response.data.user.username);
-        setFirstName(response.data.user.first_name || '');
-        setLastName(response.data.user.last_name || '');
-        setEmail(response.data.user.email);
+        showProfile(response.data.user);
       }
 
       setCurrentPassword('');
@@ -132,7 +132,17 @@ export default function UserProfileCard() {
         setTimeout(() => setSuccess(''), 3000);
       }
     } catch (err: any) {
-      setError(err.response?.data?.error || t('userProfile.errors.updateFailed'));
+      const failure = err.response?.data;
+      if (failure?.code === 'email_send_failed' || failure?.code === 'profile_conflict') {
+        if (failure.user) showProfile(failure.user);
+        else await loadUserData();
+        setCurrentPassword('');
+        setError(failure.code === 'email_send_failed'
+          ? t('emailVerification.errors.sendFailed')
+          : t('userProfile.errors.conflict'));
+      } else {
+        setError(failure?.error || t('userProfile.errors.updateFailed'));
+      }
     } finally {
       setLoading(false);
     }
@@ -192,6 +202,12 @@ export default function UserProfileCard() {
       {success && (
         <Alert severity="success" sx={{ mb: 2 }} onClose={() => setSuccess('')}>
           {success}
+        </Alert>
+      )}
+
+      {!success && userData?.pending_email && (
+        <Alert severity="info" sx={{ mb: 2 }}>
+          {t('emailVerification.awaitingConfirmation', { email: userData.pending_email })}
         </Alert>
       )}
 
