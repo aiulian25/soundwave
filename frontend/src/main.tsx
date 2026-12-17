@@ -4,7 +4,6 @@ import { BrowserRouter } from 'react-router-dom'
 import AppWithTheme from './AppWithTheme'
 import { PWAProvider } from './context/PWAContext'
 import { SettingsProvider } from './context/SettingsContext'
-import { RadioProvider } from './context/RadioContext'
 import { SleepTimerProvider } from './context/SleepTimerContext'
 import { EqualizerProvider } from './context/EqualizerContext'
 import { AchievementNotificationProvider } from './context/AchievementNotificationContext'
@@ -18,13 +17,11 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       <PWAProvider>
         <SettingsProvider>
           <EqualizerProvider>
-            <RadioProvider>
-              <SleepTimerProvider>
-                <AchievementNotificationProvider>
-                  <AppWithTheme />
-                </AchievementNotificationProvider>
-              </SleepTimerProvider>
-            </RadioProvider>
+            <SleepTimerProvider>
+              <AchievementNotificationProvider>
+                <AppWithTheme />
+              </AchievementNotificationProvider>
+            </SleepTimerProvider>
           </EqualizerProvider>
         </SettingsProvider>
       </PWAProvider>

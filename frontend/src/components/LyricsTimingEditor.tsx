@@ -31,7 +31,7 @@ const UNDO_LIMIT = 100;
 const STAMP_KEY = 't';
 const HTTP_CONFLICT = 409;
 
-type Notice = 'draftRestored' | 'offlineDraft' | 'saveFailed' | null;
+type Notice = 'draftRestored' | 'draftFailed' | 'offlineDraft' | 'saveFailed' | null;
 
 interface SavedLyrics {
   synced_lyrics: string;
@@ -76,6 +76,7 @@ export default function LyricsTimingEditor({
   const [saveError, setSaveError] = useState('');
   const [conflict, setConflict] = useState<SavedLyrics | null>(null);
   const [saving, setSaving] = useState(false);
+  const currentDraftId = useRef<string | null>(null);
   const editorRef = useRef<HTMLDivElement>(null);
   const nextLineRef = useRef<HTMLDivElement>(null);
 
@@ -85,10 +86,13 @@ export default function LyricsTimingEditor({
   const conflictLines = useMemo(() => (conflict ? timedLinesFromLrc(conflict.synced_lyrics) : []), [conflict]);
   const canKeepMine = conflict !== null && sameWords(conflictLines, lines);
 
+  // Retire pending saves when this editor closes or switches tracks.
+  useEffect(() => () => { currentDraftId.current = null; }, [youtubeId]);
+
   useEffect(() => {
     let cancelled = false;
     offlineStorage.getLyricsTimingDraft(youtubeId).then((draft) => {
-      if (cancelled || !draft || !sameWords(draft.lines, savedLines)) return;
+      if (cancelled || currentDraftId.current || !draft || !sameWords(draft.lines, savedLines)) return;
       setLines(draft.lines);
       setBaseRevision(draft.base_revision);
       setNotice('draftRestored');
@@ -103,16 +107,33 @@ export default function LyricsTimingEditor({
     nextLineRef.current?.scrollIntoView?.({ block: 'center' });
   }, [nextLineToStamp]);
 
-  const keepDraft = (draftLines: TimedLine[], draftRevision: string) => {
-    offlineStorage
-      .saveLyricsTimingDraft({ youtube_id: youtubeId, base_revision: draftRevision, lines: draftLines })
-      .catch((error) => console.error('[LyricsTiming] Could not keep the draft:', error));
+  const beginChange = () => {
+    setNotice(null);
+    setSaveError('');
+    // Unique across tabs, including on LAN HTTP where randomUUID is unavailable.
+    const id = crypto.getRandomValues(new Uint32Array(4)).join('-');
+    currentDraftId.current = id;
+    return id;
+  };
+
+  const keepDraft = async (draftLines: TimedLine[], draftRevision: string) => {
+    const id = beginChange();
+    try {
+      await offlineStorage.saveLyricsTimingDraft({
+        youtube_id: youtubeId, draft_id: id, base_revision: draftRevision, lines: draftLines,
+      });
+      return { id, stored: true };
+    } catch (error) {
+      console.error('[LyricsTiming] Could not keep the draft:', error);
+      if (currentDraftId.current === id) setNotice('draftFailed');
+      return { id, stored: false };
+    }
   };
 
   const applyEdit = (edited: TimedLine[]) => {
     setUndoStack((stack) => [...stack.slice(-(UNDO_LIMIT - 1)), lines]);
     setLines(edited);
-    keepDraft(edited, baseRevision);
+    void keepDraft(edited, baseRevision);
   };
 
   const undo = () => {
@@ -120,7 +141,7 @@ export default function LyricsTimingEditor({
     if (!previous) return;
     setUndoStack(undoStack.slice(0, -1));
     setLines(previous);
-    keepDraft(previous, baseRevision);
+    void keepDraft(previous, baseRevision);
   };
 
   const stampLine = (index: number) => {
@@ -135,12 +156,11 @@ export default function LyricsTimingEditor({
   };
 
   const startOverFrom = (startingLines: TimedLine[], startingRevision: string) => {
+    beginChange();
     setLines(startingLines);
     setUndoStack([]);
     setBaseRevision(startingRevision);
     setNextLineToStamp(0);
-    setNotice(null);
-    setSaveError('');
     offlineStorage
       .removeLyricsTimingDraft(youtubeId)
       .catch((error) => console.error('[LyricsTiming] Could not remove the draft:', error));
@@ -150,7 +170,7 @@ export default function LyricsTimingEditor({
     const latestRevision = conflict?.revision ?? '';
     setBaseRevision(latestRevision);
     setConflict(null);
-    keepDraft(lines, latestRevision);
+    void keepDraft(lines, latestRevision);
   };
 
   const takeLatest = () => {
@@ -159,39 +179,45 @@ export default function LyricsTimingEditor({
     setConflict(null);
   };
 
-  const askServerForLatest = async () => {
-    const response = await audioAPI.getLyrics(youtubeId);
-    setConflict(response.data);
-  };
-
   const save = async () => {
-    setSaveError('');
-    keepDraft(lines, baseRevision);
-    if (!navigator.onLine) {
-      setNotice('offlineDraft');
-      return;
-    }
-
     setSaving(true);
+    const { id, stored } = await keepDraft(lines, baseRevision);
+    const isCurrent = () => currentDraftId.current === id;
     try {
+      if (!isCurrent()) return;
+      if (!navigator.onLine) {
+        if (stored) setNotice('offlineDraft');
+        return;
+      }
+
       // A copy cached before revisions existed has nothing to compare against.
       if (!baseRevision) {
-        await askServerForLatest();
+        const response = await audioAPI.getLyrics(youtubeId);
+        if (isCurrent()) setConflict(response.data);
         return;
       }
       const response = await audioAPI.saveLyricsTiming(youtubeId, {
         synced_lyrics: lrcFromTimedLines(lines),
         base_revision: baseRevision,
       });
-      await offlineStorage.removeLyricsTimingDraft(youtubeId);
-      await replaceOfflineLyrics(youtubeId, response.data);
-      onSaved(response.data);
+      if (currentDraftId.current === null) return;
+      // Refresh playback, but leave newer edits open on their original base revision.
+      try {
+        await replaceOfflineLyrics(youtubeId, response.data);
+        if (isCurrent() && stored) await offlineStorage.removeLyricsTimingDraft(youtubeId, id);
+      } catch (error) {
+        console.error('[LyricsTiming] Could not update offline lyrics:', error);
+        if (isCurrent()) setSaveError(t('lyrics.messages.offlineSaveFailed'));
+        return;
+      }
+      if (isCurrent()) onSaved(response.data);
     } catch (error: any) {
+      if (!isCurrent()) return;
       if (error.response?.status === HTTP_CONFLICT) {
         setConflict(error.response.data.current);
       } else if (error.response?.data?.error) {
         setSaveError(error.response.data.error);
-      } else {
+      } else if (stored) {
         setNotice('saveFailed');
       }
     } finally {

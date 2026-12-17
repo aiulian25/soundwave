@@ -25,10 +25,11 @@ function stampMilliseconds(minutes: string, seconds: string, fraction?: string):
 
 /** Parse LRC text into time-ordered lines. */
 export function parseSyncedLyrics(syncedText: string): LyricsLine[] {
-  const offsetMs = parseInt(syncedText.match(OFFSET_TAG)?.[1] ?? '0');
+  const source = syncedText.replace(/\r\n?/g, '\n');
+  const offsetMs = parseInt(source.match(OFFSET_TAG)?.[1] ?? '0');
   const lines: LyricsLine[] = [];
 
-  for (const line of syncedText.split(/\r?\n/)) {
+  for (const line of source.split('\n')) {
     const match = line.match(TIMED_LINE);
     if (!match) continue;
 

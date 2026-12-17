@@ -7,7 +7,7 @@
  * - Learning from user behavior (skips/plays)
  */
 
-import React, { createContext, useContext, useState, useCallback, useRef, useEffect } from 'react';
+import { createContext, useContext, useState, useCallback, useRef, useEffect } from 'react';
 import { radioAPI } from '../api/client';
 import type { Audio } from '../types';
 
@@ -49,50 +49,77 @@ interface RadioContextValue {
   // Actions
   startRadio: (mode: RadioMode, seedYoutubeId?: string, seedChannelId?: string, varietyLevel?: number, curve?: RadioCurve) => Promise<Audio | null>;
   stopRadio: () => Promise<void>;
-  getNextTrack: () => Promise<Audio | null>;
+  getNextTrack: (feedback?: 'skip' | 'played') => Promise<Audio | null>;
   reportSkip: () => Promise<void>;  // Simplified - uses current track info
   reportPlayed: () => Promise<void>;  // Simplified - uses current track info
   reportLiked: () => Promise<void>;  // Simplified - uses current track info
   setCurrentTrackInfo: (youtubeId: string, duration: number) => void;  // Set current track for reporting
-  refreshStatus: () => Promise<void>;
+  refreshStatus: (resuming?: Audio) => Promise<void>;
 }
 
 const RadioContext = createContext<RadioContextValue | null>(null);
 
-export function RadioProvider({ children }: { children: React.ReactNode }) {
-  const [isRadioMode, setIsRadioMode] = useState(false);
+export const RadioProvider = RadioContext.Provider;
+
+// App owns the queue. Commit the server's selection in the same React update as
+// the session, regardless of which menu started radio.
+export function useRadioController(select: (track: Audio, action: 'start' | 'next') => void): RadioContextValue {
   const [radioSession, setRadioSession] = useState<RadioSession | null>(null);
+  const isRadioMode = radioSession !== null;
   const [isLoading, setIsLoading] = useState(false);
   const [currentReason, setCurrentReason] = useState('');
   const [featuresReady, setFeaturesReady] = useState(true);
-  
-  // Track info for reporting
   const currentTrackInfoRef = useRef<{ youtubeId: string; duration: number; startTime: number } | null>(null);
-  
-  // Set current track info for reporting
+  const revision = useRef(0);
+  const pending = useRef<'start' | 'next' | 'stop' | null>(null);
+
   const setCurrentTrackInfo = useCallback((youtubeId: string, duration: number) => {
     currentTrackInfoRef.current = { youtubeId, duration, startTime: Date.now() };
   }, []);
-  // Check for existing radio session on mount
-  useEffect(() => {
-    refreshStatus();
-  }, []);
-  
-  const refreshStatus = useCallback(async () => {
+
+  useEffect(() => () => { revision.current++; }, []);
+
+  const stopRadio = useCallback(async () => {
+    // Invalidate status, feedback and picks before waiting for the server.
+    revision.current++;
+    if (pending.current === 'stop' || (!pending.current && !currentTrackInfoRef.current)) return;
+
+    // A delayed stop must not deactivate a replacement mix.
+    pending.current = 'stop';
+    currentTrackInfoRef.current = null;
+    setRadioSession(null);
+    setCurrentReason('');
+    setFeaturesReady(true);
+    setIsLoading(true);
     try {
-      const response = await radioAPI.status();
-      if (response.data?.has_session && response.data?.session?.is_active) {
-        setRadioSession(response.data.session);
-        setIsRadioMode(true);
-      } else {
-        setRadioSession(null);
-        setIsRadioMode(false);
+      await radioAPI.stop();
+    } catch (error) {
+      console.error('[Radio] Failed to stop:', error);
+    } finally {
+      pending.current = null;
+      setIsLoading(false);
+    }
+  }, []);
+
+  // A radio session can belong to another device. Only attach it to a track
+  // the listener actually chose to resume here.
+  const refreshStatus = useCallback(async (resuming?: Audio) => {
+    const id = resuming?.youtube_id ?? currentTrackInfoRef.current?.youtubeId;
+    if (!id || pending.current) return;
+    const request = ++revision.current;
+    try {
+      const { data } = await radioAPI.status();
+      if (request !== revision.current) return;
+      if (data?.has_session && data.session?.is_active && data.session.current_youtube_id === id
+          && data.current_track?.youtube_id === id) {
+        setRadioSession(data.session);
+        setCurrentTrackInfo(id, data.current_track.duration);
       }
     } catch (error) {
       console.debug('[Radio] Failed to get status:', error);
     }
-  }, []);
-  
+  }, [setCurrentTrackInfo]);
+
   const startRadio = useCallback(async (
     mode: RadioMode,
     seedYoutubeId?: string,
@@ -100,82 +127,46 @@ export function RadioProvider({ children }: { children: React.ReactNode }) {
     varietyLevel: number = 50,
     curve?: RadioCurve
   ): Promise<Audio | null> => {
+    if (pending.current) return null;
+    const request = ++revision.current;
+    pending.current = 'start';
     setIsLoading(true);
     try {
-      const response = await radioAPI.start({
+      const { data } = await radioAPI.start({
         mode,
         seed_youtube_id: seedYoutubeId,
         seed_channel_id: seedChannelId,
         variety_level: varietyLevel,
         curve,
       });
-      
-      if (response.data?.session) {
-        setRadioSession(response.data.session);
-        setIsRadioMode(true);
-        setCurrentReason('Radio started');
-        setFeaturesReady(response.data.features_ready !== false);
-        
-        return response.data.first_track || null;
+      if (request !== revision.current) return null;
+      const track = data?.first_track;
+      if (!data?.session?.is_active || !track?.youtube_id || data.session.current_youtube_id !== track.youtube_id) {
+        // An empty mix can still create an active server session.
+        void stopRadio();
+        return null;
       }
-      return null;
+      setRadioSession(data.session);
+      setCurrentReason('Radio started');
+      setFeaturesReady(data.features_ready !== false);
+      setCurrentTrackInfo(track.youtube_id, track.duration);
+      select(track, 'start');
+      return track;
     } catch (error) {
       console.error('[Radio] Failed to start:', error);
       return null;
     } finally {
-      setIsLoading(false);
-    }
-  }, []);
-  
-  const stopRadio = useCallback(async () => {
-    try {
-      await radioAPI.stop();
-      setIsRadioMode(false);
-      setRadioSession(null);
-      setCurrentReason('');
-      setFeaturesReady(true);
-    } catch (error) {
-      console.error('[Radio] Failed to stop:', error);
-    }
-  }, []);
-  
-  const getNextTrack = useCallback(async (): Promise<Audio | null> => {
-    if (!isRadioMode) return null;
-    
-    setIsLoading(true);
-    try {
-      const response = await radioAPI.next();
-      
-      if (response.data?.track) {
-        setCurrentReason(response.data.reason || '');
-        
-        // Update session stats
-        if (radioSession) {
-          setRadioSession({
-            ...radioSession,
-            current_youtube_id: response.data.track.youtube_id,
-            tracks_played: response.data.total_played,
-          });
-        }
-        
-        return response.data.track;
+      if (request === revision.current) {
+        pending.current = null;
+        setIsLoading(false);
       }
-      return null;
-    } catch (error) {
-      console.error('[Radio] Failed to get next track:', error);
-      // If we can't get next track, stop radio
-      if ((error as any)?.response?.status === 404) {
-        setIsRadioMode(false);
-      }
-      return null;
-    } finally {
-      setIsLoading(false);
     }
-  }, [isRadioMode, radioSession]);
-  
+  }, [select, setCurrentTrackInfo, stopRadio]);
+
   const reportSkip = useCallback(async () => {
     if (!isRadioMode || !currentTrackInfoRef.current) return;
     
+    const request = revision.current;
     const { youtubeId, duration, startTime } = currentTrackInfoRef.current;
     const listenDuration = (Date.now() - startTime) / 1000;
     
@@ -186,17 +177,13 @@ export function RadioProvider({ children }: { children: React.ReactNode }) {
         track_duration: Math.floor(duration),
       });
       
-      // Update session stats
-      if (radioSession) {
-        setRadioSession({
-          ...radioSession,
-          tracks_skipped: radioSession.tracks_skipped + 1,
-        });
+      if (request === revision.current) {
+        setRadioSession(session => session && { ...session, tracks_skipped: session.tracks_skipped + 1 });
       }
     } catch (error) {
       console.debug('[Radio] Failed to report skip:', error);
     }
-  }, [isRadioMode, radioSession]);
+  }, [isRadioMode]);
   
   const reportPlayed = useCallback(async () => {
     if (!isRadioMode || !currentTrackInfoRef.current) return;
@@ -229,7 +216,48 @@ export function RadioProvider({ children }: { children: React.ReactNode }) {
     }
   }, [isRadioMode]);
   
-  const value: RadioContextValue = {
+  const getNextTrack = useCallback(async (feedback?: 'skip' | 'played'): Promise<Audio | null> => {
+    if (!isRadioMode || !currentTrackInfoRef.current || pending.current) return null;
+    const request = ++revision.current;
+    pending.current = 'next';
+    setIsLoading(true);
+    try {
+      // The server only accepts feedback for its current pick. Keep the same
+      // cancellation guard across both requests, including rapid double skips.
+      if (feedback === 'skip') await reportSkip();
+      if (feedback === 'played') await reportPlayed();
+      if (request !== revision.current) return null;
+
+      const { data } = await radioAPI.next();
+      if (request !== revision.current) return null;
+      const track = data?.track;
+      if (!track?.youtube_id) {
+        void stopRadio();
+        return null;
+      }
+      setCurrentReason(data.reason || '');
+      setRadioSession(session => session && {
+        ...session, current_youtube_id: track.youtube_id, tracks_played: data.total_played,
+      });
+      setCurrentTrackInfo(track.youtube_id, track.duration);
+      select(track, 'next');
+      return track;
+    } catch (error) {
+      if (request === revision.current && (error as any)?.response?.status === 404) {
+        void stopRadio();
+      } else {
+        console.error('[Radio] Failed to get next track:', error);
+      }
+      return null;
+    } finally {
+      if (request === revision.current) {
+        pending.current = null;
+        setIsLoading(false);
+      }
+    }
+  }, [isRadioMode, reportPlayed, reportSkip, select, setCurrentTrackInfo, stopRadio]);
+
+  return {
     isRadioMode,
     radioSession,
     isLoading,
@@ -244,12 +272,6 @@ export function RadioProvider({ children }: { children: React.ReactNode }) {
     setCurrentTrackInfo,
     refreshStatus,
   };
-  
-  return (
-    <RadioContext.Provider value={value}>
-      {children}
-    </RadioContext.Provider>
-  );
 }
 
 export function useRadio() {

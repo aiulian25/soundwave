@@ -1,4 +1,4 @@
-import i18n from 'i18next';
+import i18n, { type TFunction } from 'i18next';
 
 const DEFAULT_LANGUAGE = 'en';
 const languageOf = (locale: string) => locale.split('-')[0].toLowerCase();
@@ -20,3 +20,12 @@ export const formatDate = (value: DateInput, options?: Intl.DateTimeFormatOption
   new Date(value).toLocaleDateString(appLocale(), options);
 
 export const formatDateTime = (value: DateInput) => new Date(value).toLocaleString(appLocale());
+
+const weekdays = new Set(['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']);
+
+// The stats API sends English names. Leave unfamiliar labels intact and let each page handle missing data.
+export function formatWeekday(day: unknown, t: TFunction): string {
+  const name = typeof day === 'string' ? day.trim() : '';
+  const key = name.toLowerCase();
+  return weekdays.has(key) ? t(`common.days.${key}`, { defaultValue: name }) : name;
+}

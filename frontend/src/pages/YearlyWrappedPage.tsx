@@ -28,6 +28,7 @@ import {
 import { statsAPI } from '../api/client';
 import type { YearlyWrapped } from '../types';
 import ScrollingText from '../components/ScrollingText';
+import { formatWeekday } from '../utils/formatDate';
 
 export default function YearlyWrappedPage() {
   const { t, i18n } = useTranslation();
@@ -92,11 +93,6 @@ export default function YearlyWrappedPage() {
     if (personality.startsWith('🎧')) return t('yearlyWrapped.personality.dedicatedListener');
     if (personality.startsWith('🌱')) return t('yearlyWrapped.personality.risingStar');
     return personality;
-  };
-
-  const translateDayName = (day: string) => {
-    const key = day.toLowerCase();
-    return t(`common.days.${key}`, { defaultValue: day });
   };
 
   const translateMonthName = (month: string) => {
@@ -406,7 +402,9 @@ export default function YearlyWrappedPage() {
                   variant="outlined"
                 />
                 <Chip 
-                  label={t('yearlyWrapped.highlights.favoriteDay', { day: translateDayName(wrapped.peak_day_of_week) })}
+                  label={t('yearlyWrapped.highlights.favoriteDay', {
+                    day: formatWeekday(wrapped.peak_day_of_week, t) || t('yearlyWrapped.notAvailable'),
+                  })}
                   variant="outlined"
                 />
               </Box>

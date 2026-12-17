@@ -28,6 +28,7 @@ import { usePlayerAudioGraph } from '../hooks/usePlayerAudioGraph';
 import { usePlaybackProgressSaving } from '../hooks/usePlaybackProgressSaving';
 import { usePlayerMediaSession } from '../hooks/usePlayerMediaSession';
 import { useTrackRating } from '../hooks/useTrackRating';
+import { useLatestTrackEdit } from '../hooks/useLatestTrackEdit';
 import { audioAPI } from '../api/client';
 import { ListeningTracker } from '../utils/listeningTracker';
 import { recordListeningEvent } from '../utils/listeningOutbox';
@@ -57,14 +58,14 @@ interface PlayerProps {
   onClose?: () => void;
   onMinimize?: () => void;
   onNext?: () => void;
-  /** Moving on because the track finished, which is not a skip. Falls back to onNext. */
-  onTrackEnded?: () => void;
+  /** Advance after a natural end. Call replay if the next queue entry uses this stream. */
+  onTrackEnded?: (replay: () => void) => void;
   /** The track cannot be played: its file failed to load, or no address for it could be found. */
   onPlaybackError?: () => void;
   onPrevious?: () => void;
   hasNext?: boolean;
   hasPrevious?: boolean;
-  onFavoriteToggle?: (audioId: number, isFavorite: boolean) => void;
+  onFavoriteToggle?: (audioId: number, isFavorite: boolean, youtubeId: string) => void;
   onRatingChange?: (audioId: number, rating: number) => void;
   onTrackSelect?: (audio: Audio) => void;
   onTimeUpdate?: (time: number) => void;  // Callback for cross-device sync
@@ -112,10 +113,10 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   const [showQueueDrawer, setShowQueueDrawer] = useState(false);
   const [showEqualizerDialog, setShowEqualizerDialog] = useState(false);
   const [showAddToPlaylistDialog, setShowAddToPlaylistDialog] = useState(false);
-  const [currentAudioData, setCurrentAudioData] = useState<Audio>(audio);
+  const [details, setDetails] = useState<Partial<Audio> | null>(null);
+  const currentAudioData = useMemo(() => ({ ...audio, ...details }), [audio, details]);
   const [isBuffering, setIsBuffering] = useState(false);
-  const [isFavorite, setIsFavorite] = useState(audio.is_favorite || false);
-  const { rating, rate } = useTrackRating(audio.youtube_id, currentAudioData.rating, (stars) => onRatingChange?.(audio.id, stars));
+  const beginFavoriteEdit = useLatestTrackEdit();
   const audioRef = useRef<HTMLAudioElement>(null);
   // Latest playback position without the re-render cost of state. Read this from
   // effects and callbacks that only need the value at the moment they run.
@@ -129,11 +130,10 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   const initialSeekApplied = useRef<boolean>(false);  // Track if initial seek was applied
   const advanceAfterEnd = onTrackEnded ?? onNext;
 
-
-  // Update currentAudioData when audio prop changes
-  useEffect(() => {
-    setCurrentAudioData(audio);
-  }, [audio]);
+  const { rating, rate } = useTrackRating(audio.youtube_id, currentAudioData.rating, (stars) => {
+    if (currentAudioId.current === audio.id) setDetails(previous => ({ ...previous, rating: stars }));
+    onRatingChange?.(audio.id, stars);
+  });
 
   // Lists hand the player whatever copy of a track they hold: the homepage sections build
   // lean objects without the details fields (description, counts, published_date) or
@@ -149,14 +149,15 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
       .get(audio.youtube_id)
       .then((response) => {
         if (!cancelled) {
-          setCurrentAudioData((previous) => ({ ...previous, ...response.data }));
+          // Edits confirmed while this read was pending take precedence.
+          setDetails(previous => ({ ...response.data, ...previous }));
         }
       })
       .catch(() => undefined); // non-fatal: the player keeps the list's copy
     return () => {
       cancelled = true;
     };
-  }, [audio]);
+  }, [audio.id, audio.youtube_id]);
 
   // Handle initial seek for cross-device resume
   useEffect(() => {
@@ -200,33 +201,30 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
     threshold: 80,
   });
 
-  // Keyboard shortcuts for seek (arrow keys)
+  // Space and the seek arrows belong to the page only when nothing else has focus.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Only handle if not typing in an input
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
-        return;
-      }
+      if (e.defaultPrevented || e.isComposing) return;
+      // A dialog can focus its container before any of its controls receive focus.
+      if (e.target !== document.body && e.target !== document.documentElement) return;
+      if (document.body.isContentEditable) return;
 
-      if (audioRef.current && streamUrl && !loadingStream) {
-        const seekAmount = settings.seek_duration || 3;
-        
-        if (e.key === 'ArrowLeft') {
-          e.preventDefault();
-          isSeeking.current = true;
-          audioRef.current.currentTime = Math.max(0, audioRef.current.currentTime - seekAmount);
-          setCurrentTime(audioRef.current.currentTime);
-          setTimeout(() => { isSeeking.current = false; }, 100);
-        } else if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          isSeeking.current = true;
-          audioRef.current.currentTime = Math.min(audio.duration, audioRef.current.currentTime + seekAmount);
-          setCurrentTime(audioRef.current.currentTime);
-          setTimeout(() => { isSeeking.current = false; }, 100);
-        } else if (e.key === ' ') {
-          e.preventDefault();
-          setIsPlaying(!isPlaying);
-        }
+      const element = audioRef.current;
+      if (!element || !streamUrl || loadingStream) return;
+
+      if (e.key === ' ') {
+        e.preventDefault();
+        setIsPlaying(!isPlaying);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        // Keyboard seeks commit immediately. A drag flag here would swallow the next Space.
+        const step = settings.seek_duration || 3;
+        element.currentTime = e.key === 'ArrowLeft'
+          ? Math.max(0, element.currentTime - step)
+          : Math.min(audio.duration, element.currentTime + step);
+        currentTimeRef.current = element.currentTime;
+        listeningTracker.current.observeSeek(element.currentTime);
+        setCurrentTime(element.currentTime);
       }
     };
 
@@ -245,14 +243,14 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   // Reset stream when audio changes
   if (currentAudioId.current !== audio.id) {
     currentAudioId.current = audio.id;
-    setIsFavorite(audio.is_favorite || false);
+    setDetails(null);
   }
 
   const showAchievementsRef = useRef(showAchievements);
   showAchievementsRef.current = showAchievements;
 
   const finishPlay = useCallback((completed: boolean) => {
-    const play = listeningTracker.current.finish(completed);
+    const play = listeningTracker.current.finish(completed, audioRef.current?.played);
     if (play) recordListeningEvent(play, showAchievementsRef.current);
   }, []);
 
@@ -266,7 +264,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
     listeningTracker.current.begin(youtubeId);
     const finishOnPageHide = () => {
       finishPlay(false);
-      listeningTracker.current.begin(youtubeId);
+      listeningTracker.current.begin(youtubeId, audioRef.current?.played);
     };
     window.addEventListener('pagehide', finishOnPageHide);
 
@@ -277,6 +275,27 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   }, [audio.id, audio.youtube_id, finishPlay]);
 
   const saveProgress = usePlaybackProgressSaving({ audio, isPlaying, audioRef, currentTimeRef });
+
+  const restartTrack = () => {
+    const element = audioRef.current;
+    if (!element) return;
+
+    // The source stays mounted. The native play event starts fresh progress
+    // after completion, and listening time also needs a new starting point.
+    if (audio.youtube_id) listeningTracker.current.begin(audio.youtube_id, element.played);
+    element.currentTime = 0;
+    currentTimeRef.current = 0;
+    setCurrentTime(0);
+    onTimeUpdate?.(0);
+    element.play().catch(() => {
+      // A late rejection must not stop a replacement track or a successful retry.
+      if (audioRef.current !== element || currentAudioId.current !== audio.id || !element.paused) return;
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      setIsBuffering(false);
+      setPlaybackState('paused');
+    });
+  };
 
   usePlayerMediaSession({
     audio, audioRef, isSeeking, isPlayingRef, setCurrentTime, setIsPlaying, hasNext, hasPrevious, onNext, onPrevious,
@@ -387,7 +406,9 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
         if (isPlaying) {
           // Only play if audio is not already playing
           if (audioRef.current.paused) {
-            const playPromise = audioRef.current.play();
+            const element = audioRef.current;
+            const previousError = element.error;
+            const playPromise = element.play();
             if (playPromise !== undefined) {
               playPromise
                 .then(() => {
@@ -395,6 +416,10 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
                   publishPositionState();
                 })
                 .catch(err => {
+                  // A new media error already triggered onError's skip/stop decision.
+                  // A retry of a failed file can reject without a new error event.
+                  if (audioRef.current !== element || element.getAttribute('src') !== streamUrl) return;
+                  if (element.error && element.error !== previousError && reportPlaybackError.current) return;
                   console.error('Playback failed:', err);
                   setIsPlaying(false);
                   isPlayingRef.current = false;
@@ -419,7 +444,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
       const time = audioRef.current.currentTime;
       currentTimeRef.current = time;
       setCurrentTime(time);
-      listeningTracker.current.observePosition(time);
+      listeningTracker.current.observePosition(time, audioRef.current.played);
       
       // Hand the position to App for cross-device sync. App stores it in a ref, so
       // this does not re-render the app tree.
@@ -473,7 +498,11 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   const handleSeeked = useCallback(() => {
     // Called when the audio element completes seeking - now it's safe to update from time events
     isSeeking.current = false;
-    if (audioRef.current) listeningTracker.current.observeSeek(audioRef.current.currentTime);
+    if (audioRef.current) {
+      // Cleanup can run before the next timeupdate, with the element already detached.
+      currentTimeRef.current = audioRef.current.currentTime;
+      listeningTracker.current.observeSeek(currentTimeRef.current, audioRef.current.played);
+    }
     publishPositionState();
   }, [publishPositionState]);
 
@@ -513,26 +542,25 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
     }
   }, [isMuted]);
 
-  // Handle favorite toggle
-  const handleFavoriteToggle = useCallback(async () => {
-    if (!audio.youtube_id) {
+  // Both the player and the related lists must wait for the saved value.
+  const toggleFavorite = useCallback(async (track: Audio) => {
+    if (!track.youtube_id) {
       console.warn('Cannot toggle favorite for files without youtube_id');
       return;
     }
-    
+
+    const finish = beginFavoriteEdit(track.youtube_id);
+    let isFavorite: boolean;
     try {
-      await audioAPI.toggleFavorite(audio.youtube_id);
-      const newFavoriteState = !isFavorite;
-      setIsFavorite(newFavoriteState);
-      
-      // Notify parent component if callback provided
-      if (onFavoriteToggle) {
-        onFavoriteToggle(audio.id, newFavoriteState);
-      }
+      const response = await audioAPI.toggleFavorite(track.youtube_id);
+      isFavorite = response.data.is_favorite;
     } catch (error) {
-      console.error('Failed to toggle favorite:', error);
+      if (finish()) console.error('Failed to toggle favorite:', error);
+      return;
     }
-  }, [audio.id, audio.youtube_id, isFavorite, onFavoriteToggle]);
+    if (!finish() || typeof isFavorite !== 'boolean') return;
+    onFavoriteToggle?.(track.id, isFavorite, track.youtube_id);
+  }, [beginFavoriteEdit, onFavoriteToggle]);
 
   // Handle visualizer theme cycling on click
   const handleVisualizerClick = useCallback(() => {
@@ -695,6 +723,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
             playsInline
             x-webkit-airplay="allow"
             onTimeUpdate={handleTimeUpdate}
+            onSeeking={({ currentTarget }) => listeningTracker.current.observeSeek(currentTarget.currentTime, currentTarget.played)}
             onSeeked={handleSeeked}
             onWaiting={() => setIsBuffering(true)}
             onCanPlay={handleCanPlay}
@@ -720,21 +749,10 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
                 return;
               }
               
-              // Handle repeat modes
               if (repeatMode === 'one') {
-                // Repeat current track: a genuinely new play
-                if (audio.youtube_id) listeningTracker.current.begin(audio.youtube_id);
-                if (audioRef.current) {
-                  audioRef.current.currentTime = 0;
-                  audioRef.current.play().catch(console.error);
-                }
-              } else if (hasNext && advanceAfterEnd) {
-                // Play next track (works for both 'none' and 'all' when not at end)
-                advanceAfterEnd();
-              } else if (repeatMode === 'all' && advanceAfterEnd) {
-                // At end of playlist with repeat all - go back to first track
-                // This is handled by the parent component
-                advanceAfterEnd();
+                restartTrack();
+              } else if ((hasNext || repeatMode === 'all') && advanceAfterEnd) {
+                advanceAfterEnd(restartTrack);
               } else {
                 setIsPlaying(false);
               }
@@ -786,12 +804,12 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
           </Box>
           <PlayerActionButtons
             audio={audio}
-            isFavorite={isFavorite}
+            isFavorite={Boolean(audio.is_favorite)}
             relatedTracksAvailable={Boolean(onTrackSelect)}
             showRelatedTracks={showRelatedTracks}
             queueLength={queue.length}
             onMinimize={onMinimize}
-            onFavoriteToggle={handleFavoriteToggle}
+            onFavoriteToggle={() => toggleFavorite(audio)}
             onToggleRelatedTracks={() => setShowRelatedTracks(!showRelatedTracks)}
             onAddToPlaylist={() => setShowAddToPlaylistDialog(true)}
             onExport={() => setShowDownloadDialog(true)}
@@ -876,7 +894,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
           audio={audio}
           onClose={() => setShowRelatedTracks(false)}
           onTrackSelect={onTrackSelect}
-          onFavoriteToggle={onFavoriteToggle}
+          toggleFavorite={toggleFavorite}
         />
       )}
 
@@ -920,7 +938,9 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
           audio={currentAudioData}
           open={showMetadataEditor}
           onClose={() => setShowMetadataEditor(false)}
-          onUpdate={(updatedAudio) => setCurrentAudioData(updatedAudio)}
+          onUpdate={(updatedAudio) => {
+            if (currentAudioId.current === updatedAudio.id) setDetails(updatedAudio);
+          }}
         />
       )}
 

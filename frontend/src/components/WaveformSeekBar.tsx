@@ -21,31 +21,27 @@ interface WaveformSeekBarProps {
   chapters?: Chapter[] | null;
 }
 
-// Cache waveform data by URL
-const waveformCache = new Map<string, number[]>();
-
 function WaveformSeekBar({
   currentTime,
   duration,
   onSeek,
   onSeekCommitted,
-  streamUrl,
   chapters,
 }: WaveformSeekBarProps) {
   const theme = useTheme();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const [waveformData, setWaveformData] = useState<number[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [hoverPosition, setHoverPosition] = useState<number | null>(null);
   const sizeRef = useRef({ width: 0, height: 0 });
 
-  // Generate a simple deterministic waveform based on duration (fallback)
-  const generateSimpleWaveform = useCallback((dur: number): number[] => {
+  // Only the duration affects the pattern. Keep it local to this player.
+  const waveformDuration = duration || 180;
+  const waveformData = useMemo(() => {
     const bars = 100;
     const data: number[] = [];
-    const seed = dur * 1000; // Use duration as seed for consistency
-    
+    const seed = waveformDuration * 1000;
+
     for (let i = 0; i < bars; i++) {
       // Create natural-looking waveform pattern
       const base = 0.3 + Math.sin(i * 0.1 + seed * 0.001) * 0.2;
@@ -54,33 +50,12 @@ function WaveformSeekBar({
       data.push(Math.min(1, Math.max(0.15, base + variation + random)));
     }
     return data;
-  }, []);
-
-  // Generate waveform when stream URL changes
-  useEffect(() => {
-    if (!streamUrl || !duration) {
-      setWaveformData(generateSimpleWaveform(duration || 180));
-      return;
-    }
-
-    // Check cache first
-    if (waveformCache.has(streamUrl)) {
-      setWaveformData(waveformCache.get(streamUrl)!);
-      return;
-    }
-
-    // Try to generate from audio, fall back to simple waveform
-    // For now, use simple waveform immediately for performance
-    // Real waveform could be pre-generated on backend
-    const simpleWaveform = generateSimpleWaveform(duration);
-    setWaveformData(simpleWaveform);
-    waveformCache.set(streamUrl, simpleWaveform);
-  }, [streamUrl, duration, generateSimpleWaveform]);
+  }, [waveformDuration]);
 
   // Draw waveform on canvas
   const drawWaveform = useCallback(() => {
     const canvas = canvasRef.current;
-    if (!canvas || waveformData.length === 0) return;
+    if (!canvas) return;
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -137,10 +112,7 @@ function WaveformSeekBar({
     }
   }, [waveformData, currentTime, duration, theme, hoverPosition]);
 
-  // The ResizeObserver below is created once, so it must not capture a draw from the first
-  // render -- at that point waveformData is still empty and the draw is a no-op. Resizing
-  // clears the bitmap, so a stale draw would leave the bar blank until some other input
-  // changed (visible on rotation while paused).
+  // Resizing clears the bitmap. Redraw with the latest pattern and progress even when paused.
   const drawWaveformRef = useRef(drawWaveform);
   drawWaveformRef.current = drawWaveform;
 
@@ -159,11 +131,13 @@ function WaveformSeekBar({
       // setTransform replaces rather than accumulates, and assigning canvas.width has just
       // reset the context, so this cannot compound across resizes.
       canvas.getContext('2d')?.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
-      drawWaveformRef.current();
     };
 
     resize();
-    const observer = new ResizeObserver(resize);
+    const observer = new ResizeObserver(() => {
+      resize();
+      drawWaveformRef.current();
+    });
     observer.observe(canvas);
     return () => observer.disconnect();
   }, []);

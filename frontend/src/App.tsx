@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
-import { ButtonBase, Box, IconButton, Snackbar, Typography, useMediaQuery, useTheme } from '@mui/material';
+import { Alert, Button, ButtonBase, Box, IconButton, Snackbar, Typography, useMediaQuery, useTheme } from '@mui/material';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
 import PauseIcon from '@mui/icons-material/Pause';
 import LoginPage from './pages/LoginPage';
@@ -34,9 +34,10 @@ import PWAPrompts from './components/PWAPrompts';
 import ResumePlaybackDialog from './components/ResumePlaybackDialog';
 import RadioIndicator from './components/RadioIndicator';
 import { useSmartShuffle } from './hooks/useSmartShuffle';
+import { reportFavoriteEdit } from './hooks/useFavoriteEdits';
 import { useIntelligentPrefetch } from './hooks/useIntelligentPrefetch';
 import { useSettings } from './context/SettingsContext';
-import { useRadio } from './context/RadioContext';
+import { RadioProvider, useRadioController } from './context/RadioContext';
 import { NowPlayingProvider, getTrackKey } from './context/NowPlayingContext';
 import { AddMusicProvider, SharedLinkRoute } from './context/AddMusicContext';
 import { checkPlaybackSession, deviceId, loadResumedQueue, usePlaybackSyncWriter, useRemotePlayback, type PlaybackSession } from './hooks/usePlaybackSync';
@@ -47,7 +48,7 @@ import ConfirmDialog from './components/ConfirmDialog';
 import { audioCache } from './utils/audioCache';
 import { useTranslation } from 'react-i18next';
 import { claimBrowserData, clearAccountData, clearAccountDataForSignIn, watchDataOwner } from './utils/accountData';
-import { flushListeningEvents } from './utils/listeningOutbox';
+import { flushListeningEvents, watchListeningFailures } from './utils/listeningOutbox';
 import { audioAPI, playbackSyncAPI, userAPI, ensureCsrfCookie, setAuthEventsEnabled } from './api/client';
 import type { Audio } from './types';
 
@@ -67,8 +68,9 @@ function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [playerMinimized, setPlayerMinimized] = useState(false);
-  const [queue, setQueue] = useState<Audio[]>([]);
-  const [currentQueueIndex, setCurrentQueueIndex] = useState(0);
+  const [{ tracks: queue, index: currentQueueIndex }, setQueue] = useState<{ tracks: Audio[], index: number }>({
+    tracks: [], index: 0,
+  });
   // Playback position for the sync effects below. A ref, not state: the position
   // changes several times a second and nothing in App's render output uses it.
   const currentTimeRef = useRef(0);
@@ -78,24 +80,40 @@ function App() {
   
   // Playback sync state
   const [resumeSession, setResumeSession] = useState<PlaybackSession | null>(null);
+  const pendingResume = useRef<PlaybackSession | null>(null);
   const [showResumeDialog, setShowResumeDialog] = useState(false);
   const [unavailableOnResume, setUnavailableOnResume] = useState(0);
   const [playbackNotice, setPlaybackNotice] = useState('');
+  const [failedListeningOwner, setFailedListeningOwner] = useState<string | null>(null);
   const [offlineTracksAtLogout, setOfflineTracksAtLogout] = useState(0);
   const consecutivePlaybackFailures = useRef(0);
   
   const settingsContext = useSettings();
+
+  // Updating the selected track's metadata must never request playback.
+  const playTrack = useCallback((track: Audio) => {
+    setCurrentAudio(track);
+    setIsPlaying(true);
+  }, []);
   
-  // Radio mode hook
-  const { isRadioMode, getNextTrack, reportPlayed, reportSkip, stopRadio, setCurrentTrackInfo } = useRadio();
-  
-  // Update radio context with current track info
-  useEffect(() => {
-    if (isRadioMode && currentAudio?.youtube_id) {
-      setCurrentTrackInfo(currentAudio.youtube_id, currentAudio.duration);
-    }
-  }, [isRadioMode, currentAudio?.youtube_id, currentAudio?.duration, setCurrentTrackInfo]);
-  
+  // A mix owns a fresh queue. A pick belongs at the end of the actual queue,
+  // even if the listener removed history while the server was choosing it.
+  const selectRadioTrack = useCallback((track: Audio, action: 'start' | 'next') => {
+    pendingResume.current = null;
+    setQueue(previous => {
+      const tracks = action === 'start' ? [track] : [...previous.tracks, track];
+      return { tracks, index: tracks.length - 1 };
+    });
+    currentTimeRef.current = 0;
+    playTrack(track);
+  }, [playTrack]);
+  const radio = useRadioController(selectRadioTrack);
+  const { isRadioMode, getNextTrack, stopRadio, refreshStatus } = radio;
+  const leaveRadio = useCallback(() => {
+    pendingResume.current = null;
+    void stopRadio();
+  }, [stopRadio]);
+
   // Smart shuffle hook with settings
   const smartShuffle = useSmartShuffle({
     historySize: settingsContext?.settings?.smart_shuffle_history_size ?? 10,
@@ -169,13 +187,6 @@ function App() {
   // Another tab signed out or switched account: this tab must not keep showing the old one.
   useEffect(() => watchDataOwner(accountId, () => window.location.reload()), [accountId]);
 
-  // Auto-play when new audio is set
-  useEffect(() => {
-    if (currentAudio) {
-      setIsPlaying(true);
-    }
-  }, [currentAudio]);
-
   const playbackSyncAllowed = isAuthenticated && (settingsContext?.playbackSyncEnabled ?? false);
   // Only while nothing plays here: this device's own playback always comes first.
   const remotePlayback = useRemotePlayback(playbackSyncAllowed && !currentAudio);
@@ -198,25 +209,32 @@ function App() {
     if (time > 0) consecutivePlaybackFailures.current = 0;
   }, []);
 
-  // Handle favorite toggle from player
-  const handlePlayerFavoriteToggle = (audioId: number, isFavorite: boolean) => {
-    if (currentAudio && currentAudio.id === audioId) {
-      setCurrentAudio({
-        ...currentAudio,
-        is_favorite: isFavorite
-      });
-    }
+  // The queue and selection can both change while a save is in flight.
+  const playerYoutubeId = currentAudio?.youtube_id;
+  const applyPlayerEdit = (audioId: number, change: Pick<Audio, 'rating' | 'is_favorite'>, youtubeId = playerYoutubeId) => {
+    if (!youtubeId) return;
+    const update = (track: Audio) => track.id === audioId && track.youtube_id === youtubeId
+      ? { ...track, ...change }
+      : track;
+    setCurrentAudio(current => current && update(current));
+    setQueue(previous => ({ ...previous, tracks: previous.tracks.map(update) }));
+  };
+
+  const handlePlayerFavoriteToggle = (audioId: number, isFavorite: boolean, youtubeId: string) => {
+    // A related track can be in the queue without being the current selection.
+    applyPlayerEdit(audioId, { is_favorite: isFavorite }, youtubeId);
+    reportFavoriteEdit(audioId, isFavorite);
   };
 
   const handlePlayerRatingChange = (audioId: number, rating: number) => {
-    if (currentAudio?.id !== audioId) return;
-    setCurrentAudio({ ...currentAudio, rating });
+    applyPlayerEdit(audioId, { rating });
   };
 
   // Handle track selection from related tracks
   const handleRelatedTrackSelect = (audio: Audio) => {
-    setCurrentAudio(audio);
-    setIsPlaying(true);
+    leaveRadio();
+    if (isRadioMode) setQueue({ tracks: [audio], index: 0 });
+    playTrack(audio);
   };
 
   const handleLoginSuccess = async (passwordChangeRequired = false, loggedInAccountId?: number) => {
@@ -249,6 +267,7 @@ function App() {
   // Handle resume playback from another device
   // Starts the session's track here, from `position`, with its saved queue.
   const resumeFrom = async (session: PlaybackSession, position: number) => {
+    pendingResume.current = session;
     try {
       // Fetch the full audio object
       const response = await audioAPI.get(session.youtube_id);
@@ -258,16 +277,21 @@ function App() {
         const resumePosition = Math.max(0, position - RESUME_REWIND_SECONDS);
         
         const resumed = await loadResumedQueue(audio);
-        setQueue(resumed.tracks);
-        setCurrentQueueIndex(resumed.index);
+        if (pendingResume.current !== session) return;
+        // The saved queue can have changed since the resume offer was shown.
+        setQueue(resumed.tracks[resumed.index]?.youtube_id === audio.youtube_id
+          ? { tracks: resumed.tracks, index: resumed.index }
+          : { tracks: [audio], index: 0 });
+        void refreshStatus(audio);
         setUnavailableOnResume(resumed.missing);
 
         // Set the audio with initial seek position
-        setCurrentAudio({ ...audio, _initialSeek: resumePosition } as Audio & { _initialSeek: number });
-        setIsPlaying(true);
+        playTrack({ ...audio, _initialSeek: resumePosition } as Audio & { _initialSeek: number });
       }
     } catch (error) {
       console.error('[App] Failed to resume playback:', error);
+    } finally {
+      if (pendingResume.current === session) pendingResume.current = null;
     }
   };
 
@@ -284,6 +308,7 @@ function App() {
     resumeFrom(session, session.position + session.seconds_since_update + RESUME_REWIND_SECONDS);
 
   const handleDismissResume = () => {
+    pendingResume.current = null;
     setShowResumeDialog(false);
     setResumeSession(null);
     // Clear the session on server since user dismissed it
@@ -309,9 +334,9 @@ function App() {
     setAuthEventsEnabled(false);
 
     // The interface goes first, so logging out never waits on the network or a service worker.
+    leaveRadio();
     setCurrentAudio(null);
-    setQueue([]);
-    setCurrentQueueIndex(0);
+    setQueue({ tracks: [], index: 0 });
     setIsPlaying(false);
     setPlayerMinimized(false);
     setMobileDrawerOpen(false);
@@ -346,35 +371,35 @@ function App() {
     }
   }, [currentAudio?.id, isPlaying]);
 
-  const advanceToNext = useCallback(async () => {
-    // Radio mode - get next track from radio
+  const advanceToNext = useCallback(async (feedback?: 'skip' | 'played', replay?: () => void) => {
     if (isRadioMode) {
-      try {
-        const result = await getNextTrack();
-        if (result) {
-          setCurrentAudio(result as Audio);
-          setQueue(prev => [...prev, result as Audio]);
-          setCurrentQueueIndex(prev => prev + 1);
-          return;
-        }
-      } catch (error) {
-        console.error('[Radio] Failed to get next track:', error);
-        // Fall through to regular playback if radio fails
-      }
+      await getNextTrack(feedback);
+      return;
     }
-    
+
+    leaveRadio();
     if (queue.length === 0) return;
     
     const shuffleEnabled = settingsContext?.settings?.shuffle_enabled ?? false;
     const smartShuffleEnabled = settingsContext?.settings?.smart_shuffle_enabled ?? true;
     const repeatMode = settingsContext?.settings?.repeat_mode ?? 'none';
+
+    const select = (index: number) => {
+      setQueue({ tracks: queue, index });
+      // The cursor can move to a new occurrence without changing the stream.
+      // In that case the ended element needs an explicit restart.
+      if (replay && queue[index].id === currentAudio?.id) {
+        replay();
+      } else {
+        playTrack(queue[index]);
+      }
+    };
     
     // Smart shuffle mode
     if (shuffleEnabled && smartShuffleEnabled) {
       const result = smartShuffle.getSmartShuffledNext(queue, currentQueueIndex);
       if (result) {
-        setCurrentQueueIndex(result.index);
-        setCurrentAudio(result.audio);
+        select(result.index);
         return;
       }
     }
@@ -386,29 +411,26 @@ function App() {
         .filter(i => i !== currentQueueIndex);
       if (availableIndices.length > 0) {
         const randomIdx = availableIndices[Math.floor(Math.random() * availableIndices.length)];
-        setCurrentQueueIndex(randomIdx);
-        setCurrentAudio(queue[randomIdx]);
+        select(randomIdx);
         return;
       }
     }
     
     // Normal sequential playback
     if (currentQueueIndex < queue.length - 1) {
-      const nextIndex = currentQueueIndex + 1;
-      setCurrentQueueIndex(nextIndex);
-      setCurrentAudio(queue[nextIndex]);
+      select(currentQueueIndex + 1);
     } else if (repeatMode === 'all') {
       // At end of queue with repeat all - wrap to beginning
-      setCurrentQueueIndex(0);
-      setCurrentAudio(queue[0]);
+      select(0);
     }
-  }, [queue, currentQueueIndex, settingsContext?.settings?.shuffle_enabled, settingsContext?.settings?.smart_shuffle_enabled, settingsContext?.settings?.repeat_mode, smartShuffle, isRadioMode, getNextTrack]);
+  }, [queue, currentQueueIndex, currentAudio?.id, settingsContext?.settings?.shuffle_enabled, settingsContext?.settings?.smart_shuffle_enabled, settingsContext?.settings?.repeat_mode, smartShuffle, isRadioMode, getNextTrack, leaveRadio, playTrack]);
 
   const playPrevious = () => {
     if (queue.length > 0 && currentQueueIndex > 0) {
+      leaveRadio();
       const prevIndex = currentQueueIndex - 1;
-      setCurrentQueueIndex(prevIndex);
-      setCurrentAudio(queue[prevIndex]);
+      setQueue({ tracks: queue, index: prevIndex });
+      playTrack(queue[prevIndex]);
     }
   };
 
@@ -422,21 +444,13 @@ function App() {
     wasMinimized.current = playerMinimized;
   }, [playerMinimized]);
 
-  // The user chose to move on, which is what radio learns from.
-  const handleSkip = useCallback(async () => {
-    if (isRadioMode) {
-      await reportSkip();
-    }
-    await advanceToNext();
-  }, [isRadioMode, reportSkip, advanceToNext]);
+  const handleSkip = useCallback(() => advanceToNext('skip'), [advanceToNext]);
 
-  // The track played to its end: a play, not a skip.
-  const handleTrackEnded = useCallback(async () => {
-    if (isRadioMode && currentAudio) {
-      await reportPlayed();
-    }
-    await advanceToNext();
-  }, [isRadioMode, currentAudio, reportPlayed, advanceToNext]);
+  const handleTrackEnded = useCallback((replay: () => void) => {
+    // If radio is exhausted the player should stay stopped. A fresh pick starts it again.
+    if (isRadioMode) setIsPlaying(false);
+    return advanceToNext('played', replay);
+  }, [isRadioMode, advanceToNext]);
 
   const hasNextTrack = isRadioMode || queue.length > 1 && (
     Boolean(settingsContext?.settings?.shuffle_enabled)
@@ -469,79 +483,56 @@ function App() {
     if (!accountId) return undefined;
 
     const flush = () => { flushListeningEvents(); };
+    const unsubscribe = watchListeningFailures(setFailedListeningOwner);
     flush();
     window.addEventListener('online', flush);
-    return () => window.removeEventListener('online', flush);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('online', flush);
+    };
   }, [accountId]);
 
   const setAudioWithQueue = (audio: Audio, audioQueue?: Audio[]) => {
-    setCurrentAudio(audio);
-    if (audioQueue && audioQueue.length > 0) {
-      setQueue(audioQueue);
-      const index = audioQueue.findIndex(a => a.id === audio.id);
-      setCurrentQueueIndex(index >= 0 ? index : 0);
-    } else {
-      // Single audio, no queue
-      setQueue([audio]);
-      setCurrentQueueIndex(0);
-    }
+    leaveRadio();
+    playTrack(audio);
+    const tracks = audioQueue?.length ? audioQueue : [audio];
+    setQueue({ tracks, index: Math.max(0, tracks.findIndex(a => a.id === audio.id)) });
   };
 
   // Queue management handlers
   const handleQueueReorder = useCallback((fromIndex: number, toIndex: number) => {
     if (fromIndex === toIndex) return;
-    
-    setQueue(prev => {
-      const newQueue = [...prev];
-      const [removed] = newQueue.splice(fromIndex, 1);
-      newQueue.splice(toIndex, 0, removed);
-      return newQueue;
-    });
-    
-    // Update current index if affected
-    setCurrentQueueIndex(prev => {
-      if (fromIndex === prev) {
-        return toIndex;
-      } else if (fromIndex < prev && toIndex >= prev) {
-        return prev - 1;
-      } else if (fromIndex > prev && toIndex <= prev) {
-        return prev + 1;
-      }
-      return prev;
+    setQueue(previous => {
+      const tracks = [...previous.tracks];
+      const [removed] = tracks.splice(fromIndex, 1);
+      tracks.splice(toIndex, 0, removed);
+      let index = previous.index;
+      if (fromIndex === index) index = toIndex;
+      else if (fromIndex < index && toIndex >= index) index--;
+      else if (fromIndex > index && toIndex <= index) index++;
+      return { tracks, index };
     });
   }, []);
 
   const handleRemoveFromQueue = useCallback((index: number) => {
-    if (index === currentQueueIndex) return;  // Can't remove currently playing
-    
-    setQueue(prev => {
-      const newQueue = [...prev];
-      newQueue.splice(index, 1);
-      return newQueue;
+    setQueue(previous => {
+      if (index === previous.index) return previous;
+      const tracks = [...previous.tracks];
+      tracks.splice(index, 1);
+      return { tracks, index: index < previous.index ? previous.index - 1 : previous.index };
     });
-    
-    // Update current index if needed
-    setCurrentQueueIndex(prev => {
-      if (index < prev) {
-        return prev - 1;
-      }
-      return prev;
-    });
-  }, [currentQueueIndex]);
+  }, []);
 
   const handlePlayQueueTrack = useCallback((index: number) => {
     if (index >= 0 && index < queue.length) {
-      setCurrentQueueIndex(index);
-      setCurrentAudio(queue[index]);
+      leaveRadio();
+      setQueue({ tracks: queue, index });
+      playTrack(queue[index]);
     }
-  }, [queue]);
+  }, [queue, leaveRadio, playTrack]);
 
   const handleClearQueue = useCallback(() => {
-    // Keep only the current track
-    if (currentAudio) {
-      setQueue([currentAudio]);
-      setCurrentQueueIndex(0);
-    }
+    if (currentAudio) setQueue({ tracks: [currentAudio], index: 0 });
   }, [currentAudio]);
 
   // Public route: email-change confirmation, reachable from the emailed link even
@@ -560,6 +551,7 @@ function App() {
   }
 
   return (
+    <RadioProvider value={radio}>
     <AddMusicProvider>
     <Box sx={{ display: 'flex', height: '100vh', backgroundColor: 'background.default' }}>
       {/* Sidebar - Desktop Permanent, Mobile Drawer */}
@@ -584,6 +576,16 @@ function App() {
         
         {/* Top Bar */}
         <TopBar onLogout={requestLogout} onMenuClick={toggleMobileDrawer} />
+
+        {failedListeningOwner === String(accountId) && (
+          <Alert
+            severity="warning"
+            data-testid="listening-sync-warning"
+            action={<Button color="inherit" onClick={() => flushListeningEvents()}>{t('listeningHistory.actions.retry')}</Button>}
+          >
+            {t('listeningHistory.syncFailed')}
+          </Alert>
+        )}
 
         {/* Radio Indicator - Shows when radio mode is active */}
         {isRadioMode && (
@@ -672,7 +674,7 @@ function App() {
             setIsPlaying={setIsPlaying} 
             onClose={() => {
               setCurrentAudio(null);
-              if (isRadioMode) stopRadio();
+              leaveRadio();
             }}
             onNext={handleSkip}
             onTrackEnded={handleTrackEnded}
@@ -737,7 +739,7 @@ function App() {
               setIsPlaying={setIsPlaying} 
               onClose={() => {
                 setCurrentAudio(null);
-                if (isRadioMode) stopRadio();
+                leaveRadio();
               }}
               onMinimize={() => setPlayerMinimized(true)}
               onNext={handleSkip}
@@ -907,6 +909,7 @@ function App() {
       <PWAPrompts />
     </Box>
     </AddMusicProvider>
+    </RadioProvider>
   );
 }
 

@@ -58,6 +58,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { formatDate, formatDateTime } from '../utils/formatDate';
 import { statsAPI } from '../api/client';
+import { useFavoriteEdits } from '../hooks/useFavoriteEdits';
 import type { Audio } from '../types';
 import ScrollingText from '../components/ScrollingText';
 import { NowPlayingBadge } from '../components/NowPlayingIndicator';
@@ -75,6 +76,8 @@ interface HistoryEntry {
   thumbnail_url: string;
   listened_at: string;
   duration_listened: number;
+  duration: number;
+  is_favorite: boolean;
   completed: boolean;
 }
 
@@ -278,6 +281,7 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
   const isNowPlaying = useIsNowPlaying();
   const theme = useTheme();
   const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const { edits, reset: resetFavoriteEdits } = useFavoriteEdits();
   const [onThisDay, setOnThisDay] = useState<OnThisDayData>({});
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -358,6 +362,7 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
   const loadHistory = useCallback(async (pageNum: number = 1, append: boolean = false) => {
     try {
       if (pageNum === 1) {
+        resetFavoriteEdits();
         setLoading(true);
       } else {
         setLoadingMore(true);
@@ -379,7 +384,7 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
       setLoading(false);
       setLoadingMore(false);
     }
-  }, [t]);
+  }, [t, resetFavoriteEdits]);
 
   // Load "On This Day" data
   const loadOnThisDay = useCallback(async () => {
@@ -402,10 +407,13 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
     
     const groups: Record<string, HistoryEntry[]> = {};
     const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const yesterday = new Date(today.getTime() - 24 * 60 * 60 * 1000);
-    const thisWeekStart = new Date(today.getTime() - today.getDay() * 24 * 60 * 60 * 1000);
-    const lastWeekStart = new Date(thisWeekStart.getTime() - 7 * 24 * 60 * 60 * 1000);
+    // Match the listener's browser-local timestamps. Weeks start on Sunday,
+    // and adjacent midnights can be 23 or 25 hours apart.
+    const midnightDaysAgo = (days: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
+    const today = midnightDaysAgo(0);
+    const yesterday = midnightDaysAgo(1);
+    const thisWeekStart = midnightDaysAgo(now.getDay());
+    const lastWeekStart = midnightDaysAgo(now.getDay() + 7);
     const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
 
@@ -476,14 +484,14 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
         title: entry.title,
         channel_name: entry.channel_name,
         thumbnail_url: entry.thumbnail_url,
-        duration: entry.duration_listened,
+        duration: entry.duration,
         file_size: 0,
         play_count: 0,
-        is_favorite: false,
+        is_favorite: edits.get(entry.audio_id) ?? entry.is_favorite,
       };
       onTrackSelect(audio);
     }
-  }, [onTrackSelect]);
+  }, [onTrackSelect, edits]);
 
   // Clear history - memoized
   const handleClearHistory = useCallback(async (days?: number) => {

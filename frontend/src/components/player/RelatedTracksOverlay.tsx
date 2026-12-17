@@ -11,11 +11,11 @@ interface RelatedTracksOverlayProps {
   audio: Audio;
   onClose: () => void;
   onTrackSelect: (track: Audio) => void;
-  onFavoriteToggle?: (audioId: number, isFavorite: boolean) => void;
+  toggleFavorite: (track: Audio) => void;
 }
 
 /** Tracks like the current one, shown over the player until one is chosen or it is closed. */
-export default function RelatedTracksOverlay({ audio, onClose, onTrackSelect, onFavoriteToggle }: RelatedTracksOverlayProps) {
+export default function RelatedTracksOverlay({ audio, onClose, onTrackSelect, toggleFavorite }: RelatedTracksOverlayProps) {
   const { t } = useTranslation();
 
   return (
@@ -59,12 +59,13 @@ export default function RelatedTracksOverlay({ audio, onClose, onTrackSelect, on
           </Box>
           <Box sx={{ flex: 1, overflow: 'auto', p: 1 }}>
             <RelatedTracks
+              key={audio.youtube_id}
               currentAudio={audio}
               onTrackSelect={(track) => {
                 onClose();
                 onTrackSelect(track);
               }}
-              onFavoriteToggle={onFavoriteToggle ? (track) => onFavoriteToggle(track.id, !track.is_favorite) : undefined}
+              toggleFavorite={toggleFavorite}
               compact={true}
             />
           </Box>

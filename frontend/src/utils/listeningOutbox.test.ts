@@ -82,15 +82,40 @@ describe('listening outbox', () => {
     expect(fakes.stored.size).toBe(0);
   });
 
-  it('sends oldest first and stops at the first failure', async () => {
+  it.each([networkDown(), answered(401), answered(403), answered(429)])('stops oldest-first delivery on %s', async (failure) => {
     waiting('newer', '2026-01-02T00:00:00Z');
     waiting('older', '2026-01-01T00:00:00Z');
-    fakes.send.mockRejectedValueOnce(networkDown());
+    fakes.send.mockRejectedValueOnce(failure);
 
     await flushListeningEvents();
 
     expect(sentBodies().map((body) => body.event_id)).toEqual(['older']);
     expect(fakes.stored.size).toBe(2);
+  });
+
+  it.each([500, 503])('keeps an HTTP %i play for retry while delivering later plays', async (status) => {
+    waiting('newer', '2026-01-02T00:00:00Z');
+    waiting('older', '2026-01-01T00:00:00Z');
+    fakes.send.mockRejectedValueOnce(answered(status));
+    await flushListeningEvents();
+
+    expect(sentBodies().map((body) => body.event_id)).toEqual(['older', 'newer']);
+    expect([...fakes.stored.keys()]).toEqual(['older']);
+    await flushListeningEvents();
+    expect(sentBodies()[2]).toEqual(sentBodies()[0]);
+    expect(fakes.stored.size).toBe(0);
+  });
+
+  it('stops a running flush when the browser changes accounts', async () => {
+    waiting('first', '2026-01-01T00:00:00Z');
+    waiting('second', '2026-01-02T00:00:00Z');
+    fakes.send.mockImplementationOnce(async () => {
+      fakes.owner = '8';
+      throw answered(500);
+    });
+    await flushListeningEvents();
+    expect(sentBodies().map((body) => body.event_id)).toEqual(['first']);
+    expect([...fakes.stored.keys()]).toEqual(['first', 'second']);
   });
 
   it('never sends another account\'s event, and removes it', async () => {

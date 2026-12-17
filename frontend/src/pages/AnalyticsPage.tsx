@@ -34,6 +34,7 @@ import {
 } from '@mui/icons-material';
 import { statsAPI } from '../api/client';
 import ScrollingText from '../components/ScrollingText';
+import { formatWeekday } from '../utils/formatDate';
 
 interface TopArtist {
   artist: string;
@@ -143,12 +144,13 @@ const StatCard = ({ title, value, subtitle, icon, color = 'primary.main' }: Stat
       }}
     >
       <CardContent>
-        <Box sx={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between' }}>
-          <Box>
+        <Box sx={{ display: 'flex', alignItems: 'flex-start', flexWrap: 'wrap', rowGap: 1 }}>
+          {/* Keep room for a full weekday before placing the icon alongside it. */}
+          <Box sx={{ flex: '1 1 7rem', minWidth: 0, overflowWrap: 'anywhere' }}>
             <Typography variant="overline" color="text.secondary" sx={{ letterSpacing: 1 }}>
               {title}
             </Typography>
-            <Typography variant="h4" sx={{ fontWeight: 700, color }}>
+            <Typography variant="h4" sx={{ fontWeight: 700, color, fontSize: 'clamp(0.95rem, 4.8vw, 1.2rem)' }}>
               {value}
             </Typography>
             {subtitle && (
@@ -356,7 +358,7 @@ export default function AnalyticsPage() {
         <Grid item xs={6} sm={4} md={3}>
           <StatCard
             title={t('analytics.cards.favoriteDay')}
-            value={insights.favorite_day || t('analytics.notAvailable')}
+            value={formatWeekday(insights.favorite_day, t) || t('analytics.notAvailable')}
             icon={<CalendarIcon />}
             color="secondary.main"
           />

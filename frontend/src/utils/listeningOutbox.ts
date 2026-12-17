@@ -10,6 +10,15 @@ import type { FinishedPlay } from './listeningTracker';
 import { offlineStorage } from './offlineStorage';
 
 type AchievementsListener = (achievements: any[]) => void;
+type Delivery = 'done' | 'retry' | 'pause';
+
+const failureListeners = new Set<(owner: string | null) => void>();
+
+/** Report the account with waiting plays, or null after a clean pass. */
+export function watchListeningFailures(listener: (owner: string | null) => void): () => void {
+  failureListeners.add(listener);
+  return () => failureListeners.delete(listener);
+}
 
 interface OutboxEvent extends FinishedPlay {
   event_id: string;
@@ -31,15 +40,18 @@ function newEventId(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/** True once the server has given its final answer. */
-async function deliver(event: OutboxEvent, onAchievements?: AchievementsListener): Promise<boolean> {
+async function deliver(event: OutboxEvent, onAchievements?: AchievementsListener): Promise<Delivery> {
   const { owner: _owner, ...body } = event;
   try {
     const response = await statsAPI.recordListening(body);
     if (response.data?.new_achievements?.length) onAchievements?.(response.data.new_achievements);
-    return true;
+    return 'done';
   } catch (error: any) {
-    return PERMANENT_REJECTIONS.has(error.response?.status);
+    const status = error.response?.status;
+    if (PERMANENT_REJECTIONS.has(status)) return 'done';
+    // One track can cause a server error. Network, authentication and rate-limit
+    // failures affect the whole queue, so wait for the next flush in those cases.
+    return status >= 500 && status < 600 ? 'retry' : 'pause';
   }
 }
 
@@ -51,14 +63,24 @@ async function flushOnce(onAchievements?: AchievementsListener): Promise<void> {
   const events: OutboxEvent[] = await offlineStorage.getListeningEvents();
   events.sort((first, second) => first.occurred_at.localeCompare(second.occurred_at));
 
+  let failed = false;
   for (const event of events) {
-    const belongsToAnotherAccount = event.owner !== owner;
-    if (!belongsToAnotherAccount && !(await deliver(event, onAchievements))) return;
+    if (dataOwner() !== owner) return;
+    if (event.owner === owner) {
+      const result = await deliver(event, onAchievements);
+      if (dataOwner() !== owner || result === 'pause') return;
+      if (result === 'retry') {
+        if (!failed) failureListeners.forEach((listener) => listener(owner));
+        failed = true;
+        continue;
+      }
+    }
     await offlineStorage.removeListeningEvent(event.event_id);
   }
+  if (!failed && dataOwner() === owner) failureListeners.forEach((listener) => listener(null));
 }
 
-/** Sends what is waiting, oldest first, and stops at the first failure to keep the order. */
+/** Try each waiting play once per pass, oldest first, retaining failed plays in place. */
 export async function flushListeningEvents(onAchievements?: AchievementsListener): Promise<void> {
   flushRequested = true;
   if (flushing) return;

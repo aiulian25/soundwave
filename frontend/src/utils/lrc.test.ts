@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { parseSyncedLyrics } from './lrc';
+import { formatLrc, parseSyncedLyrics } from './lrc';
 
 const timeOf = (lrc: string) => parseSyncedLyrics(lrc)[0].time;
 
@@ -56,13 +56,18 @@ describe('parseSyncedLyrics', () => {
 });
 
 describe('the shared LRC contract', () => {
-  const cases: Array<{ name: string; lrc: string; events: Array<[number, string]> }> = JSON.parse(
+  const cases: Array<{ name: string; lrc: string; retained?: string; events: Array<[number, string]> }> = JSON.parse(
     readFileSync(resolve(__dirname, '../../../backend/audio/tests/fixtures/lrc_contract.json'), 'utf8'),
   );
 
   it.each(cases.map((contractCase) => [contractCase.name, contractCase] as const))('%s', (_name, contractCase) => {
-    const parsed = parseSyncedLyrics(contractCase.lrc).map((line) => [Math.round(line.time * 1000), line.text]);
-
-    expect(parsed).toEqual(contractCase.events);
+    const expected = contractCase.events.map(([timeMs, text]) => ({ timeMs, text }));
+    const parse = (source: string) => parseSyncedLyrics(source).map(({ time, text }) => ({
+      timeMs: Math.round(time * 1000), text,
+    }));
+    const parsed = parse(contractCase.lrc);
+    expect(parsed).toEqual(expected);
+    expect(parse(formatLrc(parsed))).toEqual(expected);
+    if (contractCase.retained !== undefined) expect(parse(contractCase.retained)).toEqual(expected);
   });
 });
