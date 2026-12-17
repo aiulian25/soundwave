@@ -79,16 +79,6 @@ else
     echo -e "${YELLOW}⚠️  No database to migrate (will be created fresh)${NC}"
 fi
 
-# Create .gitignore in data/
-cat > data/.gitignore << 'EOF'
-# Persistent database files
-db.sqlite3
-*.sqlite3-journal
-*.sqlite3-shm
-*.sqlite3-wal
-EOF
-echo -e "${GREEN}✅ Created data/.gitignore${NC}"
-
 echo ""
 echo "Step 5: Rebuilding containers..."
 echo "---------------------------------"

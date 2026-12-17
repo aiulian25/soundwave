@@ -11,6 +11,7 @@
 # Usage:
 #   scripts/rotate-secrets.sh [-f docker-compose.prod.yml] [--dry-run] [--yes]
 #
+set +x  # Never trace credential assignments, even when invoked with bash -x.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -32,7 +33,25 @@ done
 [ -f .env ] || { echo "ERROR: .env not found in $(pwd)"; exit 1; }
 [ -f "$COMPOSE_FILE" ] || { echo "ERROR: compose file '$COMPOSE_FILE' not found"; exit 1; }
 
-DC="docker compose -f $COMPOSE_FILE"
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "DRY-RUN> Rotate the Postgres password."
+  echo "DRY-RUN> Back up .env and update the Postgres and Redis passwords."
+  echo "DRY-RUN> Recreate containers. No changes will be made."
+  exit 0
+fi
+
+DC=(docker compose -f "$COMPOSE_FILE")
+
+# Compose and psql diagnostics can echo credentials. Report only the failed stage.
+run_compose() {
+  local failure="$1"
+  shift
+  "${DC[@]}" "$@" >/dev/null 2>&1 || {
+    local status=$?
+    echo "ERROR: $failure" >&2
+    return "$status"
+  }
+}
 
 getenv() { grep -E "^$1=" .env | head -1 | cut -d= -f2- || true; }
 
@@ -50,37 +69,33 @@ NEW_REDIS="$(gen_secret)"
 
 echo "This will rotate Postgres and Redis passwords on the running"
 echo "stack ($COMPOSE_FILE) and update .env. A timestamped .env backup is kept."
-if [ "$DRY_RUN" -eq 1 ]; then echo "(dry-run: no changes will be made)"; fi
-if [ "$ASSUME_YES" -ne 1 ] && [ "$DRY_RUN" -ne 1 ]; then
+if [ "$ASSUME_YES" -ne 1 ]; then
   read -r -p "Continue? [y/N] " ans
   case "$ans" in y|Y) ;; *) echo "Aborted."; exit 0 ;; esac
 fi
 
-run() { if [ "$DRY_RUN" -eq 1 ]; then echo "DRY-RUN> $*"; else eval "$@"; fi; }
+run_compose "soundwave-pg not running" ps soundwave-pg || exit 1
 
-# Ensure the datastores are up before we try to talk to them.
-if [ "$DRY_RUN" -ne 1 ]; then
-  $DC ps soundwave-pg  >/dev/null 2>&1 || { echo "ERROR: soundwave-pg not running"; exit 1; }
-fi
-
-echo "==> Rotating Postgres password (ALTER USER ${PG_USER})"
-run "$DC exec -T -e PGPASSWORD='$OLD_PG' soundwave-pg \
-      psql -h 127.0.0.1 -U '$PG_USER' -d '$PG_DB' \
-      -c \"ALTER USER \\\"$PG_USER\\\" WITH PASSWORD '$NEW_PG';\""
+echo "==> Rotating Postgres password"
+# Forward the current password by name and send the new hex value on stdin.
+PGPASSWORD="$OLD_PG" run_compose "Postgres password rotation failed" \
+  exec -T -e PGPASSWORD soundwave-pg \
+  psql -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$PG_USER" -d "$PG_DB" <<SQL
+ALTER USER SESSION_USER WITH PASSWORD '$NEW_PG';
+SQL
 
 echo "==> Backing up .env and writing new secrets"
-if [ "$DRY_RUN" -ne 1 ]; then
-  cp .env ".env.bak.$(date +%Y%m%d%H%M%S)"
-  sed -i.tmp \
-    -e "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$NEW_PG|" \
-    -e "s|^REDIS_PASSWORD=.*|REDIS_PASSWORD=$NEW_REDIS|" \
-    .env && rm -f .env.tmp
-  chmod 600 .env 2>/dev/null || true
-fi
+cp .env ".env.bak.$(date +%Y%m%d%H%M%S)"
+sed -i.tmp -f - .env <<SED
+s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$NEW_PG|
+s|^REDIS_PASSWORD=.*|REDIS_PASSWORD=$NEW_REDIS|
+SED
+rm -f .env.tmp
+chmod 600 .env 2>/dev/null || true
 
 echo "==> Recreating containers to pick up the new secrets"
 # Postgres ignores the *_PASSWORD env on an existing volume and keeps the
 # value we just set above; Redis reads --requirepass fresh; the app reconnects.
-run "$DC up -d"
+run_compose "Could not recreate containers after updating .env" up -d
 
 echo "Done. Old passwords are now rejected. Backup: .env.bak.* (delete once verified)."
