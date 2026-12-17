@@ -6,9 +6,18 @@
  * between the claim and the stores, so a clear that fails leaves real entries behind.
  */
 import { act, createElement } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import App from './App';
+import * as accountData from './utils/accountData';
+import { offlineStorage } from './utils/offlineStorage';
+
+// Load the app during collection, outside the per-test setup deadline. Its storage
+// singleton opens IndexedDB on import, before the first test installs its own store.
+vi.hoisted(() => {
+  vi.stubGlobal('indexedDB', standInIndexedDB().api);
+});
 
 const server = vi.hoisted(() => ({
   account: vi.fn(),
@@ -130,8 +139,6 @@ function standInCaches(seeded: Record<string, Record<string, string>>) {
 describe('another account after a clear that failed', () => {
   let indexedDatabase: ReturnType<typeof standInIndexedDB>;
   let cacheStorage: ReturnType<typeof standInCaches>;
-  let accountData: typeof import('./utils/accountData');
-  let offlineStorage: typeof import('./utils/offlineStorage').offlineStorage;
 
   const recordedOwner = () => localStorage.getItem(OWNER_KEY);
   const lyricsLeftInTheStore = () => offlineStorage.getLyrics(TRACK_WITH_LYRICS);
@@ -139,7 +146,6 @@ describe('another account after a clear that failed', () => {
   const cacheNames = () => caches.keys();
 
   beforeEach(async () => {
-    vi.resetModules();
     localStorage.clear();
     indexedDatabase = standInIndexedDB();
     cacheStorage = standInCaches({
@@ -150,8 +156,8 @@ describe('another account after a clear that failed', () => {
     vi.stubGlobal('caches', cacheStorage.api);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
-    accountData = await import('./utils/accountData');
-    ({ offlineStorage } = await import('./utils/offlineStorage'));
+    // Reopen the shared manager against this case's fresh database before seeding it.
+    await offlineStorage.init();
     localStorage.setItem(OWNER_KEY, String(ACCOUNT_A));
     await offlineStorage.saveLyrics(TRACK_WITH_LYRICS, LYRICS_OF_A);
   });
@@ -211,7 +217,7 @@ describe('another account after a clear that failed', () => {
   });
 
   describe('signing in through the app', () => {
-    let root: Root;
+    let unmount: (() => void) | undefined;
     let page: HTMLElement;
 
     const submitButton = () => page.querySelector<HTMLElement>('[data-testid="login-submit"]');
@@ -223,10 +229,13 @@ describe('another account after a clear that failed', () => {
       server.passkeyAvailability.mockReset().mockResolvedValue({ data: { usable: false, offered: false } });
       server.login.mockReset().mockResolvedValue({ data: { user: { id: ACCOUNT_B, password_change_required: false } } });
 
-      const { default: App } = await import('./App');
       page = document.createElement('div');
+      const root = createRoot(page);
+      unmount = () => {
+        act(() => root.unmount());
+        page.remove();
+      };
       document.body.appendChild(page);
-      root = createRoot(page);
       await act(async () => {
         root.render(createElement(MemoryRouter, null, createElement(App)));
       });
@@ -234,8 +243,8 @@ describe('another account after a clear that failed', () => {
     });
 
     afterEach(() => {
-      act(() => root.unmount());
-      page.remove();
+      unmount?.();
+      unmount = undefined;
     });
 
     it.each(failures)('when %s, the other account stays on the login screen and is told why', async (_failure, fail) => {
@@ -265,6 +274,8 @@ describe('another account after a clear that failed', () => {
 
       await vi.waitFor(() => expect(server.setAuthEventsEnabled).toHaveBeenCalledWith(true));
       expect(recordedOwner()).toBe(String(ACCOUNT_B));
+      expect(await lyricsLeftInTheStore()).toBeUndefined();
+      expect(await cachedResponseLeft()).toBeUndefined();
       expect(page.textContent).not.toContain(NOT_CLEARED_MESSAGE);
     });
   });
