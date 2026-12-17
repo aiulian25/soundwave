@@ -37,6 +37,14 @@ class AccountSerializer(serializers.ModelSerializer):
         return f"/api/user/avatar/file/{obj.avatar.split('/')[-1]}/"
 
 
+class ProfileSerializer(AccountSerializer):
+    """The signed-in owner's profile, including any address awaiting confirmation."""
+
+    class Meta(AccountSerializer.Meta):
+        fields = AccountSerializer.Meta.fields + ['first_name', 'last_name', 'pending_email']
+        read_only_fields = fields
+
+
 class LoginSerializer(serializers.Serializer):
     """Login serializer"""
     username = serializers.CharField()

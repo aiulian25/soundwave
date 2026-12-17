@@ -6,6 +6,7 @@ the full picture, not the first exception.
 
 import time
 
+from celery.exceptions import TimeoutError as CeleryTimeout
 from django.conf import settings
 from django.core.cache import cache
 from django.db import Error as DatabaseError, connection
@@ -18,7 +19,7 @@ HEARTBEAT_INTERVAL_SECONDS = 60
 HEARTBEAT_STALE_SECONDS = 3 * HEARTBEAT_INTERVAL_SECONDS
 HEARTBEAT_LIFETIME_SECONDS = 24 * 60 * 60
 CHECK_TIMEOUT_SECONDS = 2
-WORKER_PING_TIMEOUT_SECONDS = 1
+WORKER_INSPECT_TIMEOUT_SECONDS = 1
 REDIS_PRESSURE_RATIO = 0.8
 
 
@@ -64,14 +65,40 @@ def _check_redis():
 
 
 def _check_worker():
-    """One worker per queue: with either missing, that queue's work would only pile up."""
-    from config.celery import WORKERS_EXPECTED, app
+    """Downloads must have a consumer separate from the worker running the heartbeat."""
+    from config.celery import DEFAULT_QUEUE_NAME, DOWNLOAD_QUEUE_NAME, app
 
     try:
-        replies = app.control.ping(timeout=WORKER_PING_TIMEOUT_SECONDS)
-    except (BrokerError, RedisError, OSError) as error:
+        # The inspection timeout covers waiting for replies. Bound broker setup separately
+        # without changing retry behavior for normal task dispatch.
+        with app.connection_for_write(
+            connect_timeout=CHECK_TIMEOUT_SECONDS,
+            transport_options={
+                'max_retries': 0,
+                'socket_connect_timeout': CHECK_TIMEOUT_SECONDS,
+                'socket_timeout': CHECK_TIMEOUT_SECONDS,
+            },
+        ) as connection:
+            inspector = app.control.inspect(connection=connection, timeout=WORKER_INSPECT_TIMEOUT_SECONDS)
+            replies = inspector.active_queues() or {}
+    except (BrokerError, CeleryTimeout, RedisError, OSError) as error:
         return {'ok': False, 'detail': type(error).__name__}
-    return {'ok': len(replies) >= WORKERS_EXPECTED, 'workers': len(replies)}
+
+    required = {DEFAULT_QUEUE_NAME, DOWNLOAD_QUEUE_NAME}
+    missing = required.copy()
+    for queues in replies.values():
+        if not isinstance(queues, list):  # A worker may reply with an error instead.
+            continue
+        names = {
+            queue['name'] for queue in queues
+            if isinstance(queue, dict) and isinstance(queue.get('name'), str)
+        }
+        if required <= names:
+            return {'ok': False, 'workers': len(replies), 'detail': 'Downloads must have a separate worker'}
+        missing -= names
+    if missing:
+        return {'ok': False, 'workers': len(replies), 'detail': 'No consumer for ' + ', '.join(sorted(missing))}
+    return {'ok': True, 'workers': len(replies)}
 
 
 def _check_scheduler():
@@ -86,11 +113,19 @@ def _check_scheduler():
     return {'ok': age_seconds <= HEARTBEAT_STALE_SECONDS, 'last_heartbeat_seconds_ago': age_seconds}
 
 
+def _check_email_verification():
+    """Check the installed policy without connecting to SMTP or sending mail."""
+    if settings.EMAIL_VERIFICATION_REQUIRED and not settings.EMAIL_HOST:
+        return {'ok': False, 'detail': 'Email verification requires EMAIL_HOST'}
+    return {'ok': True}
+
+
 def readiness_report():
     checks = {
         'database': _check_database(),
         'redis': _check_redis(),
         'worker': _check_worker(),
         'scheduler': _check_scheduler(),
+        'email_verification': _check_email_verification(),
     }
     return {'ready': all(check['ok'] for check in checks.values()), 'checks': checks}

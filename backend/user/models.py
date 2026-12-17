@@ -47,6 +47,7 @@ class Account(AbstractUser):
     email = models.EmailField(verbose_name="email", max_length=60, unique=True)
     # Address awaiting email confirmation before it replaces `email` (APP-10).
     pending_email = models.EmailField(max_length=60, blank=True, null=True)
+    pending_email_sent_at = models.DateTimeField(blank=True, null=True)
     username = models.CharField(max_length=30, unique=True)
     date_joined = models.DateTimeField(verbose_name='date joined', auto_now_add=True)
     last_login = models.DateTimeField(verbose_name='last login', auto_now=True)

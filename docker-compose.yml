@@ -31,8 +31,8 @@ services:
       - ./backend/staticfiles:/app/backend/staticfiles
       - ./frontend/dist:/app/frontend/dist  # Mount frontend for development
     environment:
-      - SW_HOST=http://localhost:8889
-      - SW_USERNAME=admin
+      - SW_HOST=${SW_HOST:-http://localhost:8889}
+      - SW_USERNAME=${SW_USERNAME:-admin}
       - SW_PASSWORD=${SW_PASSWORD:?SW_PASSWORD must be set in .env}
       - POSTGRES_DB=soundwave
       - POSTGRES_USER=soundwave
@@ -42,7 +42,7 @@ services:
       - REDIS_HOST=soundwave-redis
       - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
       - TZ=UTC
-      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-http://localhost:8889}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-${SW_HOST:-http://localhost:8889}}
       - SECURE_COOKIES=${SECURE_COOKIES:-False}
       - DJANGO_ALLOWED_HOSTS=${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,192.168.1.80}
       - DJANGO_SECRET_KEY=${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY must be set in environment}
@@ -54,7 +54,7 @@ services:
       - EMAIL_HOST_PASSWORD=${EMAIL_HOST_PASSWORD:-}
       - EMAIL_USE_TLS=${EMAIL_USE_TLS:-true}
       - DEFAULT_FROM_EMAIL=${DEFAULT_FROM_EMAIL:-SoundWave <no-reply@localhost>}
-      - EMAIL_VERIFICATION_REQUIRED=${EMAIL_VERIFICATION_REQUIRED:-false}
+      - EMAIL_VERIFICATION_REQUIRED=${EMAIL_VERIFICATION_REQUIRED:-auto}
       - SSL_REDIRECT=${SSL_REDIRECT:-False}
       - NUM_PROXIES=${NUM_PROXIES:-}
       - TOTP_ENC_KEY=${TOTP_ENC_KEY:-}

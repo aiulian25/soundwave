@@ -37,10 +37,9 @@ if _sw_password and _sw_password in _WEAK_PASSWORDS and not DEBUG:
             '(or unset SW_ENFORCE_STRONG_PASSWORD to downgrade this to a warning).'
         )
     logger.warning(
-        '[Security] SW_PASSWORD is a known-weak default (%s). The bootstrap admin '
-        'will be forced to change it on first login; set a strong SW_PASSWORD and '
-        'rotate the admin password. Set SW_ENFORCE_STRONG_PASSWORD=true to hard-fail.',
-        _sw_password,
+        '[Security] SW_PASSWORD is a known-weak default. The bootstrap admin '
+        'will be forced to change it on first login. Set a strong SW_PASSWORD and '
+        'rotate the admin password. Set SW_ENFORCE_STRONG_PASSWORD=true to hard-fail.'
     )
 
 # ALLOWED_HOSTS configuration
@@ -518,6 +517,7 @@ TOTP_ENC_KEY = os.environ.get('TOTP_ENC_KEY', '')
 
 EMAIL_HOST = os.environ.get('EMAIL_HOST', '').strip()
 EMAIL_PORT = int(os.environ.get('EMAIL_PORT', '587'))
+EMAIL_TIMEOUT = 10  # Bound SMTP socket waits during a profile edit.
 EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
 EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
 EMAIL_USE_TLS = _env_bool('EMAIL_USE_TLS', True)
@@ -532,10 +532,11 @@ else:
     # No mail server configured: a no-op backend so nothing silently hangs on :25.
     EMAIL_BACKEND = 'django.core.mail.backends.dummy.EmailBackend'
 
-# Require confirming a new email address before it takes effect. Defaults ON only
-# when SMTP is configured, so mail-less deployments keep the existing password-gated
-# change rather than being blocked. Set EMAIL_VERIFICATION_REQUIRED=true to enforce.
-EMAIL_VERIFICATION_REQUIRED = _env_bool('EMAIL_VERIFICATION_REQUIRED', bool(EMAIL_HOST))
+# Compose and direct installations use the same default, including a blank .env value.
+_email_verification = os.environ.get('EMAIL_VERIFICATION_REQUIRED', '').strip().lower()
+EMAIL_VERIFICATION_REQUIRED = (
+    bool(EMAIL_HOST) if _email_verification in ('', 'auto') else _env_bool('EMAIL_VERIFICATION_REQUIRED')
+)
 EMAIL_CHANGE_TOKEN_TTL = int(os.environ.get('EMAIL_CHANGE_TOKEN_TTL', str(30 * 60)))  # 30 minutes
 
 # Celery settings
@@ -558,7 +559,7 @@ EXPORT_SLOT_LIFETIME_SECONDS = 900
 EXPORT_JOB_SOFT_LIMIT_SECONDS = 1800
 
 # SoundWave settings
-SW_HOST = os.environ.get('SW_HOST', 'http://localhost:123456')
+SW_HOST = os.environ.get('SW_HOST', 'http://localhost:8889')
 SW_AUTO_UPDATE_YTDLP = os.environ.get('SW_AUTO_UPDATE_YTDLP', 'false') == 'true'
 
 # Last.fm API settings

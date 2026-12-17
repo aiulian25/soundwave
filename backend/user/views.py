@@ -4,10 +4,12 @@ import logging
 import os
 import mimetypes
 import secrets
+from copy import copy
 from pathlib import Path
 from django.contrib.auth import authenticate, login, logout
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.http import HttpResponse, FileResponse
+from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status
@@ -22,6 +24,7 @@ from common.rate_limiter import get_client_ip
 from user.models import Account, APIKey
 from user.serializers import (
     AccountSerializer,
+    ProfileSerializer,
     LoginSerializer,
     UserConfigSerializer,
     TwoFactorSetupSerializer,
@@ -116,12 +119,21 @@ class UserAccountView(ApiBaseView):
         user = request.user
         # Calculate current storage usage
         user.calculate_storage_usage()
-        serializer = AccountSerializer(user)
+        serializer = ProfileSerializer(user)
         return Response(serializer.data)
 
 
 class UserProfileView(ApiBaseView):
     """User profile management with brute-force protection"""
+
+    @staticmethod
+    def _email_send_failed(user):
+        user.refresh_from_db()
+        return Response(
+            {'error': 'Could not send the confirmation email. Please try again later.',
+             'code': 'email_send_failed', 'user': ProfileSerializer(user).data},
+            status=status.HTTP_502_BAD_GATEWAY
+        )
     
     def patch(self, request):
         """Update user profile (username, email, first_name, last_name)"""
@@ -220,24 +232,30 @@ class UserProfileView(ApiBaseView):
         
         # APP-10: when email verification is enabled, a new email goes "pending" and
         # only takes effect after the confirmation link is followed.
-        email_verification = getattr(settings, 'EMAIL_VERIFICATION_REQUIRED', False)
-        email_pending_for = None
+        email_verification = settings.EMAIL_VERIFICATION_REQUIRED
         email_change_requested = bool(email) and email != user.email
+        needs_confirmation = email_change_requested and email_verification
 
-        # Update fields
+        # The production dummy backend reports success while discarding every message.
+        if needs_confirmation and settings.EMAIL_BACKEND == 'django.core.mail.backends.dummy.EmailBackend':
+            return self._email_send_failed(user)
+
+        # Stage only the requested fields. Never save or roll back a whole account
+        # snapshot across mail I/O.
+        changes = {}
         updated_fields = []
         if username:
-            user.username = username
+            changes['username'] = username
             updated_fields.append('username')
         if email_change_requested and not email_verification:
             # Legacy immediate change (password already verified above).
-            user.email = email
+            changes['email'] = email
             updated_fields.append('email')
         if first_name is not None:
-            user.first_name = first_name
+            changes['first_name'] = first_name
             updated_fields.append('name')
         if last_name is not None:
-            user.last_name = last_name
+            changes['last_name'] = last_name
             if 'name' not in updated_fields:
                 updated_fields.append('name')
 
@@ -245,36 +263,65 @@ class UserProfileView(ApiBaseView):
         if current_password:
             clear_sensitive_action_attempts(user.id, action_type)
 
-        # Handle the verified email-change path: store pending + send confirmation.
-        if email_change_requested and email_verification:
+        if needs_confirmation:
             from user.email_verification import send_email_change_confirmation
-            language = (request.data.get('language') or 'en').split('-')[0].lower()
-            user.pending_email = email
-            user.save()
+
+            # Sending now precedes persistence. Reject edits that cannot fit before
+            # a link leaves the application.
+            for field, value in {**changes, 'email': email}.items():
+                limit = Account._meta.get_field(field).max_length
+                if not isinstance(value, str) or len(value) > limit:
+                    return Response({'error': f'{field} must be a string of at most {limit} characters'},
+                                    status=status.HTTP_400_BAD_REQUEST)
+
+            issued = timezone.now().replace(microsecond=0)  # Signed tokens use whole seconds.
+            # Reuse a successful request on retry, but allow a new link after expiry.
+            if (user.pending_email != email or user.pending_email_sent_at is None
+                    or (issued - user.pending_email_sent_at).total_seconds() >= settings.EMAIL_CHANGE_TOKEN_TTL):
+                language = (request.data.get('language') or 'en').split('-')[0].lower()
+                recipient = copy(user)
+                recipient.username = username or user.username
+                try:
+                    sent = send_email_change_confirmation(recipient, email, language=language)
+                except (OSError, ValueError):
+                    sent = False
+                if not sent:
+                    audit_log.warning("Email-change confirmation send failed for user=%s", user.pk)
+                    return self._email_send_failed(user)
+                changes.update(pending_email=email, pending_email_sent_at=issued)
+
+        # A newer edit or confirmation may have won while delivery was in progress.
+        # Commit the whole PATCH in one conditional write, with no locks during SMTP.
+        original = {field: getattr(user, field) for field in changes}
+        if needs_confirmation:
+            original.update(email=user.email, pending_email=user.pending_email,
+                            pending_email_sent_at=user.pending_email_sent_at, password=user.password)
+        if changes:
             try:
-                send_email_change_confirmation(user, email, language=language)
-            except Exception as exc:
-                # Revert the pending state so we don't claim a change that wasn't sent.
-                user.pending_email = None
-                user.save(update_fields=['pending_email'])
-                audit_log.warning("Email-change confirmation send failed for user=%s: %s", user.username, exc)
-                return Response(
-                    {'error': 'Could not send the confirmation email. Please try again later.',
-                     'code': 'email_send_failed'},
-                    status=status.HTTP_502_BAD_GATEWAY
-                )
+                with transaction.atomic():
+                    saved = Account.objects.filter(pk=user.pk, **original).update(**changes)
+            except IntegrityError:
+                if not username or not Account.objects.exclude(pk=user.pk).filter(username=username).exists():
+                    raise
+                saved = False
+            user.refresh_from_db()
+            if not saved:
+                return Response({
+                    'error': 'The profile changed. Review the saved details and try again.',
+                    'code': 'profile_conflict', 'user': ProfileSerializer(user).data,
+                }, status=status.HTTP_409_CONFLICT)
+
+        if needs_confirmation:
             return Response({
                 'message': 'Confirmation email sent',
                 'code': 'email_confirmation_sent',
                 'pending_email': email,
-                'user': AccountSerializer(user).data,
+                'user': ProfileSerializer(user).data,
             })
-
-        user.save()
 
         return Response({
             'message': f'{" and ".join(updated_fields).capitalize()} updated successfully' if updated_fields else 'No changes',
-            'user': AccountSerializer(user).data
+            'user': ProfileSerializer(user).data
         })
 
 
@@ -316,15 +363,21 @@ class EmailConfirmView(APIView):
             return Response({'error': 'This confirmation link is no longer valid.', 'code': 'invalid'},
                             status=status.HTTP_400_BAD_REQUEST)
 
-        if Account.objects.exclude(pk=user.pk).filter(email=new_email).exists():
-            user.pending_email = None
-            user.save(update_fields=['pending_email'])
+        taken = Account.objects.exclude(pk=user.pk).filter(email=new_email).exists()
+        # A new request can replace this one during the availability check.
+        pending = Account.objects.filter(
+            pk=user.pk, pending_email=new_email, pending_email_sent_at=user.pending_email_sent_at,
+        )
+        changes = {'pending_email': None, 'pending_email_sent_at': None}
+        if not taken:
+            changes['email'] = new_email
+        if not pending.update(**changes):
+            return Response({'error': 'This confirmation link is no longer valid.', 'code': 'invalid'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if taken:
             return Response({'error': 'That email address is already in use.', 'code': 'email_taken'},
                             status=status.HTTP_400_BAD_REQUEST)
 
-        user.email = new_email
-        user.pending_email = None
-        user.save(update_fields=['email', 'pending_email'])
         audit_log.info("Email change confirmed for user=%s", user.username)
         return Response({'message': 'Email confirmed', 'code': 'confirmed', 'email': new_email})
 

@@ -6,10 +6,11 @@ import time
 from io import StringIO
 from unittest import mock
 
+from celery.exceptions import TimeoutError as CeleryTimeout
 from django.core.cache import cache
 from django.core.management import call_command
 from django.db import OperationalError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from kombu.exceptions import OperationalError as BrokerError
 from redis import ConnectionError as RedisConnectionError
 from rest_framework.test import APIClient
@@ -24,7 +25,10 @@ from common.tasks import heartbeat
 from user.models import Account
 
 MEMORY = {'used_memory': 10, 'maxmemory': 100}
-BOTH_WORKERS = [{'general@x': {'ok': 'pong'}}, {'downloads@x': {'ok': 'pong'}}]
+GENERAL = {'alpha@x': [{'name': 'celery'}]}
+DOWNLOADS = {'beta@x': [{'name': 'downloads'}]}
+BOTH_WORKERS = [GENERAL, DOWNLOADS]
+DUPLICATE_GENERAL = [GENERAL, {'downloads@x': [{'name': 'celery'}]}]
 QUEUE_LENGTHS = {'celery': 3, 'downloads': 5}
 
 
@@ -37,9 +41,10 @@ class ReadinessTestCase(TestCase):
         self.addCleanup(redis_patch.stop)
         self.redis.info.return_value = MEMORY
         self.redis.llen.side_effect = QUEUE_LENGTHS.get
-        ping_patch = mock.patch('config.celery.app.control.ping', return_value=BOTH_WORKERS)
-        self.worker_ping = ping_patch.start()
-        self.addCleanup(ping_patch.stop)
+        # Keep Celery's real inspection and reply handling, replacing only the broker exchange.
+        broadcast = mock.patch('config.celery.app.control.broadcast', return_value=BOTH_WORKERS)
+        self.broadcast = broadcast.start()
+        self.addCleanup(broadcast.stop)
         record_heartbeat()
 
 
@@ -52,28 +57,81 @@ class ReportTests(ReadinessTestCase):
         self.assertEqual(report['checks']['redis']['queued_downloads'], 5)
         self.assertEqual(report['checks']['worker']['workers'], 2)
 
-    def test_one_of_the_two_workers_missing_is_not_ready(self):
-        """Each queue has its own worker; with one gone, that queue's work just waits."""
-        self.worker_ping.return_value = BOTH_WORKERS[:1]
+    def test_one_bounded_inspection_checks_all_replies(self):
+        self.broadcast.return_value = [*DUPLICATE_GENERAL, DOWNLOADS]
 
         report = readiness_report()
 
-        self.assertFalse(report['ready'])
-        self.assertEqual(report['checks']['worker'], {'ok': False, 'workers': 1})
+        self.assertTrue(report['ready'])
+        self.assertEqual(report['checks']['worker']['workers'], 3)
+        self.broadcast.assert_called_once()
+        self.assertEqual(self.broadcast.call_args.args[0], 'active_queues')
+        options = self.broadcast.call_args.kwargs
+        self.assertTrue(options['reply'])
+        self.assertGreater(options['timeout'], 0)
+        self.assertLessEqual(options['timeout'], 1)
+        self.assertIsNone(options.get('limit'))
+
+    def test_inspection_bounds_broker_setup_before_waiting_for_replies(self):
+        readiness_report()
+
+        connection = self.broadcast.call_args.kwargs.get('connection')
+        self.assertIsNotNone(connection)
+        options = connection.transport_options
+        self.assertEqual(options['max_retries'], 0)
+        for timeout in (connection.connect_timeout, options['socket_connect_timeout'], options['socket_timeout']):
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 2)
+
+    def test_each_queue_needs_a_consumer_regardless_of_worker_names_or_count(self):
+        for replies, missing in [
+            ([GENERAL], 'downloads'),
+            ([DOWNLOADS], 'celery'),
+            (DUPLICATE_GENERAL, 'downloads'),
+            ([DOWNLOADS, {'general@x': [{'name': 'downloads'}]}], 'celery'),
+            ([GENERAL, {'other@x': [{'name': 'unrelated'}]}], 'downloads'),
+        ]:
+            with self.subTest(replies=replies):
+                self.broadcast.return_value = replies
+                report = readiness_report()
+                self.assertFalse(report['ready'])
+                worker = report['checks']['worker']
+                self.assertFalse(worker['ok'])
+                self.assertEqual(worker['workers'], len(replies))
+                self.assertIn(missing, worker['detail'])
+
+    def test_downloads_must_not_share_a_worker_with_the_general_queue(self):
+        shared = {'shared@x': [{'name': 'celery'}, {'name': 'downloads'}]}
+        for replies in [[shared], [GENERAL, shared], [*BOTH_WORKERS, shared]]:
+            with self.subTest(replies=replies):
+                self.broadcast.return_value = replies
+                self.assertFalse(readiness_report()['checks']['worker']['ok'])
+
+    def test_empty_or_failed_queue_reports_do_not_count_as_consumers(self):
+        for reply in ([], None, {'error': 'failed'}, [None, {}, {'name': []}]):
+            with self.subTest(reply=reply):
+                self.broadcast.return_value = [GENERAL, {'downloads@x': reply}]
+                self.assertFalse(readiness_report()['ready'])
 
     def test_a_silent_worker_is_not_ready(self):
-        self.worker_ping.return_value = []
+        self.broadcast.return_value = []
 
         report = readiness_report()
 
         self.assertFalse(report['ready'])
         self.assertFalse(report['checks']['worker']['ok'])
+        self.assertEqual(report['checks']['worker']['workers'], 0)
         self.assertTrue(report['checks']['database']['ok'])
 
     def test_broker_failure_is_reported_not_raised(self):
-        self.worker_ping.side_effect = BrokerError('down')
-
-        self.assertFalse(readiness_report()['checks']['worker']['ok'])
+        for error in (BrokerError, TimeoutError, CeleryTimeout, RedisConnectionError):
+            with self.subTest(error=error):
+                self.broadcast.side_effect = error('down')
+                report = readiness_report()
+                self.assertFalse(report['ready'])
+                self.assertEqual(report['checks']['worker'], {'ok': False, 'detail': error.__name__})
+                for name in ('database', 'redis', 'scheduler', 'email_verification'):
+                    self.assertTrue(report['checks'][name]['ok'])
 
     def test_redis_down_is_reported_not_raised(self):
         self.redis.info.side_effect = RedisConnectionError('down')
@@ -182,10 +240,10 @@ class EndpointTests(ReadinessTestCase):
             response = APIClient().get('/api/ping/')
 
         self.assertEqual(response.status_code, 200)
-        self.worker_ping.assert_not_called()
+        self.broadcast.assert_not_called()
 
     def test_liveness_says_nothing_about_the_worker(self):
-        self.worker_ping.return_value = []
+        self.broadcast.return_value = []
 
         self.assertEqual(APIClient().get('/api/ping/').status_code, 200)
 
@@ -199,13 +257,33 @@ class EndpointTests(ReadinessTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.data['ready'])
 
+    @override_settings(EMAIL_VERIFICATION_REQUIRED=True, EMAIL_HOST='')
+    def test_required_email_without_smtp_fails_readiness_only(self):
+        response = self._as(self.admin).get(self.URL)
+        self.assertEqual(response.status_code, 503)
+        check = response.data['checks']['email_verification']
+        self.assertFalse(check['ok'])
+        self.assertIn('EMAIL_HOST', check['detail'])
+        self.assertEqual(APIClient().get('/api/ping/').status_code, 200)
+        with self.assertRaises(SystemExit) as stopped:
+            call_command('readiness', stdout=StringIO())
+        self.assertEqual(stopped.exception.code, 1)
+
+    def test_email_configurations_that_do_not_block_readiness(self):
+        for required, host in [(True, 'mail.example.invalid'), (False, ''), (False, 'mail.example.invalid')]:
+            with self.subTest(required=required, host=host), self.settings(
+                EMAIL_VERIFICATION_REQUIRED=required, EMAIL_HOST=host,
+            ):
+                self.assertEqual(self._as(self.admin).get(self.URL).status_code, 200)
+
     def test_not_ready_is_503_with_the_detail(self):
-        self.worker_ping.return_value = []
+        self.broadcast.return_value = DUPLICATE_GENERAL
 
         response = self._as(self.admin).get(self.URL)
 
         self.assertEqual(response.status_code, 503)
         self.assertFalse(response.data['checks']['worker']['ok'])
+        self.assertIn('downloads', response.data['checks']['worker']['detail'])
 
 
 class CommandTests(ReadinessTestCase):
@@ -217,7 +295,7 @@ class CommandTests(ReadinessTestCase):
         self.assertIn('"ready": true', output.getvalue())
 
     def test_exits_non_zero_when_not_ready(self):
-        self.worker_ping.return_value = []
+        self.broadcast.return_value = DUPLICATE_GENERAL
 
         with self.assertRaises(SystemExit) as stopped:
             call_command('readiness', stdout=StringIO())

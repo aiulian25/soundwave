@@ -2,7 +2,7 @@
 
 A new email address is only applied after the user follows a signed, short-lived
 confirmation link sent to that address. Uses django.core.signing (HMAC over the
-payload with SECRET_KEY) — no extra storage beyond Account.pending_email.
+payload with SECRET_KEY). The send time lets a retry reuse an unexpired request.
 """
 
 from urllib.parse import urlparse
@@ -58,19 +58,19 @@ def build_confirm_link(token):
 def send_email_change_confirmation(user, new_email, language='en'):
     """Email a confirmation link to the prospective new address.
 
-    Returns True on success. Raises on transport failure so the caller can revert
-    the pending change.
+    Return whether the backend accepted the message. Transport errors propagate
+    so the caller can leave the profile untouched.
     """
     token = make_email_change_token(user, new_email)
     link = build_confirm_link(token)
     minutes = max(1, int(getattr(settings, 'EMAIL_CHANGE_TOKEN_TTL', 30 * 60)) // 60)
 
     subject, body = _EMAIL_TEMPLATES.get(language, _EMAIL_TEMPLATES['en'])
-    send_mail(
+    sent = send_mail(
         subject,
         body.format(username=user.username, link=link, minutes=minutes),
         getattr(settings, 'DEFAULT_FROM_EMAIL', None),
         [new_email],
         fail_silently=False,
     )
-    return True
+    return sent == 1

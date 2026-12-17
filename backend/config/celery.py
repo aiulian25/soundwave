@@ -15,7 +15,6 @@ app.autodiscover_tasks()
 # Everything else stays on Celery's default queue.
 DEFAULT_QUEUE_NAME = 'celery'
 DOWNLOAD_QUEUE_NAME = 'downloads'
-WORKERS_EXPECTED = 2
 app.conf.task_routes = {
     'task.tasks.download_audio_task': {'queue': DOWNLOAD_QUEUE_NAME},
 }
