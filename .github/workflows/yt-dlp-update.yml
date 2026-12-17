@@ -106,4 +106,4 @@ jobs:
           The lock (backend/requirements.txt) was regenerated with the pin. CI here verifies the image builds and the pin carries no known CVEs (Trivy); it does NOT exercise a real YouTube download. Smoke-test if downloads are critical before relying on auto-merge."
 
           gh pr merge "$branch" --auto --squash \
-            || echo "Could not arm auto-merge (needs the soundwave secret so CI runs). PR left open for manual merge."
+            || echo "Could not enable auto-merge (needs the soundwave secret so CI runs). PR left open for manual merge."

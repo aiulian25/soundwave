@@ -58,6 +58,51 @@ jobs:
       - name: Whole backend suite
         run: python manage.py test --settings=config.settings_test
 
+  verify-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: soundwave_ci
+          POSTGRES_USER: soundwave_ci
+          POSTGRES_PASSWORD: sw-ci-${{ github.run_id }}-${{ github.run_attempt }}
+        ports:
+          - 5432/tcp
+        options: >-
+          --tmpfs /var/lib/postgresql/data
+          --health-cmd "pg_isready -U soundwave_ci -d soundwave_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    defaults:
+      run:
+        working-directory: ./backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version-file: backend/.python-version
+          cache: 'pip'
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1
+          pip install -r requirements.txt
+
+      - name: Require every PostgreSQL regression to pass
+        env:
+          SW_TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+          SW_TEST_PG_PASSWORD: sw-ci-${{ github.run_id }}-${{ github.run_attempt }}
+        run: >-
+          python manage.py test --settings=config.settings_test_postgres
+          --testrunner=config.postgres_runner.PostgresRunner --noinput -v 2
+
   verify-frontend:
     runs-on: ubuntu-latest
     defaults:
@@ -99,7 +144,7 @@ jobs:
     uses: ./.github/workflows/e2e.yml
 
   build-and-push:
-    needs: [verify-backend, verify-frontend, verify-context, verify-e2e]
+    needs: [verify-backend, verify-postgres, verify-frontend, verify-context, verify-e2e]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -110,7 +155,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      # Setup Docker buildx for multi-platform builds
+      # Buildx provides the layer cache, the attestations and the push by digest
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
@@ -153,7 +198,8 @@ jobs:
           # OS security patches. Only that layer onward rebuilds; pip/npm stages stay cached.
           build-args: |
             OS_PATCH_CACHE_BUST=${{ github.run_id }}
-          platforms: linux/amd64,linux/arm64
+          # Publish only Linux AMD64 (x86-64) for every release and scheduled rebuild.
+          platforms: linux/amd64
           # Published with the image, so what shipped can be examined later.
           sbom: true
           provenance: mode=max

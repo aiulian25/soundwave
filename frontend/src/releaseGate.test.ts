@@ -7,7 +7,7 @@
  * temporary folder, so nothing is built, scanned or pushed. The `run:` scripts are the
  * workflow's own and are executed.
  */
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -42,6 +42,80 @@ const ACTIONS_WITHOUT_EFFECT_HERE = ['actions/checkout', 'docker/setup-buildx-ac
 const SCAN_PASSED = '0';
 const SHELL_OF_A_RUN_STEP = ['--noprofile', '--norc', '-eo', 'pipefail', '-c'];
 const EXECUTABLE = 0o755;
+
+describe('local make scan', () => {
+  const makefile = resolve(__dirname, '../../Makefile');
+  const make = execFileSync('/bin/sh', ['-c', 'command -v make'], { encoding: 'utf8' }).trim();
+  const clean = { trivy: 0, grype: 0, hadolint: 0 };
+
+  function scan(exits: Partial<typeof clean>, image?: string) {
+    const folder = mkdtempSync(join(tmpdir(), 'local-scan-'));
+    try {
+      // Only stand-ins are on PATH. A missing tool cannot fall through to a real scanner.
+      writeFileSync(join(folder, 'calls'), '');
+      for (const [tool, code] of Object.entries(exits)) {
+        writeFileSync(join(folder, tool), `#!/bin/sh
+printf '%s\\n' "${tool} $*" >> calls
+if [ ${code} -ne 0 ]; then echo "${tool} diagnostic" >&2; fi
+exit ${code}
+`, { mode: EXECUTABLE });
+      }
+      const args = ['-f', makefile, 'scan'];
+      if (image) args.push(`IMAGE_TAG=${image}`);
+      const result = spawnSync(make, args, {
+        cwd: folder, env: { PATH: folder }, encoding: 'utf8', timeout: 10000,
+      });
+      if (result.error) throw result.error;
+      const calls = readFileSync(join(folder, 'calls'), 'utf8').split('\n').filter(Boolean);
+      return { ...result, calls };
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }
+
+  it('fails when no required scanner ran', () => {
+    const run = scan({});
+    expect(run.status).toBeGreaterThan(0);
+    expect(run.calls).toEqual([]);
+    expect(run.stdout).toContain('Scan summary | trivy=missing | grype=missing | hadolint=missing');
+  });
+
+  it('runs the available checks but fails if even one is missing', () => {
+    const run = scan({ trivy: 0, hadolint: 0 });
+    expect(run.status).toBeGreaterThan(0);
+    expect(run.calls).toEqual(['trivy image --exit-code 1 --severity HIGH,CRITICAL soundwave:latest', 'hadolint Dockerfile']);
+    expect(run.stdout).toContain('Scan summary | trivy=passed | grype=missing | hadolint=passed');
+  });
+
+  it('passes only after all three clean checks with the requested image and thresholds', () => {
+    const run = scan(clean, 'registry.test/library:fixture');
+    expect(run.status).toBe(0);
+    expect(run.calls).toEqual([
+      'trivy image --exit-code 1 --severity HIGH,CRITICAL registry.test/library:fixture',
+      'grype registry.test/library:fixture --fail-on high',
+      'hadolint Dockerfile',
+    ]);
+    expect(run.stdout).toContain('Scan summary | trivy=passed | grype=passed | hadolint=passed');
+  });
+
+  it('propagates a simulated finding even when later checks pass', () => {
+    const run = scan({ ...clean, trivy: 1 });
+    expect(run.status).toBeGreaterThan(0);
+    expect(run.calls).toHaveLength(3);
+    expect(run.stderr).toContain('trivy diagnostic');
+    expect(run.stdout).toContain('Scan summary | trivy=failed (exit 1) | grype=passed | hadolint=passed');
+  });
+
+  it('reports execution errors from installed tools, including exit 127', () => {
+    const run = scan({ ...clean, grype: 7, hadolint: 127 });
+    expect(run.status).toBeGreaterThan(0);
+    expect(run.calls).toHaveLength(3);
+    expect(run.stderr).toContain('grype diagnostic');
+    expect(run.stderr).toContain('hadolint diagnostic');
+    expect(run.stdout).toContain('Scan summary | trivy=passed | grype=failed (exit 7) | hadolint=failed (exit 127)');
+    expect(run.stdout + run.stderr).not.toContain('not found');
+  });
+});
 
 const DOCKER_STAND_IN = `#!/bin/bash
 # Stands in for \`docker buildx imagetools\`, against the registry folder in REGISTRY_FOLDER.
@@ -257,6 +331,11 @@ describe('the publish job, walked step by step with a scanner that reports what 
     }
     return { succeeded: failedStep === undefined, failedStep, stepsRun, scannedImages };
   }
+
+  it('publishes only the Linux AMD64 image', () => {
+    const builds = publishJobSteps().filter(step => actionOf(step) === BUILD_ACTION);
+    expect(builds.map(step => step.with.platforms)).toEqual(['linux/amd64']);
+  });
 
   it('reads a build, a scan and a tagging script out of the job, in that order', () => {
     const steps = publishJobSteps();

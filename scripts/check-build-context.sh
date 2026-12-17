@@ -6,13 +6,21 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+# Restore requires empty mounts. Even a tracked .gitignore blocks a fresh checkout.
+tracked_mounts=$(git ls-files -- audio data)
+if [[ -n "$tracked_mounts" ]]; then
+  echo "Restore requires empty audio/ and data/ directories. Remove tracked entries from these mounts." >&2
+  exit 1
+fi
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 context="$work/context"
 mkdir -p "$context"
 
 cp "$repo_root/.dockerignore" "$context/.dockerignore"
-cd "$repo_root"
 git ls-files backend frontend docker_assets Dockerfile | while IFS= read -r tracked; do
   mkdir -p "$context/$(dirname "$tracked")"
   : > "$context/$tracked"
