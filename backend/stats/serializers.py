@@ -77,13 +77,15 @@ class ListeningHistorySerializer(serializers.ModelSerializer):
     audio_id = serializers.IntegerField(source='audio.id')
     youtube_id = serializers.CharField(source='audio.youtube_id')
     thumbnail_url = serializers.CharField(source='audio.artwork_url', allow_blank=True)
+    duration = serializers.IntegerField(source='audio.duration', read_only=True)
+    is_favorite = serializers.BooleanField(source='audio.is_favorite', read_only=True)
     
     class Meta:
         model = ListeningHistory
         fields = [
             'id', 'audio_id', 'youtube_id', 'title', 'artist', 
             'channel_name', 'genre', 'thumbnail_url',
-            'listened_at', 'duration_listened', 'completed'
+            'listened_at', 'duration_listened', 'completed', 'duration', 'is_favorite'
         ]
 
 

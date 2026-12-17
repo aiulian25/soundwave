@@ -285,8 +285,10 @@ class RecordListeningView(ApiBaseView):
             'duration_listened': fields['duration_listened'],
             'completed': fields['completed'],
             'listened_at': listened_at,
+            'achievements_pending': True,
         }
 
+        service = AchievementService(request.user)
         with transaction.atomic():
             entry, created = _store_listening_event(request.user, fields.get('event_id'), details)
             if created:
@@ -295,21 +297,17 @@ class RecordListeningView(ApiBaseView):
                 Audio.objects.filter(
                     Q(last_played__isnull=True) | Q(last_played__lt=listened_at), pk=audio.pk,
                 ).update(last_played=listened_at)
+                service.record_daily_listen(entry)
 
-        if not created:
-            return Response(ListeningHistorySerializer(entry).data, status=status.HTTP_200_OK)
-
-        # Check for new achievements
-        service = AchievementService(request.user)
-        new_achievements = service.check_after_listen(audio)
-        
+        # A retry can finish interrupted badge work without counting the event again.
+        new_achievements = service.check_after_listen(entry) if entry.achievements_pending else []
         response_data = ListeningHistorySerializer(entry).data
         
         # Include new achievements if any
         if new_achievements:
             response_data['new_achievements'] = AchievementSerializer(new_achievements, many=True).data
         
-        return Response(response_data, status=status.HTTP_201_CREATED)
+        return Response(response_data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
 
 class ListeningHistoryView(ApiBaseView):
@@ -720,9 +718,9 @@ class YearlyWrappedView(ApiBaseView):
         """Determine a fun listening personality based on habits"""
         if longest_streak >= 30:
             return "🔥 Streak Master - Your consistency is legendary!"
-        elif peak_hour and 0 <= peak_hour < 6:
+        elif peak_hour is not None and 0 <= peak_hour < 6:
             return "🦉 Night Owl - The night is your symphony"
-        elif peak_hour and 5 <= peak_hour < 9:
+        elif peak_hour is not None and 6 <= peak_hour < 9:
             return "🐦 Early Bird - Music starts your day right"
         elif unique_artists > 100:
             return "🌍 Musical Explorer - You love discovering new sounds"

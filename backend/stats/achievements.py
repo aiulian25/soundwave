@@ -1,8 +1,8 @@
 """Achievement checking and unlocking service"""
 
-from datetime import timedelta
-from django.db.models import Sum, Count
-from django.db.models.functions import TruncDate, ExtractHour, ExtractWeekDay
+from django.db import transaction
+from django.db.models import Count, F, Sum
+from django.db.models.functions import ExtractHour, ExtractWeekDay
 from django.utils import timezone
 from stats.models import Achievement, ListeningHistory, ListeningStreak
 from stats.time_ranges import listening_dates, listening_streaks
@@ -38,32 +38,47 @@ class AchievementService:
         
         # Check special achievements
         self._check_special_achievements(stats)
+        # A full check also recovers missed badges for plays delivered by older clients.
+        hours = ListeningHistory.objects.filter(user=self.user).order_by().annotate(
+            hour=ExtractHour('listened_at')
+        ).values_list('hour', flat=True).distinct()
+        self._check_listening_hours(set(hours))
         
         return self.new_achievements
     
-    def check_after_listen(self, audio):
-        """Check achievements after a listening event - lighter weight check"""
+    def record_daily_listen(self, entry):
+        """Count a newly inserted play in the same transaction as its history row."""
+        day, created = ListeningStreak.objects.get_or_create(
+            user=self.user,
+            date=timezone.localdate(entry.listened_at),
+            defaults={'tracks_played': 1, 'duration_listened': entry.duration_listened},
+        )
+        if not created:
+            ListeningStreak.objects.filter(pk=day.pk).update(
+                tracks_played=F('tracks_played') + 1,
+                duration_listened=F('duration_listened') + entry.duration_listened,
+            )
+
+    @transaction.atomic
+    def check_after_listen(self, entry):
+        """Claim the saved event once. Any failure rolls back both the claim and its badges."""
         self.new_achievements = []
-        
-        # Get lightweight stats for immediate checks
+        pending = ListeningHistory.objects.filter(pk=entry.pk, user=self.user, achievements_pending=True)
+        if not pending.update(achievements_pending=False):
+            return []
+
         total_tracks = ListeningHistory.objects.filter(user=self.user).count()
-        
-        # Check track milestones
         self._check_track_milestones(total_tracks)
-        
-        # Check time-of-day achievements
-        now = timezone.localtime()
-        hour = now.hour
-        
-        if 0 <= hour < 5:  # Midnight to 5 AM
-            self._unlock_achievement('night_owl')
-        if 4 <= hour < 6:  # 4-6 AM
-            self._unlock_achievement('early_bird')
-        
-        # Check streak (update streak record)
-        self._update_streak_record()
-        
+        self._check_listening_hours({timezone.localtime(entry.listened_at).hour})
+        # A late delivery can complete a streak that has already ended.
+        self._check_streak_milestones(*self._calculate_streaks())
         return self.new_achievements
+
+    def _check_listening_hours(self, hours):
+        if hours.intersection(range(5)):
+            self._unlock_achievement('night_owl')
+        if hours.intersection({4, 5}):
+            self._unlock_achievement('early_bird')
     
     def _get_user_stats(self):
         """Get comprehensive user stats for achievement checking"""
@@ -119,24 +134,6 @@ class AchievementService:
     def _calculate_streaks(self):
         """Calculate current and longest listening streaks"""
         return listening_streaks(listening_dates(ListeningHistory.objects.filter(user=self.user)))
-    
-    def _update_streak_record(self):
-        """Update the daily streak record"""
-        today = timezone.localtime().date()
-        
-        streak_record, created = ListeningStreak.objects.get_or_create(
-            user=self.user,
-            date=today,
-            defaults={'tracks_played': 1, 'duration_listened': 0}
-        )
-        
-        if not created:
-            streak_record.tracks_played += 1
-            streak_record.save(update_fields=['tracks_played'])
-        
-        # Check streak achievements based on current streak
-        current_streak, _ = self._calculate_streaks()
-        self._check_streak_milestones(current_streak, current_streak)
     
     def _check_track_milestones(self, total_tracks):
         """Check track listening milestones"""
@@ -237,17 +234,12 @@ class AchievementService:
     
     def _unlock_achievement(self, achievement_type, context=None):
         """Unlock an achievement if not already unlocked"""
-        existing = Achievement.objects.filter(
+        achievement, created = Achievement.objects.get_or_create(
             user=self.user,
-            achievement_type=achievement_type
-        ).exists()
-        
-        if not existing:
-            achievement = Achievement.objects.create(
-                user=self.user,
-                achievement_type=achievement_type,
-                context=context or {}
-            )
+            achievement_type=achievement_type,
+            defaults={'context': context or {}},
+        )
+        if created:
             self.new_achievements.append(achievement)
             return achievement
         return None

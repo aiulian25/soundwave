@@ -14,9 +14,24 @@ from audio.models import Audio
 from stats.achievements import AchievementService
 from stats.models import ListeningHistory
 from stats.time_ranges import listening_dates, listening_streaks, local_today, year_range
+from stats.views import YearlyWrappedView
 from user.models import Account
 
 BUCHAREST = ZoneInfo('Europe/Bucharest')
+
+
+class WrappedPersonalityTests(SimpleTestCase):
+    def test_peak_hour_boundaries_and_missing_hour(self):
+        wrapped = YearlyWrappedView()
+        for hour, expected in (
+            (0, 'Night Owl'), (1, 'Night Owl'), (5, 'Night Owl'),
+            (6, 'Early Bird'), (8, 'Early Bird'), (9, 'Rising Star'), (None, 'Rising Star'),
+        ):
+            with self.subTest(hour=hour):
+                self.assertIn(expected, wrapped._determine_listening_personality(1, 1, hour, 1))
+
+    def test_streak_master_still_takes_priority_at_midnight(self):
+        self.assertIn('Streak Master', YearlyWrappedView()._determine_listening_personality(30, 1, 0, 30))
 
 
 class StreakCalculationTests(SimpleTestCase):
@@ -63,6 +78,22 @@ class LocalReportingTests(TestCase):
 
     def _wrapped(self, year):
         return self.client.get('/api/stats/wrapped/', {'year': year})
+
+    def test_wrapped_uses_installation_midnight_for_night_owl(self):
+        # Bucharest Monday midnights after both clock changes and an ordinary Sunday.
+        for midnight in (
+            datetime(2026, 3, 29, 21, tzinfo=ZoneInfo('UTC')),
+            datetime(2026, 10, 25, 22, tzinfo=ZoneInfo('UTC')),
+            datetime(2026, 6, 14, 21, tzinfo=ZoneInfo('UTC')),
+        ):
+            self._listen(midnight - timedelta(seconds=1))
+            self._listen(midnight)
+            self._listen(midnight + timedelta(minutes=1))
+        response = self._wrapped(2026)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['total_listening_days'], 6)
+        self.assertEqual(response.data['peak_hour'], 0)
+        self.assertIn('Night Owl', response.data['listening_personality'])
 
     def test_year_range_is_local_and_half_open(self):
         with timezone.override(BUCHAREST):

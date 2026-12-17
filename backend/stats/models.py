@@ -13,7 +13,7 @@ class ListeningHistory(models.Model):
     audio = models.ForeignKey('audio.Audio', on_delete=models.CASCADE, related_name='listening_events')
     
     # Track info at time of listen (denormalized for historical accuracy)
-    artist = models.CharField(max_length=255, blank=True)
+    artist = models.CharField(max_length=500, blank=True)
     title = models.CharField(max_length=500)
     channel_name = models.CharField(max_length=200)
     genre = models.CharField(max_length=100, blank=True, default='')
@@ -30,6 +30,8 @@ class ListeningHistory(models.Model):
     )
     duration_listened = models.IntegerField(default=0, help_text="Duration listened in seconds")
     completed = models.BooleanField(default=False, help_text="Whether the track was fully played")
+    # Only new deliveries need the post-commit badge check. Older writers can omit this flag.
+    achievements_pending = models.BooleanField(default=False, db_default=False, editable=False)
     
     class Meta:
         ordering = ['-listened_at']
@@ -176,7 +178,7 @@ class ListeningStreak(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='listening_streaks')
     date = models.DateField()
     tracks_played = models.IntegerField(default=0)
-    duration_listened = models.IntegerField(default=0, help_text="Total seconds listened that day")
+    duration_listened = models.BigIntegerField(default=0, help_text="Total seconds listened that day")
     
     class Meta:
         unique_together = ('user', 'date')
