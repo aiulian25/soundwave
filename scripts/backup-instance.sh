@@ -28,13 +28,16 @@ elif [ -n "$compose_file" ]; then
 fi
 
 umask 077
+file_helper=$(cat "$(dirname "${BASH_SOURCE[0]}")/instance_files.py")
 backup_dir="$output_root/soundwave-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$backup_dir"
+mkdir -p "$output_root"
+mkdir "$backup_dir"
 
 restart_app() { "${compose[@]}" start soundwave >/dev/null 2>&1 || echo "WARNING: could not start SoundWave again; start it by hand." >&2; }
 
 echo "==> Recording the running version"
 {
+  echo "backup_format=2"
   echo "created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "app_version=$("${compose[@]}" exec -T soundwave python -c 'from config.version import APP_VERSION; print(APP_VERSION)' 2>/dev/null | tr -d '\r')"
   echo "app_image=$(docker inspect --format '{{.Image}}' "$("${compose[@]}" ps -q soundwave)" 2>/dev/null)"
@@ -51,10 +54,10 @@ echo "==> Dumping the database"
 helper=("${compose[@]}" run --rm --no-deps -T --entrypoint)
 
 echo "==> Recording checksums of every media and data file"
-"${helper[@]}" sh soundwave -c 'cd /app && find audio data -type f -print0 | sort -z | xargs -0 -r sha256sum' > "$backup_dir/MANIFEST.sha256"
+"${helper[@]}" python soundwave -c "$file_helper" manifest > "$backup_dir/MANIFEST.sha256"
 
 echo "==> Copying the audio and data folders"
-"${helper[@]}" tar soundwave -C /app -cf - audio data > "$backup_dir/files.tar"
+"${helper[@]}" tar soundwave --hard-dereference -C /app -cf - audio data > "$backup_dir/files.tar"
 
 if [ "$include_secrets" -eq 1 ]; then
   echo "==> Copying secrets (protect this backup like the secrets themselves)"
@@ -63,7 +66,7 @@ if [ "$include_secrets" -eq 1 ]; then
   "${helper[@]}" cat soundwave /app/cookies.txt > "$backup_dir/secrets/cookies.txt"
 fi
 
-( cd "$backup_dir" && sha256sum database.dump files.tar > ARCHIVES.sha256 )
+( cd "$backup_dir" && sha256sum database.dump files.tar MANIFEST.sha256 > ARCHIVES.sha256 )
 
 echo "Backup written to $backup_dir"
 if [ "$include_secrets" -eq 0 ]; then

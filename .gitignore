@@ -30,6 +30,7 @@ backend/static/assets/
 # Docker
 /audio/
 /cache/
+/data/
 /es/
 /redis/
 
