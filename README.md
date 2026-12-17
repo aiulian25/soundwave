@@ -50,7 +50,7 @@
 - **Shuffle** - Smart shuffle and regular shuffle modes
 - **Channel Subscriptions** - Subscribe to YouTube channels and automatically download new audio
 - **Playlists** - Create custom playlists or sync YouTube playlists
-- **Force Recheck** - Per-playlist force recheck to verify and re-download missing files
+- **Force Recheck** - Verify missing files in a playlist and repair playable tracks left without a file by a restore. Ignored restore entries and private or deleted videos stay untouched.
 - **Smart Playlists** - Dynamic auto-updating playlists based on rules (Most Played, Recently Added, Genre filters, and more)
 - **Ratings** - Give a track one to five stars from its menu or from the player's details; smart playlists can use them ("rating is at least 4")
 - **Multi-Language UI** - Full English and Romanian translations across all pages
@@ -109,6 +109,8 @@
 - **Containerization**: Docker
 
 ## Prerequisites
+
+**New SoundWave Docker releases support Linux AMD64 (x86-64) only.** This requirement applies to the server running the published image. You can still listen from a phone, tablet or desktop browser.
 
 - **Docker** (version 20.10+) and **Docker Compose V2** (`docker compose`, not the old `docker-compose`)
 - **Python 3** on the host (for generating secrets in Step 3 — usually pre-installed)
@@ -217,6 +219,22 @@ Wait about a minute on first start — PostgreSQL needs time to initialize befor
 
 Settings > Backup exports one account's library definition and downloads the audio again, so it cannot bring back deleted or private videos, your own lyrics or your history. For a real backup of everything, use `scripts/backup-instance.sh`. [docs/BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md) covers what is included, restoring, upgrading and going back.
 
+Restore saves download jobs together with the library. If Settings reports a delay, the scheduler retries pending work every 15 minutes in batches of up to 50. You can leave the page without importing again.
+
+For an older interrupted restore, replace `USERNAME` below with the destination username. Preview the count first. Applying the command queues tracks with an empty file path and no matching job for the scheduler. It skips known private and deleted titles, ignored tracks and existing files. Older entries do not record why a job is missing, so review the account before applying. Omitting `--owner` checks all accounts.
+
+```bash
+docker exec soundwave python manage.py reconcile_restore_downloads --owner USERNAME
+docker exec soundwave python manage.py reconcile_restore_downloads --owner USERNAME --apply
+```
+
+If an older restore shows the wrong number of downloaded tracks, preview a recount and then apply it. This checks files on disk in batches of 100 playlists. It preserves YouTube scan totals and starts no downloads. Omit `--owner` to check every account.
+
+```bash
+docker exec soundwave python manage.py rebuild_playlist_counts --owner USERNAME
+docker exec soundwave python manage.py rebuild_playlist_counts --owner USERNAME --apply
+```
+
 ## Building Your Own Image
 
 Secrets, cookies and your library are runtime inputs, passed as environment variables and mounts, and never go into an image. `.dockerignore` keeps `.env` files, `cookies.txt`, the `audio`, `data` and `cache` folders, database dumps and backups out of the build context, including for a remote builder. `scripts/check-build-context.sh` proves it with harmless stand-in files and also fails if a source file is left out.
@@ -224,7 +242,7 @@ Secrets, cookies and your library are runtime inputs, passed as environment vari
 ## Health, Logs and Stopping
 
 - `GET /api/ping/` only says the web server answers, and Docker's health check uses it.
-- Whether everything is really working (database, Redis, the background worker and the scheduler) is a separate question: run `scripts/check-readiness.sh`, or as an admin call `GET /api/ready/`, which returns 503 and the details when something is wrong. It also shows how many tasks are queued and whether Redis is near its memory limit.
+- Run `scripts/check-readiness.sh` or, as an admin, call `GET /api/ready/` to check the database, Redis, the background workers, the scheduler and the email verification configuration. The endpoint returns 503 with details when a check fails. It also shows how many tasks are queued and whether Redis is near its memory limit.
 - The worker, the scheduler and the web server run together in one container. If any of them stops, the container restarts as a whole. Run one copy of it, because each copy brings its own scheduler.
 - All three log to `docker compose logs soundwave`, and Docker rotates those logs.
 - `docker compose stop` gives running tasks up to 60 seconds. A download cut off by that is picked up again after the next start.
@@ -288,16 +306,20 @@ Cookies expire, and YouTube can invalidate them at any time. When a failed downl
 | `SSL_REDIRECT` | Redirect HTTP→HTTPS (set behind an HTTPS proxy) | `False` |
 | `NUM_PROXIES` | Number of reverse proxies in front of the app, usually `1`. Unset, `X-Forwarded-For` is ignored and all clients behind a proxy share one address for login lockout and rate limiting | — (no proxy) |
 | `TOKEN_EXPIRY_HOURS` | API token lifetime in hours | `168` (7 days) |
-| `EMAIL_HOST` | SMTP host; enables verified email-address changes | — (off) |
+| `EMAIL_HOST` | SMTP host for email change confirmations | — (off) |
 | `EMAIL_PORT` | SMTP port | `587` |
 | `EMAIL_HOST_USER` / `EMAIL_HOST_PASSWORD` | SMTP credentials | — |
 | `EMAIL_USE_TLS` | Use STARTTLS for SMTP | `true` |
 | `DEFAULT_FROM_EMAIL` | From-address for confirmation emails | `SoundWave <no-reply@localhost>` |
-| `EMAIL_VERIFICATION_REQUIRED` | Force email-change verification even without SMTP | `false` |
+| `EMAIL_VERIFICATION_REQUIRED` | Require a confirmation link for email changes. Accepts `auto`, `true` or `false` | `auto` |
 | `TOTP_ENC_KEY` | Key for two-factor secrets; defaults to `DJANGO_SECRET_KEY` | — |
 | `LASTFM_API_KEY` | Last.fm API key for artist/track metadata | — |
 | `LASTFM_API_SECRET` | Last.fm API secret | — |
 | `FANART_API_KEY` | Fanart.tv API key for high-res artwork | — |
+
+Email changes always require the current password. With `EMAIL_VERIFICATION_REQUIRED` omitted, blank or set to `auto`, a configured `EMAIL_HOST` keeps the old address active until the new address is confirmed. Without a host, changes apply immediately. Explicit `false` keeps immediate changes even with SMTP configured.
+
+Setting `true` without `EMAIL_HOST` fails readiness. In production, email changes then return `email_send_failed` and leave the address unchanged. Readiness checks the configuration only. Verify delivery separately after configuring SMTP.
 
 ### Data Directories
 
@@ -336,8 +358,19 @@ Storage quotas count downloads and uploads from their stored sizes. Older downlo
 
 ```bash
 docker exec soundwave python manage.py reconcile_media_sizes          # dry run
-docker exec soundwave python manage.py reconcile_media_sizes --apply  # add --limit N to work in batches
+docker exec soundwave python manage.py reconcile_media_sizes --apply  # update stored sizes
 ```
+
+For a large library, preview one batch at a time. If the first batch prints `last_pk=812`, resume after that key.
+
+```bash
+docker exec soundwave python manage.py reconcile_media_sizes --limit 500
+docker exec soundwave python manage.py reconcile_media_sizes --limit 500 --start-after 812
+```
+
+Repeat the second command with the latest `last_pk` until it prints `last_pk=none`. The key advances even when every file in a batch is missing or already has the correct size. Missing files keep their stored sizes.
+
+To apply the corrections, start again without `--start-after` and add `--apply` to every batch. If interrupted, resume from the last completed batch of that pass.
 
 Deleting a track, playlist, channel or user removes the artwork kept for it. Images left behind by deletions made before that was so can be cleared once:
 
@@ -482,52 +515,63 @@ Smart Playlists automatically update based on rules you define:
 
 ## Development
 
-### Build From Source
+Choose one of the two paths below. Start in a clean Bash shell on Linux, without settings from another installation. Both paths use Node.js 22.12 or newer (`frontend/.node-version` pins the version used by CI) and npm. Run commands from the checkout root unless shown otherwise.
 
 ```bash
-# Clone the repository
 git clone https://github.com/aiulian25/soundwave.git
 cd soundwave
-
-# Build frontend (Node version: frontend/.node-version; npm refuses unsupported versions)
-cd frontend
-npm ci
-npm run build
-cd ..
-
-# Create data directories
-mkdir -p ./audio ./cache ./data
-sudo chown -R 1000:1000 ./audio ./cache ./data
-
-# Build and start
-docker compose build
-docker compose up -d
 ```
 
-### Backend Development
+### Build From Source with Docker Compose
+
+Install Python 3 and Docker with Compose V2 supporting `up --wait` and `--wait-timeout`. Run as your normal user with Docker access. Setup uses sudo for mount ownership if your user or group ID differs from 1000.
 
 ```bash
-cd backend
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-pip install -r requirements.txt
-python manage.py migrate
-python manage.py runserver
+./setup.sh
+curl -fsS http://localhost:8889/api/ping/
 ```
 
-`requirements.txt` is a generated lock: every package, indirect ones included, pinned to one version with hashes. To add or change a dependency, edit `requirements.in` and regenerate the lock with the command at the top of that file.
+On a new checkout, setup generates `DJANGO_SECRET_KEY`, `SW_PASSWORD`, `POSTGRES_PASSWORD` and `REDIS_PASSWORD` in a private `.env`. It prepares `audio`, `cache`, `data`, `backend/staticfiles` and an empty, writable `cookies.txt` for UID and GID 1000. Both credential files have mode 600. Before downloading, follow [YouTube Cookies](#youtube-cookies-required-for-downloads). If your user ID differs from 1000, use `sudo cp` to copy the export over the existing file.
 
-### Frontend Development
+Setup builds the mounted frontend with `npm ci` and `npm run build`, builds the image and waits for health checks. The container applies migrations and creates the initial account. Open the URL printed by setup (normally `http://localhost:8889`, mapped to container port 8888). Read `SW_USERNAME` and `SW_PASSWORD` privately from `.env` for the first login and choose a new password when prompted.
 
-Requires Node.js 22.12 or newer; `frontend/.node-version` is the exact version CI and the Docker image use.
+Use `docker compose restart soundwave` to restart. Rerun `./setup.sh` to rebuild. It preserves existing configuration and cookies. If you already have an `.env`, fill in any missing required values before starting. Do not replace credentials for an existing database.
+
+### Standalone development with Django and Vite
+
+Use Python 3.11 with venv support, FFmpeg, libsndfile and a dedicated local Redis server on `127.0.0.1:6379`. Redis must be running for login and throttling. Use an empty development instance, separate from any deployed service. SQLite stores the library. No Docker services are needed.
+
+Install dependencies and build the static assets once.
+
+```bash
+python3.11 -m venv venv
+source venv/bin/activate
+python -m pip install --require-hashes -r backend/requirements.txt
+(cd frontend && npm ci && npm run build)
+```
+
+In the backend terminal, load the environment each time you start. This creates a private key once and sets writable paths for SQLite, audio, export scratch space and `cookies.txt` under the ignored `data/standalone/` directory. Keep the key across restarts. If your local Redis requires authentication, also supply `REDIS_PASSWORD` in this shell.
+
+```bash
+source venv/bin/activate
+source scripts/dev-env.sh
+python backend/manage.py migrate --noinput
+python backend/manage.py createsuperuser  # first start only, choose your own credentials
+python backend/manage.py runserver 127.0.0.1:8000
+```
+
+In a second terminal, start Vite.
 
 ```bash
 cd frontend
-npm ci
 npm run dev
 ```
 
-The frontend will be available at `http://localhost:3000` with hot reload.
+Open `http://127.0.0.1:3000` and sign in with the account you created. Check `http://127.0.0.1:3000/api/ping/` through Vite. It forwards both `/api` and `/media` to `http://127.0.0.1:8000`. To use a different backend, set one target when starting Vite, for example `SW_PROXY_TARGET=http://127.0.0.1:8889 npm run dev` for the source Compose service.
+
+This starts the web application only. For scheduled jobs and downloads, use the Compose path with its two workers and scheduler. On a standalone restart, repeat the two terminal sequences, skipping `createsuperuser`.
+
+To change a Python dependency, edit `backend/requirements.in` and regenerate the hashed lock with the command at the top of that file.
 
 ## Project Structure
 
