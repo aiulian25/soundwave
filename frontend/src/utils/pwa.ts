@@ -14,8 +14,16 @@ export interface BeforeInstallPromptEvent extends Event {
 const WORKER_REPLY_TIMEOUT_MS = 1500;
 // A single large track can take minutes on a slow link; this bounds silence, not the whole fill.
 const PLAYLIST_FILL_SILENCE_TIMEOUT_MS = 5 * 60 * 1000;
-// Must match ACCOUNT_CACHE_NAME_PATTERN in public/service-worker.js.
-const ACCOUNT_CACHE_NAME_PATTERN = /^soundwave-(api|audio|stream|images)-/;
+// Same ownership rules as the standalone public/service-worker.js. The page
+// must also be able to clear its caches without an installed worker.
+const isShellCache = (name: string) => /^soundwave-v\d+$/.test(name);
+const isAccountCache = (name: string) => /^soundwave-(?:api|audio|stream|images)-v\d+$/.test(name);
+const isSoundWaveCache = (name: string) => isShellCache(name) || isAccountCache(name);
+
+// A previous worker can still control an updated page. Its account clear
+// matched this wider prefix, even for caches it did not own.
+const conflictsWithLegacyClear = (name: string) =>
+  /^soundwave-(?:api|audio|stream|images)-/.test(name) && !isAccountCache(name);
 
 class PWAManager {
   private deferredPrompt: BeforeInstallPromptEvent | null = null;
@@ -219,7 +227,7 @@ class PWAManager {
 
   /**
    * User-initiated "force update" (pull-to-refresh on Home). Activates any waiting
-   * worker, drops the stale app-shell + API caches so fresh assets load, then reloads.
+   * worker, drops the app shell, API responses and temporary streams, then reloads.
    * Offline AUDIO and IMAGE caches are intentionally preserved (don't wipe downloads).
    */
   async forceUpdate(): Promise<void> {
@@ -234,7 +242,7 @@ class PWAManager {
         const names = await caches.keys();
         await Promise.all(
           names
-            .filter((name) => !/audio|image/i.test(name))
+            .filter((name) => isSoundWaveCache(name) && !/^soundwave-(?:audio|images)-/.test(name))
             .map((name) => caches.delete(name))
         );
       }
@@ -249,12 +257,15 @@ class PWAManager {
    * Message the active worker if there is one. `getRegistration` rather than `ready`, which
    * never settles without a worker, and a bounded wait, because a worker may not reply.
    */
-  private async askWorker(message: { type: string; [detail: string]: unknown }): Promise<boolean> {
-    if (!('serviceWorker' in navigator)) return false;
+  private async askWorker(
+    message: { type: string; [detail: string]: unknown },
+    { allowMissing = false } = {},
+  ): Promise<boolean> {
+    if (!('serviceWorker' in navigator)) return allowMissing;
 
     const registration = await navigator.serviceWorker.getRegistration();
     const worker = registration?.active;
-    if (!worker) return false;
+    if (!worker) return allowMissing;
 
     return new Promise((resolve) => {
       const timer = setTimeout(() => resolve(false), WORKER_REPLY_TIMEOUT_MS);
@@ -269,16 +280,25 @@ class PWAManager {
 
   /**
    * The worker goes first: it must stop accepting in-flight fills before the final delete.
-   * Deleting from the page as well means the result does not depend on the worker at all.
+   * The page also deletes directly, even if the worker is absent or silent.
    */
-  private async deleteCaches(workerMessage: { type: string }, shouldDelete: (name: string) => boolean): Promise<boolean> {
+  private async deleteCaches(shouldDelete: (name: string) => boolean): Promise<boolean> {
     if (!('caches' in window)) return false;
 
     try {
-      await this.askWorker(workerMessage);
+      // Never send CLEAR_CACHE from the page: older workers erase the whole
+      // origin. Ask them to stop account writes, then clear shells here if
+      // requested. On a prefix collision use a message older workers ignore.
+      const collision = (await caches.keys()).some(conflictsWithLegacyClear);
+      const acknowledged = await this.askWorker(
+        { type: collision ? 'CLEAR_SOUNDWAVE_ACCOUNT_DATA' : 'CLEAR_ACCOUNT_DATA' },
+        { allowMissing: true },
+      );
       const cacheNames = await caches.keys();
       await Promise.all(cacheNames.filter(shouldDelete).map((name) => caches.delete(name)));
-      return true;
+      // A legacy worker that ignored the scoped message can repopulate private
+      // caches. Keep the owner recorded until a retry can confirm the clear.
+      return !collision || acknowledged;
     } catch (error) {
       console.error('Error clearing cache:', error);
       return false;
@@ -286,10 +306,10 @@ class PWAManager {
   }
 
   /**
-   * Clear all caches
+   * Clear all SoundWave caches
    */
   async clearCache(): Promise<boolean> {
-    return this.deleteCaches({ type: 'CLEAR_CACHE' }, () => true);
+    return this.deleteCaches(isSoundWaveCache);
   }
 
   /**
@@ -297,10 +317,7 @@ class PWAManager {
    * the app still starts offline. Rejects on failure so callers keep the data owner recorded.
    */
   async clearAccountCaches(): Promise<void> {
-    const cleared = await this.deleteCaches(
-      { type: 'CLEAR_ACCOUNT_DATA' },
-      (name) => ACCOUNT_CACHE_NAME_PATTERN.test(name),
-    );
+    const cleared = await this.deleteCaches(isAccountCache);
     if (!cleared && 'caches' in window) throw new Error('Could not clear account caches');
   }
 

@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { offlineStorage } from './offlineStorage';
+import { offlineAudioInventory, removeOfflinePlaylist, saveOfflinePlaylist } from './offlineLibrary';
+
+vi.mock('./offlineStorage', () => ({
+  offlineStorage: { getOfflinePlaylists: vi.fn(), savePlaylist: vi.fn(), removePlaylist: vi.fn() },
+}));
 
 // Runs the real worker script against fake caches and fetch, so the in-flight race can be
 // driven deterministically, which a browser test cannot do.
@@ -26,7 +32,10 @@ function fakeCaches(fetchImplementation: (...args: any[]) => Promise<any>) {
         if (responses.some((response) => !response.ok)) throw new TypeError('addAll failed');
         urls.forEach((url, index) => store.set(keyOf(url), responses[index]));
       },
-      match: async (key: any) => store.get(keyOf(key)),
+      match: async (key: any) => {
+        const value = store.get(keyOf(key));
+        return value instanceof Response ? value.clone() : value;
+      },
       delete: async (key: any) => store.delete(keyOf(key)),
       keys: async () => [...store.keys()].map((url) => ({ url })),
     };
@@ -64,10 +73,10 @@ function loadWorker(fetchImplementation: (...args: any[]) => Promise<any>) {
   );
 
   const background: Promise<unknown>[] = [];
-  const get = (path: string) => {
+  const get = (path: string, headers = new Headers()) => {
     let responded: Promise<unknown> | undefined;
     listeners.fetch({
-      request: { url: `${ORIGIN}${path}`, method: 'GET', headers: new Map(), destination: '', mode: 'cors' },
+      request: { url: `${ORIGIN}${path}`, method: 'GET', headers, destination: '', mode: 'cors' },
       respondWith: (promise: Promise<unknown>) => { responded = promise; },
       waitUntil: (work: Promise<unknown>) => { background.push(work); },
     });
@@ -226,6 +235,73 @@ describe('service worker account isolation', () => {
   });
 });
 
+describe('device downloads and explicit offline saves', () => {
+  const url = '/api/audio/X/download/';
+  const bytes = '0123456789';
+
+  it.each([url, '/api/v1/audio/X/download/'])('returns full and partial files without retaining %s', async (path) => {
+    const worker = loadWorker(async (request: Request) => request.headers.has('range')
+      ? new Response('234', { status: 206, headers: { 'Content-Range': 'bytes 2-4/10' } })
+      : new Response(bytes));
+    const partial = await worker.get(path, new Headers({ Range: 'bytes=2-4' })) as Response;
+    expect(partial.status).toBe(206);
+    expect(await partial.text()).toBe('234');
+    const full = await worker.get(path) as Response;
+    expect(full.status).toBe(200);
+    expect(await full.text()).toBe(bytes);
+    await settle();
+    expect([...worker.caches.stores.values()].flatMap(store => [...store.keys()])).toEqual([]);
+  });
+
+  it('refuses partial audio even for explicit saves', async () => {
+    const worker = loadWorker(async (path) => path === url
+      ? new Response('234', { status: 206, headers: { 'Content-Range': 'bytes 2-4/10' } })
+      : okResponse());
+    const single = await worker.message({ type: 'CACHE_AUDIO', url });
+    const playlist = await worker.message({ type: 'CACHE_PLAYLIST', playlistId: 'A', audioUrls: [url] });
+    expect(single).toHaveBeenCalledWith(expect.objectContaining({ success: false }));
+    expect(playlist).toHaveBeenLastCalledWith(expect.objectContaining({ success: false, cached: 0, failed: 1 }));
+    expect(worker.caches.stores.get(AUDIO_CACHE)?.size ?? 0).toBe(0);
+  });
+
+  it('counts a shared pin once, serves it offline and releases it only on the last removal', async () => {
+    const fetchMock = vi.fn(async (path) => {
+      if (typeof path !== 'string') throw new Error('offline');
+      return path === url ? new Response(bytes) : okResponse();
+    });
+    const worker = loadWorker(fetchMock);
+    const mixes = [1, 2].map(id => ({ id, playlist_id: `PL${id}`, items: [{ audio: { youtube_id: 'X' } }] }));
+    let saved: typeof mixes = [];
+    vi.stubGlobal('caches', worker.caches.api);
+    vi.mocked(offlineStorage.getOfflinePlaylists).mockImplementation(async () => saved);
+    vi.mocked(offlineStorage.savePlaylist).mockImplementation(async playlist => { saved.push(playlist); });
+    vi.mocked(offlineStorage.removePlaylist).mockImplementation(async id => {
+      saved = saved.filter(playlist => playlist.id !== id);
+    });
+    const remove = async (playlistId: string, audioUrls: string[]) => {
+      const reply = await worker.message({ type: 'REMOVE_PLAYLIST_CACHE', playlistId, audioUrls });
+      return reply.mock.calls[0][0].success;
+    };
+    try {
+      for (const mix of mixes) {
+        await worker.message({ type: 'CACHE_PLAYLIST', playlistId: mix.playlist_id, audioUrls: [url] });
+        expect((await saveOfflinePlaylist(mix)).downloaded_count).toBe(1);
+      }
+      expect(fetchMock.mock.calls.filter(([path]) => path === url)).toHaveLength(1);
+      expect(await offlineAudioInventory()).toMatchObject({ totalBytes: 10, unmatched: [] });
+      await removeOfflinePlaylist(mixes[0], remove);
+      expect(await offlineAudioInventory()).toMatchObject({ totalBytes: 10, unmatched: [] });
+      expect(await (await worker.get(url) as Response).text()).toBe(bytes);
+      await removeOfflinePlaylist(mixes[1], remove);
+      expect(await offlineAudioInventory()).toMatchObject({ totalBytes: 0, unmatched: [] });
+      expect((await worker.get(url) as Response).status).toBe(503);
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe('service worker offline playlists', () => {
   const X = '/api/audio/X/download/';
   const Y = '/api/audio/Y/download/';
@@ -343,6 +419,31 @@ describe('service worker offline playlists', () => {
     expect(lastReply(reply)).toEqual({ success: true });
     expect(worker.caches.stores.get(API_CACHE)!.size).toBe(0);
     expect([...worker.caches.stores.get(AUDIO_CACHE)!.keys()]).toEqual([`${ORIGIN}${Y}`]);
+  });
+
+  it('reports a partial failure only after the other deletions settle', async () => {
+    const worker = loadWorker(vi.fn(async () => okResponse()));
+    await worker.message(fill([X, Y]));
+    const deleting = deferred();
+    const open = worker.caches.api.open;
+    worker.caches.api.open = async (name: string) => {
+      const cache = await open(name);
+      if (name !== AUDIO_CACHE) return cache;
+      return { ...cache, delete: async (key: string) => {
+        if (key === X) throw new Error('Cannot delete X');
+        await deleting.promise;
+        return cache.delete(key);
+      } };
+    };
+
+    const finished = vi.fn();
+    const removal = worker.message({ type: 'REMOVE_PLAYLIST_CACHE', playlistId: 'A', audioUrls: [X, Y] });
+    removal.then(finished);
+    await settle();
+    expect(finished).not.toHaveBeenCalled();
+    deleting.release(undefined);
+    expect(lastReply(await removal)).toMatchObject({ success: false });
+    expect([...worker.caches.stores.get(AUDIO_CACHE)!.keys()]).toEqual([`${ORIGIN}${X}`]);
   });
 });
 

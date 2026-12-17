@@ -22,6 +22,7 @@ interface PWAContextType {
   isInstalled: boolean;
   isUpdateAvailable: boolean;
   cacheSize: { usage: number; quota: number } | null;
+  updateCacheSize: () => Promise<void>;
   showInstallPrompt: () => Promise<boolean>;
   updateApp: () => Promise<void>;
   clearCache: () => Promise<boolean>;
@@ -53,6 +54,11 @@ export const PWAProvider: React.FC<PWAProviderProps> = ({ children }) => {
   const [isUpdateAvailable, setIsUpdateAvailable] = useState(false);
   const [cacheSize, setCacheSize] = useState<{ usage: number; quota: number } | null>(null);
 
+  const updateCacheSize = async () => {
+    const size = await pwaManager.getCacheSize();
+    setCacheSize(size);
+  };
+
   useEffect(() => {
     // Register service worker
     pwaManager.registerServiceWorker();
@@ -74,10 +80,6 @@ export const PWAProvider: React.FC<PWAProviderProps> = ({ children }) => {
     pwaManager.on('updateAvailable', handleUpdate);
 
     // Get cache size
-    const updateCacheSize = async () => {
-      const size = await pwaManager.getCacheSize();
-      setCacheSize(size);
-    };
     updateCacheSize();
 
     // Check initial install state
@@ -126,10 +128,8 @@ export const PWAProvider: React.FC<PWAProviderProps> = ({ children }) => {
 
   const removePlaylistCache = async (playlistId: string, audioUrls: string[]) => {
     const result = await pwaManager.removePlaylistCache(playlistId, audioUrls);
-    if (result) {
-      const size = await pwaManager.getCacheSize();
-      setCacheSize(size);
-    }
+    // A failed removal may still have freed space for some of the tracks.
+    setCacheSize(await pwaManager.getCacheSize());
     return result;
   };
 
@@ -143,6 +143,7 @@ export const PWAProvider: React.FC<PWAProviderProps> = ({ children }) => {
     isInstalled,
     isUpdateAvailable,
     cacheSize,
+    updateCacheSize,
     showInstallPrompt,
     updateApp,
     clearCache,

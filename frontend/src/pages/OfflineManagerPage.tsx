@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   Box,
   Typography,
@@ -30,8 +30,8 @@ import {
   WarningAmber as WarningAmberIcon,
 } from '@mui/icons-material';
 import { usePWA } from '../context/PWAContext';
-import { offlineStorage } from '../utils/offlineStorage';
-import { removeOfflinePlaylist, verifiedOfflinePlaylists } from '../utils/offlineLibrary';
+import { offlineAudioInventory, removeOfflinePlaylist, removeUnmatchedDownload, verifiedOfflinePlaylists } from '../utils/offlineLibrary';
+import type { StoredDownload } from '../utils/audioCache';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -53,27 +53,65 @@ const FAILURE_NOTICE_MS = 6000;
 export default function OfflineManagerPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
-  const { isOnline, cacheSize, clearCache, removePlaylistCache } = usePWA();
+  const { isOnline, cacheSize, updateCacheSize, removePlaylistCache } = usePWA();
   const [cachedPlaylists, setCachedPlaylists] = useState<CachedPlaylist[]>([]);
+  const [audio, setAudio] = useState<{ totalBytes: number; unmatched: StoredDownload[] } | null>(null);
+  const [reviewing, setReviewing] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<StoredDownload | null>(null);
+  const [removingFile, setRemovingFile] = useState(false);
   const [loading, setLoading] = useState(true);
   const [failureNotice, setFailureNotice] = useState('');
   const [confirmDialog, setConfirmDialog] = useState<{ open: boolean; playlistId?: string; title?: string }>({
     open: false,
   });
-  const [clearAllDialog, setClearAllDialog] = useState(false);
+  const [clearAllDialog, setClearAllDialog] = useState<'closed' | 'confirm' | 'clearing' | 'failed'>('closed');
+  const clearing = clearAllDialog === 'clearing';
+  const clearFailed = clearAllDialog === 'failed';
+
+  const refreshInventory = useCallback(async () => {
+    const { playlists, totalBytes, unmatched } = await offlineAudioInventory();
+    setCachedPlaylists(playlists);
+    setAudio({ totalBytes, unmatched });
+    if (!unmatched.length) setReviewing(false);
+  }, []);
+
+  const loadCachedPlaylists = useCallback(async () => {
+    try {
+      await refreshInventory();
+    } catch (err) {
+      console.error('Failed to read stored audio:', err);
+      setAudio(null);
+      // A file with an unreadable body need not prevent playlist management.
+      try {
+        setCachedPlaylists(await verifiedOfflinePlaylists());
+      } catch (playlistError) {
+        console.error('Failed to load cached playlists:', playlistError);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [refreshInventory]);
 
   useEffect(() => {
     loadCachedPlaylists();
-  }, []);
+  }, [loadCachedPlaylists]);
 
-  const loadCachedPlaylists = async () => {
+  const handleRemoveFile = async () => {
+    if (!selectedFile) return;
+    setRemovingFile(true);
     try {
-      const playlists = await verifiedOfflinePlaylists();
-      setCachedPlaylists(playlists);
+      if (await removeUnmatchedDownload(selectedFile)) {
+        await updateCacheSize().catch(err => console.error('Failed to refresh storage estimate:', err));
+      } else {
+        setFailureNotice(t('offlineManager.review.inUse'));
+      }
     } catch (err) {
-      console.error('Failed to load cached playlists:', err);
+      console.error('Failed to remove stored audio:', err);
+      setFailureNotice(t('offlineManager.errors.removeOfflineDataFailed'));
     } finally {
-      setLoading(false);
+      await loadCachedPlaylists();
+      setRemovingFile(false);
+      setSelectedFile(null);
     }
   };
 
@@ -92,20 +130,19 @@ export default function OfflineManagerPage() {
   };
 
   const handleClearAll = async () => {
+    setClearAllDialog('clearing');
     try {
-      // Clear all caches
-      await clearCache();
-      
-      // Clear IndexedDB playlists
-      await offlineStorage.clearAllData();
-
-      // Reload list
-      await loadCachedPlaylists();
-
-      setClearAllDialog(false);
+      // Each removal must see the previous one commit to release shared audio on its last use.
+      for (const playlist of cachedPlaylists) {
+        await removeOfflinePlaylist(playlist, removePlaylistCache);
+      }
+      await refreshInventory();
+      setClearAllDialog('closed');
     } catch (err) {
-      console.error('Failed to clear all:', err);
-      setFailureNotice(t('offlineManager.errors.clearAllFailed'));
+      console.error('Failed to clear offline playlists:', err);
+      // Earlier playlists and some tracks of the failed playlist may already be gone.
+      await loadCachedPlaylists();
+      setClearAllDialog('failed');
     }
   };
 
@@ -192,6 +229,44 @@ export default function OfflineManagerPage() {
         </Card>
       )}
 
+      {audio ? (
+        <Card sx={{ mb: 3 }}>
+          <CardContent>
+            <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
+              {t('offlineManager.storage.audio', { size: formatBytes(audio.totalBytes) })}
+            </Typography>
+            {audio.unmatched.length > 0 && (
+              <>
+                <Button size="small" aria-expanded={reviewing} onClick={() => setReviewing(!reviewing)}>
+                  {reviewing ? t('common.close') : t('offlineManager.review.open', { total: audio.unmatched.length })}
+                </Button>
+                {reviewing && (
+                  <>
+                    <Typography variant="body2" color="text.secondary">{t('offlineManager.review.description')}</Typography>
+                    <List disablePadding>
+                      {audio.unmatched.map((file, index) => (
+                        <ListItem key={file.cacheName + file.request.url + index} disableGutters>
+                          <ListItemText
+                            sx={{ overflowWrap: 'anywhere' }}
+                            primary={file.filename || file.youtubeId}
+                            secondary={[file.filename && file.youtubeId, formatBytes(file.bytes)].filter(Boolean).join(' · ')}
+                          />
+                          <Button color="error" onClick={() => setSelectedFile(file)}>
+                            {t('offlineManager.actions.remove')}
+                          </Button>
+                        </ListItem>
+                      ))}
+                    </List>
+                  </>
+                )}
+              </>
+            )}
+          </CardContent>
+        </Card>
+      ) : (
+        <Alert severity="warning" sx={{ mb: 3 }}>{t('offlineManager.review.unavailable')}</Alert>
+      )}
+
       {/* Cached Playlists */}
       <Card>
         <CardContent>
@@ -207,7 +282,10 @@ export default function OfflineManagerPage() {
               <Button
                 size="small"
                 startIcon={<RefreshIcon />}
-                onClick={loadCachedPlaylists}
+                onClick={() => {
+                  setLoading(true);
+                  loadCachedPlaylists();
+                }}
               >
                 {t('offlineManager.actions.refresh')}
               </Button>
@@ -216,7 +294,7 @@ export default function OfflineManagerPage() {
                   size="small"
                   color="error"
                   startIcon={<DeleteIcon />}
-                  onClick={() => setClearAllDialog(true)}
+                  onClick={() => setClearAllDialog('confirm')}
                 >
                   {t('offlineManager.actions.clearAll')}
                 </Button>
@@ -317,6 +395,17 @@ export default function OfflineManagerPage() {
         </CardContent>
       </Card>
 
+      <Dialog open={!!selectedFile} onClose={removingFile ? undefined : () => setSelectedFile(null)}>
+        <DialogTitle>{t('offlineManager.review.confirm', { name: selectedFile?.filename || selectedFile?.youtubeId })}</DialogTitle>
+        <DialogContent>{t('offlineManager.review.effect')}</DialogContent>
+        <DialogActions>
+          <Button disabled={removingFile} onClick={() => setSelectedFile(null)}>{t('common.cancel')}</Button>
+          <Button color="error" variant="contained" disabled={removingFile} onClick={handleRemoveFile}>
+            {t('offlineManager.actions.remove')}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
       {/* Remove Confirmation Dialog */}
       <Dialog
         open={confirmDialog.open}
@@ -349,22 +438,22 @@ export default function OfflineManagerPage() {
       </Dialog>
 
       {/* Clear All Confirmation Dialog */}
-      <Dialog open={clearAllDialog} onClose={() => setClearAllDialog(false)}>
+      <Dialog open={clearAllDialog !== 'closed'} onClose={clearing ? undefined : () => setClearAllDialog('closed')}>
         <DialogTitle>{t('offlineManager.clearAllDialog.title')}</DialogTitle>
         <DialogContent>
           <Typography sx={{ mb: 2 }}>
             {t('offlineManager.clearAllDialog.description')}
           </Typography>
-          <Alert severity="warning">
-            {t('offlineManager.clearAllDialog.warning')}
+          <Alert severity={clearFailed ? 'error' : 'warning'}>
+            {clearFailed ? t('offlineManager.errors.clearAllFailed') : t('offlineManager.clearAllDialog.warning')}
           </Alert>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setClearAllDialog(false)}>
+          <Button disabled={clearing} onClick={() => setClearAllDialog('closed')}>
             {t('common.cancel')}
           </Button>
-          <Button color="error" variant="contained" onClick={handleClearAll}>
-            {t('offlineManager.actions.clearAll')}
+          <Button color="error" variant="contained" disabled={clearing} onClick={handleClearAll}>
+            {clearFailed ? t('offlineManager.actions.retry') : t('offlineManager.actions.clearAll')}
           </Button>
         </DialogActions>
       </Dialog>

@@ -15,6 +15,12 @@ const CASUAL_PATH = '/media/owner/track.m4a';
 const TEN_BYTES = '0123456789';
 const CONTENT_TYPE = 'audio/mp4';
 
+// Django's test_media_ranges.py runs the same requests against the online media view.
+const mediaRanges: Array<{
+  source: string;
+  cases: Array<{ range: string | null; status: number; body: string; contentRange: string | null }>;
+}> = JSON.parse(readFileSync(resolve(__dirname, '../../../backend/common/tests/fixtures/media_ranges.json'), 'utf8'));
+
 function loadWorker(body = TEN_BYTES, fetchImplementation = vi.fn()) {
   const stored = () => new Response(body, { status: 200, headers: { 'Content-Type': CONTENT_TYPE } });
   const stores = new Map<string, Map<string, Response>>([
@@ -75,60 +81,20 @@ function loadWorker(body = TEN_BYTES, fetchImplementation = vi.fn()) {
 const BOTH_CACHED_PATHS = [['pinned', PINNED_PATH], ['casual', CASUAL_PATH]];
 
 describe.each(BOTH_CACHED_PATHS)('byte ranges on the %s cache path', (_name, path) => {
-  it.each([
-    ['bytes=2-4', '234', 'bytes 2-4/10'],
-    ['bytes=-3', '789', 'bytes 7-9/10'],
-    ['bytes=5-', '56789', 'bytes 5-9/10'],
-    ['bytes=0-', TEN_BYTES, 'bytes 0-9/10'],
-    ['bytes=8-100', '89', 'bytes 8-9/10'],
-    ['bytes=-20', TEN_BYTES, 'bytes 0-9/10'],
-    ['bytes=9-9', '9', 'bytes 9-9/10'],
-    ['BYTES=2-4', '234', 'bytes 2-4/10'],
-  ])('%s gives the exact bytes', async (range, expectedBody, contentRange) => {
-    const response = await loadWorker().request(path, range);
+  for (const { source, cases } of mediaRanges) {
+    it.each(cases)(`$range on ${source.length} bytes gives $status`, async ({ range, status, body, contentRange }) => {
+      const response = await loadWorker(source).request(path, range ?? undefined);
 
-    expect(response.status).toBe(206);
-    expect(await response.text()).toBe(expectedBody);
-    expect(response.headers.get('content-range')).toBe(contentRange);
-    expect(response.headers.get('content-length')).toBe(String(expectedBody.length));
-    expect(response.headers.get('content-type')).toBe(CONTENT_TYPE);
-    expect(response.headers.get('accept-ranges')).toBe('bytes');
-  });
-
-  it.each(['bytes=20-', 'bytes=10-', 'bytes=-0', 'bytes=10-20'])('%s cannot be satisfied', async (range) => {
-    const response = await loadWorker().request(path, range);
-
-    expect(response.status).toBe(416);
-    expect(response.headers.get('content-range')).toBe('bytes */10');
-    expect(await response.text()).toBe('');
-  });
-
-  it.each(['bytes=abc', 'items=0-1', 'bytes=-', 'bytes=5-2', 'bytes=0-1,3-4', 'bytes', ''])(
-    '"%s" is ignored and the whole body returned',
-    async (range) => {
-      const response = await loadWorker().request(path, range);
-
-      expect(response.status).toBe(200);
-      expect(await response.text()).toBe(TEN_BYTES);
-      expect(response.headers.get('content-range')).toBeNull();
-      if (range) expect(response.headers.get('accept-ranges')).toBe('bytes');
-    },
-  );
-
-  it.each(['bytes=0-', 'bytes=-5'])('%s on an empty body cannot be satisfied', async (range) => {
-    const response = await loadWorker('').request(path, range);
-
-    expect(response.status).toBe(416);
-    expect(response.headers.get('content-range')).toBe('bytes */0');
-  });
-
-  it('a request without a range gets the whole body', async () => {
-    const response = await loadWorker().request(path);
-
-    expect(response.status).toBe(200);
-    expect(await response.text()).toBe(TEN_BYTES);
-    expect(response.headers.get('content-range')).toBeNull();
-  });
+      expect(response.status).toBe(status);
+      expect(await response.text()).toBe(body);
+      expect(response.headers.get('content-range')).toBe(contentRange);
+      if (range) {
+        expect(response.headers.get('accept-ranges')).toBe('bytes');
+        expect(response.headers.get('content-length')).toBe(String(body.length));
+      }
+      if (status !== 416) expect(response.headers.get('content-type')).toBe(CONTENT_TYPE);
+    });
+  }
 
   it('serves repeated ranges, because the stored response stays readable', async () => {
     const worker = loadWorker();

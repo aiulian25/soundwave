@@ -18,7 +18,7 @@ const debugLog = (...details) => {
 //                       next tracks. EVICTABLE oldest-first under these budgets:
 const AUDIO_STREAM_MAX_ENTRIES = 40;
 const AUDIO_STREAM_MAX_BYTES = 500 * 1024 * 1024; // 500 MB, mirrors the old IndexedDB cap
-const PINNED_AUDIO_RE = /\/api\/audio\/[^/]+\/download\/?$/;
+const PINNED_AUDIO_RE = /^\/api\/(?:v1\/)?audio\/[^/]+\/download\/?$/;
 
 // Artwork this server keeps for tracks, playlists and channels, plus the app's other images.
 // Oldest entries go first once the cache holds this many (a cover is roughly 10-40 KB).
@@ -26,12 +26,16 @@ const IMAGE_CACHE_MAX_ENTRIES = 1500;
 const ARTWORK_RE = /^\/api\/(v1\/)?(audio|playlist|channel)\/[^/]+\/artwork\/?$/;
 const ARTWORK_REFRESH_AFTER_MS = 24 * 60 * 60 * 1000;
 
-const SINGLE_BYTE_RANGE_RE = /^\s*bytes\s*=\s*(\d*)-(\d*)\s*$/i;
+const SINGLE_BYTE_RANGE_RE = /^[ \t]*bytes[ \t]*=[ \t]*(\d*)-(\d*)[ \t]*$/i;
 const UNSATISFIABLE_RANGE = Symbol('unsatisfiable range');
 
-// Caches holding one account's data. The app shell (CACHE_NAME) is public and stays.
-// Must match ACCOUNT_CACHE_NAME_PATTERN in src/utils/pwa.ts.
-const ACCOUNT_CACHE_NAME_PATTERN = /^soundwave-(api|audio|stream|images)-/;
+// Cache Storage is origin-wide. Only these versioned names belong to us, including
+// previous releases. Keep the classic worker and src/utils/pwa.ts in sync.
+const isShellCache = (name) => /^soundwave-v\d+$/.test(name);
+const isAccountCache = (name) => /^soundwave-(?:api|audio|stream|images)-v\d+$/.test(name);
+const isSoundWaveCache = (name) => isShellCache(name) || isAccountCache(name);
+const CURRENT_CACHES = new Set([CACHE_NAME, API_CACHE_NAME, AUDIO_CACHE_NAME, STREAM_CACHE_NAME, IMAGE_CACHE_NAME]);
+
 // The only API responses kept for offline use. Anything else (API keys, 2FA, passkeys,
 // admin lists) goes straight to the network and never reaches Cache Storage.
 const OFFLINE_API_RE = /^\/api\/(v1\/)?(audio\/|playlist\/|channel\/|stats\/|version\/|user\/account\/|user\/config\/)/;
@@ -59,11 +63,9 @@ async function putIfCurrent(generation, cacheName, key, response) {
   return true;
 }
 
-async function deleteAccountCaches() {
+async function deleteCaches(shouldDelete) {
   const cacheNames = await caches.keys();
-  await Promise.all(
-    cacheNames.filter((name) => ACCOUNT_CACHE_NAME_PATTERN.test(name)).map((name) => caches.delete(name))
-  );
+  await Promise.all(cacheNames.filter(shouldDelete).map((name) => caches.delete(name)));
 }
 
 // Older versions cached every API response, including sensitive ones, and these lists in a
@@ -126,25 +128,13 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   debugLog('[Service Worker] Activating...');
   event.waitUntil(
-    caches.keys().then((cacheNames) => {
-      return Promise.all(
-        cacheNames.map((cacheName) => {
-          if (
-            cacheName !== CACHE_NAME &&
-            cacheName !== API_CACHE_NAME &&
-            cacheName !== AUDIO_CACHE_NAME &&
-            cacheName !== STREAM_CACHE_NAME &&
-            cacheName !== IMAGE_CACHE_NAME
-          ) {
-            debugLog('[Service Worker] Deleting old cache:', cacheName);
-            return caches.delete(cacheName);
-          }
-        })
-      );
-    }).then(() => pruneCasualFromPinnedCache()).then(() => pruneNonOfflineApiEntries()).then(() => {
-      debugLog('[Service Worker] Activated');
-      return self.clients.claim(); // Take control immediately
-    })
+    deleteCaches((name) => isSoundWaveCache(name) && !CURRENT_CACHES.has(name))
+      .then(() => pruneCasualFromPinnedCache())
+      .then(() => pruneNonOfflineApiEntries())
+      .then(() => {
+        debugLog('[Service Worker] Activated');
+        return self.clients.claim(); // Take control immediately
+      })
   );
 });
 
@@ -187,9 +177,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Audio download API endpoints - Cache first (critical for offline playback)
-  // These are cached by "Make Available Offline" feature
-  if (url.pathname.match(/\/api\/audio\/[^/]+\/download\/?$/)) {
+  // Both download routes must bypass the general API response cache.
+  if (PINNED_AUDIO_RE.test(url.pathname)) {
     debugLog('[Service Worker] Audio download request:', url.pathname);
     event.respondWith(audioCacheFirstStrategy(request));
     return;
@@ -451,8 +440,8 @@ async function audioCacheFirstStrategy(request) {
   
   if (!cachedResponse) {
     // Try matching with trailing slash variation
-    const pathWithSlash = url.pathname.endsWith('/') ? url.pathname : url.pathname + '/';
-    const pathWithoutSlash = url.pathname.endsWith('/') ? url.pathname.slice(0, -1) : url.pathname;
+    const pathWithoutSlash = url.pathname.replace(/^\/api\/v1\//, '/api/').replace(/\/$/, '');
+    const pathWithSlash = pathWithoutSlash + '/';
     
     cachedResponse = await audioCache.match(pathWithSlash) || await audioCache.match(pathWithoutSlash);
   }
@@ -468,19 +457,17 @@ async function audioCacheFirstStrategy(request) {
     return cachedResponse;
   }
   
-  // No cache hit, try network
-  const generation = cacheGeneration;
+  // A device download shares this URL with offline playback. Only explicit
+  // CACHE_AUDIO and CACHE_PLAYLIST messages may retain a new copy.
   try {
-    const networkResponse = await fetch(request);
-    
-    if (networkResponse && networkResponse.status === 200) {
-      // Cache the response for future offline use
-      putIfCurrent(generation, AUDIO_CACHE_NAME, url.pathname, networkResponse.clone());
-      debugLog('[Service Worker] Cached new audio:', url.pathname);
-    }
-    
-    return networkResponse;
+    return await fetch(request);
   } catch (error) {
+    // Older workers kept versioned downloads in the API cache. Preserve the
+    // offline fallback until the user reviews those copies.
+    if (url.pathname.startsWith('/api/v1/')) {
+      const legacy = await caches.match(request, { cacheName: API_CACHE_NAME });
+      if (legacy) return rangeHeader ? handleRangeRequest(legacy, rangeHeader) : legacy;
+    }
     console.error('[Service Worker] Audio fetch failed (offline?):', url.pathname, error);
     
     // Return a proper error response instead of throwing
@@ -508,8 +495,14 @@ function resolveByteRange(rangeHeader, length) {
     return { start: Math.max(length - suffixLength, 0), end: length - 1 };
   }
 
+  if (last) {
+    // Compare the decimal strings before Number can round two large offsets
+    // to the same value and turn a reversed range into a 416.
+    const left = first.replace(/^0+/, '');
+    const right = last.replace(/^0+/, '');
+    if (right.length < left.length || (right.length === left.length && right < left)) return null;
+  }
   const start = Number(first);
-  if (last && Number(last) < start) return null;
   if (start >= length) return UNSATISFIABLE_RANGE;
   return { start, end: last ? Math.min(Number(last), length - 1) : length - 1 };
 }
@@ -528,7 +521,7 @@ async function handleRangeRequest(cachedResponse, rangeHeader) {
     return new Response(null, {
       status: 416,
       statusText: 'Range Not Satisfiable',
-      headers: { 'Content-Range': `bytes */${totalLength}`, 'Accept-Ranges': 'bytes' },
+      headers: { 'Content-Range': `bytes */${totalLength}`, 'Content-Length': '0', 'Accept-Ranges': 'bytes' },
     });
   }
 
@@ -620,23 +613,15 @@ self.addEventListener('message', (event) => {
     self.skipWaiting();
   }
   
-  if (event.data && event.data.type === 'CLEAR_ACCOUNT_DATA') {
+  // Older pages still send CLEAR_CACHE and CLEAR_ACCOUNT_DATA. The scoped
+  // alias lets a new page avoid triggering a previous worker's broader clear.
+  const type = event.data && event.data.type;
+  const clearAccount = type === 'CLEAR_ACCOUNT_DATA' || type === 'CLEAR_SOUNDWAVE_ACCOUNT_DATA';
+  if (clearAccount || type === 'CLEAR_CACHE') {
     cacheGeneration += 1;
+    const shouldDelete = clearAccount ? isAccountCache : isSoundWaveCache;
     event.waitUntil(
-      deleteAccountCaches().then(() => {
-        event.ports[0].postMessage({ success: true });
-      })
-    );
-  }
-
-  if (event.data && event.data.type === 'CLEAR_CACHE') {
-    cacheGeneration += 1;
-    event.waitUntil(
-      caches.keys().then((cacheNames) => {
-        return Promise.all(
-          cacheNames.map((cacheName) => caches.delete(cacheName))
-        );
-      }).then(() => {
+      deleteCaches(shouldDelete).then(() => {
         event.ports[0].postMessage({ success: true });
       })
     );
@@ -680,7 +665,7 @@ self.addEventListener('message', (event) => {
     const generation = cacheGeneration;
     event.waitUntil(
       fetch(url).then((response) => {
-        if (!response.ok) throw new Error(`Request failed with status ${response.status}`);
+        if (response.status !== 200) throw new Error(`Expected full audio, received status ${response.status}`);
         return putIfCurrent(generation, AUDIO_CACHE_NAME, url, response);
       }).then((success) => {
         event.ports[0].postMessage({ success });
@@ -774,7 +759,7 @@ self.addEventListener('message', (event) => {
               
               if (fill.canceled) break;
 
-              if (response.ok) {
+              if (response.status === 200) {
                 // Clone and cache the response
                 if (await putIfCurrent(generation, AUDIO_CACHE_NAME, url, response.clone())) {
                   results.audioFiles.push(url);
@@ -823,21 +808,16 @@ self.addEventListener('message', (event) => {
     const { playlistId, audioUrls } = event.data;
     cancelFill(playlistId);
     event.waitUntil(
-      Promise.all([
-        // Remove playlist metadata from cache, under the key CACHE_PLAYLIST stored it
-        caches.open(API_CACHE_NAME).then((cache) => {
-          return Promise.all([
-            cache.delete(`/api/playlist/${playlistId}/?include_items=true`),
-            cache.delete(`/api/playlist/${playlistId}/`),
-          ]);
-        }),
-        // The page sends only the audio no other saved playlist needs
-        caches.open(AUDIO_CACHE_NAME).then((cache) => {
-          return Promise.all(
-            audioUrls.map(url => cache.delete(url))
-          );
-        })
-      ]).then(() => {
+      Promise.all([caches.open(API_CACHE_NAME), caches.open(AUDIO_CACHE_NAME)]).then(async ([api, audio]) => {
+        // The page rechecks availability on failure. Let every deletion finish first.
+        // Already absent entries are fine on retry. Only rejected operations failed.
+        const results = await Promise.allSettled([
+          api.delete(`/api/playlist/${playlistId}/?include_items=true`),
+          api.delete(`/api/playlist/${playlistId}/`),
+          ...audioUrls.map(url => audio.delete(url)),
+        ]);
+        const failure = results.find(result => result.status === 'rejected');
+        if (failure) throw failure.reason;
         event.ports[0].postMessage({ success: true });
       }).catch((error) => {
         event.ports[0].postMessage({ success: false, error: error.message });

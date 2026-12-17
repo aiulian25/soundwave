@@ -4,7 +4,7 @@
  * downloads show up honestly and older saved playlists need no migration.
  */
 
-import { audioCache } from './audioCache';
+import { audioCache, type StoredDownload } from './audioCache';
 import { offlineStorage } from './offlineStorage';
 
 export const offlineAudioUrl = (youtubeId: string) => `/api/audio/${youtubeId}/download/`;
@@ -29,6 +29,39 @@ export async function verifiedOfflinePlaylists() {
     audioCache.pinnedTrackIds(),
   ]);
   return playlists.map((playlist) => withAvailability(playlist, pinnedTrackIds));
+}
+
+/** Count each stored file once, including copies with no playlist to manage them. */
+export async function offlineAudioInventory() {
+  const downloads = await audioCache.storedDownloads();
+  const playlists = await offlineStorage.getOfflinePlaylists();
+  const wanted = new Set(playlists.flatMap(trackIdsOf));
+  const pinned = new Set(downloads.filter(file => file.playlistPin).map(file => file.youtubeId));
+  return {
+    playlists: playlists.map(playlist => withAvailability(playlist, pinned)),
+    totalBytes: downloads.reduce((total, file) => total + file.bytes, 0),
+    unmatched: downloads.filter(file => !file.playlistPin || !wanted.has(file.youtubeId)),
+  };
+}
+
+// A fill writes tracks before committing its playlist. Let fills run together,
+// but keep a review in another tab from removing their tracks during that gap.
+const PLAYLIST_SAVE_LOCK = 'soundwave-offline-playlist-save';
+
+export async function withPlaylistSave<T>(save: () => Promise<T>): Promise<T> {
+  return navigator.locks ? navigator.locks.request(PLAYLIST_SAVE_LOCK, { mode: 'shared' }, save) : save();
+}
+
+export async function removeUnmatchedDownload(file: StoredDownload): Promise<boolean> {
+  const remove = async () => {
+    // An open review may predate a new or updated playlist.
+    const saved = await offlineStorage.getOfflinePlaylists();
+    if (file.playlistPin && saved.some(playlist => trackIdsOf(playlist).includes(file.youtubeId))) return false;
+    await audioCache.removeStoredDownload(file);
+    return true;
+  };
+  if (!navigator.locks) return remove();
+  return navigator.locks.request(PLAYLIST_SAVE_LOCK, { ifAvailable: true }, lock => lock ? remove() : false);
 }
 
 export async function verifiedOfflinePlaylist(playlistId: string) {

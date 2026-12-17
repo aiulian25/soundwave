@@ -12,6 +12,7 @@
  */
 
 import { Audio } from '../types';
+import { downloadFilename } from './exportFilename';
 import { getNetworkInfo, shouldPrefetch, getPrefetchCount, apiBackoffs } from './networkQuality';
 
 // Legacy IndexedDB database (audio blobs) — deleted on init; kept here only so we can
@@ -24,6 +25,16 @@ const SW_AUDIO_CACHE_NAME = 'soundwave-audio-v3'; // PINNED downloads
 const SW_STREAM_CACHE_NAME = 'soundwave-stream-v1'; // EVICTABLE casual + prefetched streams
 const SW_API_CACHE_NAME = 'soundwave-api-v3';
 const PINNED_TRACK_ID_RE = /\/api\/audio\/([^/]+)\/download\/?$/;
+const VERSIONED_DOWNLOAD_RE = /^\/api\/v1\/audio\/([^/]+)\/download\/?$/;
+
+export interface StoredDownload {
+  cacheName: typeof SW_AUDIO_CACHE_NAME | typeof SW_API_CACHE_NAME;
+  request: Request;
+  youtubeId: string;
+  filename?: string;
+  bytes: number;
+  playlistPin: boolean;
+}
 
 // Cache configuration (surfaced to the settings UI).
 const CACHE_CONFIG = {
@@ -128,14 +139,15 @@ class AudioCacheManager {
     if (this.prefetchingInProgress.has(youtubeId)) return;
     if (this.prefetchingInProgress.size >= CACHE_CONFIG.maxConcurrentPrefetch) return;
 
-    // Already durably available (pinned) — nothing to prefetch.
-    if (await this.isAvailableOffline(youtubeId)) return;
-
+    // Reserve before the first await so concurrent callers see both the ID and the occupied slot.
     this.prefetchingInProgress.add(youtubeId);
-    const networkInfo = getNetworkInfo();
-    console.log(`[AudioCache] Prefetching (${priority}, network: ${networkInfo.quality}): ${audio.title}`);
-
     try {
+      // Already durably available (pinned) — nothing to prefetch.
+      if (await this.isAvailableOffline(youtubeId)) return;
+
+      const networkInfo = getNetworkInfo();
+      console.log(`[AudioCache] Prefetching (${priority}, network: ${networkInfo.quality}): ${audio.title}`);
+
       // Resolve the exact URL the Player will stream: the direct /media/ URL when we know
       // the file_path, otherwise the /player/ API's stream_url.
       let streamUrl = this.buildDirectUrl(audio);
@@ -290,6 +302,41 @@ class AudioCacheManager {
     const keys = await cache.keys();
     const trackIds = keys.map((request) => request.url.match(PINNED_TRACK_ID_RE)?.[1]);
     return new Set(trackIds.filter((id): id is string => Boolean(id)));
+  }
+
+  /** Only Offline Manager needs sizes. Keep playback and playlist checks keys-only. */
+  async storedDownloads(): Promise<StoredDownload[]> {
+    if (!('caches' in window)) return [];
+
+    const downloads: StoredDownload[] = [];
+    // Older workers cached /api/v1/ files alongside API metadata. These extra
+    // copies don't satisfy a playlist's normal /api/audio/ playback URL.
+    for (const cacheName of [SW_AUDIO_CACHE_NAME, SW_API_CACHE_NAME] as const) {
+      const cache = await caches.open(cacheName);
+      for (const request of await cache.keys()) {
+        const { pathname } = new URL(request.url);
+        const pin = cacheName === SW_AUDIO_CACHE_NAME && pathname.match(PINNED_TRACK_ID_RE);
+        const youtubeId = (pin || pathname.match(VERSIONED_DOWNLOAD_RE))?.[1];
+        if (!youtubeId) continue;
+        const response = await cache.match(request);
+        if (!response) continue; // Evicted since keys().
+        const length = response.headers.get('content-length');
+        // Measure older entries with no usable length one at a time.
+        const bytes = length && /^\d+$/.test(length) && !response.headers.has('content-encoding')
+          ? Number(length) : (await response.blob()).size;
+        downloads.push({
+          cacheName, request, youtubeId, bytes, playlistPin: Boolean(pin),
+          filename: downloadFilename(response.headers.get('content-disposition') ?? undefined),
+        });
+      }
+    }
+    return downloads;
+  }
+
+  async removeStoredDownload(download: StoredDownload): Promise<void> {
+    const cache = await caches.open(download.cacheName);
+    // A legacy response can vary by request headers, even for the same URL.
+    await cache.delete(download.request);
   }
 
   async forgetLyricsResponse(youtubeId: string): Promise<void> {

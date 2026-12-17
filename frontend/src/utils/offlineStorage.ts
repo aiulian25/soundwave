@@ -17,6 +17,7 @@ const STORES = {
 
 export interface LyricsTimingDraft {
   youtube_id: string;
+  draft_id?: string; // Older drafts predate per-write IDs.
   base_revision: string;
   lines: { timeMs: number; text: string }[];
 }
@@ -291,8 +292,17 @@ class OfflineStorageManager {
     return this.get(STORES.LYRICS_TIMING_DRAFTS, youtubeId);
   }
 
-  async removeLyricsTimingDraft(youtubeId: string): Promise<void> {
-    await this.delete(STORES.LYRICS_TIMING_DRAFTS, youtubeId);
+  async removeLyricsTimingDraft(youtubeId: string, expectedDraftId?: string): Promise<void> {
+    if (expectedDraftId === undefined) return this.delete(STORES.LYRICS_TIMING_DRAFTS, youtubeId);
+
+    // A different tab can replace the draft while the server is replying.
+    // Compare and delete in one transaction so a write cannot slip between them.
+    await this.write(STORES.LYRICS_TIMING_DRAFTS, (store) => {
+      const request = store.get(youtubeId);
+      request.onsuccess = () => {
+        if (request.result?.draft_id === expectedDraftId) store.delete(youtubeId);
+      };
+    });
   }
 
   async saveListeningEvent(event: any): Promise<void> {
