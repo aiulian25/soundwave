@@ -41,6 +41,13 @@ const lyricsRecord = (syncedLyrics: string, revision: string, original = '') => 
 interface Stubs {
   current: ReturnType<typeof lyricsRecord>;
   saves: { synced_lyrics: string; base_revision: string }[];
+  timingReply?: Promise<void>;
+}
+
+function holdTimingReply(stubs: Stubs) {
+  let release!: () => void;
+  stubs.timingReply = new Promise<void>((resolve) => { release = resolve; });
+  return release;
 }
 
 async function openEditor(browser: Browser) {
@@ -48,9 +55,9 @@ async function openEditor(browser: Browser) {
   const page = await context.newPage();
   const stubs: Stubs = { current: lyricsRecord(SYNCED, REVISION), saves: [] };
 
-  await page.route((url) => url.pathname.startsWith('/media/'), (route) =>
+  await context.route((url) => url.pathname.startsWith('/media/'), (route) =>
     route.fulfill({ status: 200, contentType: 'audio/wav', body: silentWav(TRACK_SECONDS) }));
-  await page.route((url) => url.pathname.startsWith('/api/'), (route) => {
+  await context.route((url) => url.pathname.startsWith('/api/'), async (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown, status = 200) =>
       route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
@@ -62,6 +69,7 @@ async function openEditor(browser: Browser) {
       const body = route.request().postDataJSON();
       if (body.base_revision !== stubs.current.revision) return json({ error: 'changed', current: stubs.current }, 409);
       stubs.saves.push(body);
+      await stubs.timingReply;
       stubs.current = lyricsRecord(body.synced_lyrics, 'revision-saved', SYNCED);
       return json(stubs.current);
     }
@@ -96,6 +104,30 @@ const storedRecord = (page: Page, storeName: string) => page.evaluate(({ storeNa
   };
 }), { storeName, youtubeId: TRACK.youtube_id });
 const storedDraftStart = async (page: Page) => (await storedRecord(page, 'lyricsTimingDrafts'))?.lines[0].timeMs;
+
+function abortDraftWrites(page: Page) {
+  return page.evaluateHandle(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args);
+      // Even a successful request can be rolled back before the transaction commits.
+      if (this.name === 'lyricsTimingDrafts') request.addEventListener('success', () => this.transaction.abort());
+      return request;
+    };
+    return () => { IDBObjectStore.prototype.put = put; };
+  });
+}
+
+async function exportedLrc(page: Page) {
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Download revised LRC' }).click(),
+  ]);
+  const chunks: Buffer[] = [];
+  for await (const chunk of await download.createReadStream()) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks).toString();
+}
+
 const parsePosition = (shown: string) => {
   const [minutes, seconds] = shown.split(':');
   return Number(minutes) * 60 + Number(seconds);
@@ -161,19 +193,120 @@ test('a draft survives an offline reload and can be downloaded with the same tim
   await expect(page.getByText('You are offline')).toBeVisible();
   expect(stubs.saves).toEqual([]);
 
-  const [download] = await Promise.all([
-    page.waitForEvent('download'),
-    page.getByRole('button', { name: 'Download revised LRC' }).click(),
-  ]);
-  const chunks: Buffer[] = [];
-  for await (const chunk of await download.createReadStream()) chunks.push(chunk as Buffer);
-  expect(Buffer.concat(chunks).toString()).toBe('[00:10.100]First line\n[00:20.100]Second line\n[00:30.100]Third line');
+  expect(await exportedLrc(page)).toBe('[00:10.100]First line\n[00:20.100]Second line\n[00:30.100]Third line');
 
   await context.setOffline(false);
   await page.getByRole('button', { name: 'Save timing' }).click();
   await expect(page.getByTestId('lyrics-timing-editor')).toBeHidden();
   expect(stubs.saves).toHaveLength(1);
   expect(stubs.saves[0].synced_lyrics).toContain('[00:10.100]First line');
+  await context.close();
+});
+
+test('an aborted draft write allows export and offline retry without claiming success', async ({ browser }) => {
+  const { page, context, stubs } = await openEditor(browser);
+  const save = page.getByRole('button', { name: 'Save timing' });
+  const failure = page.getByText('Could not save this draft on this device');
+  await context.setOffline(true);
+  const restoreWrites = await abortDraftWrites(page);
+
+  await page.getByRole('button', { name: '1 s later', exact: true }).click();
+  await expect.soft(failure).toBeVisible();
+  await save.click();
+  await expect(save).toBeEnabled();
+  await expect(page.getByText('Your changes are kept on this device')).toBeHidden();
+  await expect(failure).toBeVisible();
+  expect(await storedDraftStart(page)).toBeUndefined();
+  expect(await exportedLrc(page)).toBe('[00:11.000]First line\n[00:21.000]Second line\n[00:31.000]Third line');
+
+  await restoreWrites.evaluate((restore) => restore());
+  await save.click();
+  await expect(page.getByText('You are offline')).toBeVisible();
+  await expect(failure).toBeHidden();
+  expect(await storedDraftStart(page)).toBe(11_000);
+  expect(stubs.saves).toEqual([]);
+  await context.setOffline(false);
+  await page.reload();
+  await showEditor(page);
+  await expect(page.getByText('Your unsaved draft was restored')).toBeVisible();
+  expect(await shownTimes(page)).toEqual(['0:11.000', '0:21.000', '0:31.000']);
+  await context.close();
+});
+
+test('a server failure only reports a local copy if the latest draft committed', async ({ browser }) => {
+  const { page, context } = await openEditor(browser);
+  const save = page.getByRole('button', { name: 'Save timing' });
+  const shift = page.getByRole('button', { name: '1 s later', exact: true });
+  const kept = page.getByText('Your changes are kept on this device');
+  let attempts = 0;
+  await page.route('**/lyrics/timing/', (route) => {
+    attempts++;
+    return route.fulfill({ status: 503, json: {} });
+  });
+  await shift.click();
+  await save.click();
+  await expect(kept).toBeVisible();
+  expect(await storedDraftStart(page)).toBe(11_000);
+
+  await abortDraftWrites(page);
+  await shift.click();
+  await save.click();
+  await expect(save).toBeEnabled();
+  expect(attempts).toBe(2);
+  await expect(kept).toBeHidden();
+  await expect(page.getByText('Could not save this draft on this device')).toBeVisible();
+  expect((await shownTimes(page))[0]).toBe('0:12.000');
+  expect(await storedDraftStart(page)).toBe(11_000);
+  await context.close();
+});
+
+test('a late save reply leaves a newer nudge open and restores its original revision', async ({ browser }) => {
+  const { page, context, stubs } = await openEditor(browser);
+  const save = page.getByRole('button', { name: 'Save timing' });
+  const release = holdTimingReply(stubs);
+  try {
+    await page.getByRole('button', { name: '1 s later', exact: true }).click();
+    await save.click();
+    await expect.poll(() => stubs.saves.length).toBe(1);
+    await page.getByRole('button', { name: 'Move this line 0.1 s later' }).first().click();
+    await expect.poll(() => storedDraftStart(page)).toBe(11_100);
+  } finally {
+    release();
+  }
+
+  await expect(save).toBeEnabled();
+  expect(stubs.saves[0].synced_lyrics).toContain('[00:11.000]First line');
+  expect(await storedDraftStart(page)).toBe(11_100);
+  expect((await storedRecord(page, 'lyricsTimingDrafts')).base_revision).toBe(REVISION);
+  await page.reload();
+  await showEditor(page);
+  await expect(page.getByText('Your unsaved draft was restored')).toBeVisible();
+  expect(await shownTimes(page)).toEqual(['0:11.100', '0:21.000', '0:31.000']);
+  await save.click();
+  await expect(page.getByTestId('lyrics-timing-conflict')).toBeVisible();
+  expect(stubs.saves).toHaveLength(1);
+  await context.close();
+});
+
+test('saving in one tab cannot delete a newer draft written in another', async ({ browser }) => {
+  const { page, context, stubs } = await openEditor(browser);
+  const release = holdTimingReply(stubs);
+  try {
+    await page.getByRole('button', { name: '1 s later', exact: true }).click();
+    await page.getByRole('button', { name: 'Save timing' }).click();
+    await expect.poll(() => stubs.saves.length).toBe(1);
+    const other = await context.newPage();
+    await other.goto('/library');
+    await showEditor(other);
+    await expect(other.getByText('Your unsaved draft was restored')).toBeVisible();
+    await other.getByRole('button', { name: '1 s later', exact: true }).click();
+    await expect.poll(() => storedDraftStart(page)).toBe(12_000);
+  } finally {
+    release();
+  }
+
+  await expect(page.getByTestId('lyrics-timing-editor')).toBeHidden();
+  expect(await storedDraftStart(page)).toBe(12_000);
   await context.close();
 });
 

@@ -226,13 +226,14 @@ test('a "made available offline" download is served to <audio> while offline', a
     return Boolean(await cache.match(url));
   }, [downloadUrl, SW_PINNED_AUDIO_CACHE] as const);
   const remove = async (title: string) => {
-    await page.locator('li', { hasText: title }).getByRole('button').last().click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Remove' }).click();
-    await expect(page.getByText(title)).toHaveCount(0);
+    const playlist = page.locator('li', { has: page.getByText(title, { exact: true }) });
+    await expect(playlist).toBeVisible({ timeout: 20_000 });
+    await playlist.getByRole('button', { name: 'Delete', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Remove', exact: true }).click();
+    await expect(playlist).toHaveCount(0);
   };
 
   await page.goto('/offline');
-  await expect(page.getByText('Saved A')).toBeVisible({ timeout: 20_000 });
   await remove('Saved A');
   expect(await stillPinned()).toBe(true);
 

@@ -16,7 +16,7 @@ interface SentRequest {
 }
 
 /** Answers the three "add" requests and records them; everything else reaches the server. */
-async function answerAddRequests(page: Page, status = 201, responseBody: unknown = [{ status: 'pending' }]) {
+async function answerAddRequests(page: Page, status = 201, responseBody: unknown = [{ status: 'pending', auto_start: true }]) {
   const sent: SentRequest[] = [];
   for (const path of ['/api/download/', '/api/playlist/', '/api/channel/']) {
     await page.route(`**${path}`, async (route) => {
@@ -61,9 +61,29 @@ test('a pasted video link is sent to the download queue', async ({ browser }) =>
   await expect(page.getByText('One track. It downloads to your library.')).toBeVisible();
   await page.getByTestId('add-music-submit').click();
 
-  await expect(page.getByTestId('add-music-outcome')).toContainText('Added.');
+  await expect(page.getByTestId('add-music-outcome')).toContainText('queued for download');
   await expect(page.getByTestId('add-music-dialog')).toBeHidden();
   expect(sent).toEqual([{ path: '/api/download/', body: { urls: [VIDEO_LINK], auto_start: true } }]);
+});
+
+test('a running download is reported without promising a new start', async ({ browser }) => {
+  const page = await signedInPage(browser);
+  await answerAddRequests(page, 201, [{ status: 'downloading', auto_start: true }]);
+
+  await openDialogWith(page, VIDEO_LINK);
+  await page.getByTestId('add-music-submit').click();
+  await expect(page.getByTestId('add-music-outcome')).toContainText('already downloading');
+});
+
+test('a still parked link is not reported as queued', async ({ browser }) => {
+  const page = await signedInPage(browser);
+  await answerAddRequests(page, 201, [{ status: 'pending', auto_start: false }]);
+
+  await openDialogWith(page, VIDEO_LINK);
+  await page.getByTestId('add-music-submit').click();
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByTestId('add-music-link')).toHaveValue(VIDEO_LINK);
+  await expect(page.getByTestId('add-music-outcome')).toBeHidden();
 });
 
 test('a track that is already downloaded is reported as such', async ({ browser }) => {
@@ -142,13 +162,23 @@ test('a link shared from another app opens the dialog with it filled in', async 
 
 test('an empty library says how to add the first track', async ({ browser }) => {
   const context = await browser.newContext({ storageState: signedIn });
-  const page = await context.newPage();
-  await page.route('**/api/audio/list/**', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: [], next: null }) }));
-  await page.goto('/library');
-
-  await expect(page.getByTestId('library-empty')).toContainText('Your library is empty');
-  await page.getByTestId('empty-add-music').click();
-
-  await expect(page.getByTestId('add-music-link')).toBeFocused();
+  try {
+    const listUrl = '**/api/audio/list/**';
+    const emptyLibrary = { data: [], next: null };
+    // The service worker can take over the list request during the first navigation.
+    await context.route(listUrl, route => route.fulfill({ json: emptyLibrary }));
+    const page = await context.newPage();
+    const [response] = await Promise.all([
+      page.waitForResponse(listUrl),
+      page.goto('/library'),
+    ]);
+    // A failed request can also render the empty state.
+    expect(response.status()).toBe(200);
+    expect(await response.json()).toEqual(emptyLibrary);
+    await expect(page.getByTestId('library-empty')).toContainText('Your library is empty');
+    await page.getByTestId('empty-add-music').click();
+    await expect(page.getByTestId('add-music-link')).toBeFocused();
+  } finally {
+    await context.close();
+  }
 });

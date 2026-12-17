@@ -1,4 +1,5 @@
-import { test, expect, Browser, Page, Locator } from '@playwright/test';
+import { test, expect, Browser, Page, Locator, type Route } from '@playwright/test';
+import { silentWav, track } from './audioFixture';
 import { login, E2E_TRACK_TITLE, E2E_TRACK_YOUTUBE_ID } from './helpers';
 
 // Stars are finer than a heart, and a smart playlist can follow them: "rated four or more".
@@ -12,13 +13,6 @@ const TOP_RATED_PRESET = 'Top Rated (4 stars and up)';
 const TRACK_ADDRESS = `/api/audio/${E2E_TRACK_YOUTUBE_ID}/`;
 const UNRATED = '0';
 const PLAYER_READY = { timeout: 20_000 };
-
-test.beforeAll(async ({ browser }) => {
-  const context = await browser.newContext();
-  await login(await context.newPage());
-  signedIn = await context.storageState();
-  await context.close();
-});
 
 /** A write to the real server from the signed-in page, the way the app sends one. */
 async function send(page: Page, method: string, path: string, body?: unknown): Promise<unknown> {
@@ -43,6 +37,12 @@ async function forgetRatingAndPlaylist(page: Page) {
 }
 
 async function open(browser: Browser, path: string): Promise<Page> {
+  if (!signedIn) {
+    const loginContext = await browser.newContext();
+    await login(await loginContext.newPage());
+    signedIn = await loginContext.storageState();
+    await loginContext.close();
+  }
   const context = await browser.newContext({ storageState: signedIn, viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   await page.addLocatorHandler(page.getByRole('dialog', { name: 'Continue Listening?' }), async (dialog) => {
@@ -169,4 +169,128 @@ test('the playing track can be rated from its details', async ({ browser }) => {
   await expect(stars(page)).toHaveAttribute('data-rating', '2');
 
   await close(page);
+});
+
+test.describe('player edits', () => {
+  test.use({ serviceWorkers: 'block' });
+
+  async function start(page: Page) {
+    const tracks = ['A', 'B', 'C'].map((id, i) => ({ ...track(i + 1, id, 120), rating: i, is_favorite: false }));
+    const edits: Route[] = [];
+    await page.addInitScript(() => Object.defineProperty(navigator, 'onLine', { value: true }));
+    await page.route('**/media/*.wav', route => route.fulfill({ contentType: 'audio/wav', body: silentWav(120) }));
+    await page.route('**/api/**', route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path === '/api/user/account/') return route.fulfill({ json: { id: 1, username: 'listener' } });
+      if (path === '/api/user/config/') return route.fulfill({ json: { extra_settings: {}, shuffle_enabled: false } });
+      if (path === '/api/audio/list/') return route.fulfill({ json: { data: tracks, next: null } });
+      if (path.endsWith('/lyrics/')) return route.fulfill({ json: { has_lyrics: false } });
+      if (/^\/api\/audio\/[ABC]\/$/.test(path)) {
+        if (request.method() === 'POST') {
+          edits.push(route);
+          return;
+        }
+        // Returning to a queued track must work without reloading the edited fields.
+        return route.fulfill({ json: { description: 'Details' } });
+      }
+      return route.fulfill({ json: { data: [] } });
+    });
+    await page.goto('/library');
+    await page.getByText(tracks[0].title, { exact: true }).first().click();
+    await expect(page.locator('audio')).toHaveJSProperty('paused', false, PLAYER_READY);
+    return async (index: number, body: object, status = 200) => {
+      await expect.poll(() => edits.length).toBeGreaterThan(index);
+      const edit = edits[index];
+      await edit.fulfill({ status, json: body });
+      await (await edit.request().response())!.finished();
+      return edit.request().postDataJSON();
+    };
+  }
+
+  async function details(page: Page) {
+    await page.getByTitle('Click to toggle lyrics').first().click();
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+    await expect(stars(page)).toBeVisible();
+  }
+
+  async function closeDetails(page: Page) {
+    await page.getByRole('button', { name: 'Lyrics', exact: true }).click();
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
+  }
+
+  async function favoriteMenu(page: Page) {
+    await page.getByRole('button', { name: 'Track options' }).click();
+    return page.getByRole('menuitem', { name: /Favorites$/ });
+  }
+
+  test('reverse replies after two skips update only the original queue entry', async ({ page }) => {
+    const reply = await start(page);
+    await details(page);
+    await star(page, 4).click();
+    await closeDetails(page);
+    await (await favoriteMenu(page)).click();
+    const next = page.getByTestId('player-next');
+    await next.click();
+    await expect(page.locator('audio')).toHaveAttribute('src', '/media/B.wav');
+    await next.click();
+    await expect(page.locator('audio')).toHaveAttribute('src', '/media/C.wav');
+    expect(await reply(1, { is_favorite: true })).toEqual({ action: 'toggle_favorite' });
+    expect(await reply(0, { rating: 4 })).toEqual({ action: 'set_rating', rating: 4 });
+    await page.getByRole('button', { name: /^Queue \(/ }).click();
+    await expect(page.locator('li[draggable="false"]')).toContainText('Track C');
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(next).toBeDisabled();
+    await expect(page.locator('audio')).toHaveAttribute('src', '/media/C.wav');
+    await expect(page.locator('audio')).toHaveJSProperty('paused', false);
+
+    const previous = page.getByRole('button', { name: 'Previous track' });
+    await previous.click();
+    await previous.click();
+    await expect(page.locator('audio')).toHaveAttribute('src', '/media/A.wav');
+    await expect(await favoriteMenu(page)).toHaveText('Remove from Favorites');
+    await page.keyboard.press('Escape');
+    await details(page);
+    await expect(stars(page)).toHaveAttribute('data-rating', '4');
+  });
+
+  test('confirmed edits stay paused until the listener selects the same track again', async ({ page }) => {
+    const reply = await start(page);
+    const toggle = page.getByTestId('player-playpause');
+    await toggle.click();
+    const audio = page.locator('audio');
+    await expect(audio).toHaveJSProperty('paused', true);
+    await details(page);
+    await star(page, 5).click();
+    await reply(0, { rating: 3 });
+    await expect(stars(page)).toHaveAttribute('data-rating', '3');
+    await closeDetails(page);
+    await expect(audio).toHaveJSProperty('paused', true);
+    await (await favoriteMenu(page)).click();
+    await reply(1, { is_favorite: true });
+    await expect(await favoriteMenu(page)).toHaveText('Remove from Favorites');
+    await page.keyboard.press('Escape');
+    await expect(toggle).toHaveAccessibleName('Play');
+    await expect(audio).toHaveJSProperty('paused', true);
+    await page.getByTestId('track-row').filter({ hasText: 'Track A' }).click();
+    await expect(audio).toHaveJSProperty('paused', false);
+  });
+
+  test('newer saves supersede stale successes and failures independently for each field', async ({ page }) => {
+    const reply = await start(page);
+    await (await favoriteMenu(page)).click();
+    await (await favoriteMenu(page)).click();
+    await details(page);
+    for (const n of [1, 2, 5]) await star(page, n).click();
+    await reply(4, { rating: 5 });
+    await reply(3, {}, 500);
+    await reply(2, { rating: 1 });
+    await reply(1, { is_favorite: false });
+    await reply(0, { is_favorite: true });
+    await closeDetails(page);
+    await expect(await favoriteMenu(page)).toHaveText('Add to Favorites');
+    await page.keyboard.press('Escape');
+    await details(page);
+    await expect(stars(page)).toHaveAttribute('data-rating', '5');
+  });
 });

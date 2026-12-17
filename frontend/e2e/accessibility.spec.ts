@@ -52,8 +52,17 @@ async function openLibrary(
       return original.apply(this, args);
     };
   }, { language: options.language ?? '', VISUALIZER_MIN_HEIGHT: 100 });
-  await page.route((url) => url.pathname.startsWith('/media/'), (route) =>
-    route.fulfill({ status: 200, contentType: 'audio/wav', body: silentWav(TRACK_SECONDS) }));
+  const wav = silentWav(TRACK_SECONDS);
+  await page.route((url) => url.pathname.startsWith('/media/'), (route) => {
+    // Chromium needs a byte range response for the keyboard seek checks.
+    const range = route.request().headers().range?.match(/^bytes=(\d+)-/);
+    if (!range) return route.fulfill({ contentType: 'audio/wav', body: wav });
+    const start = Number(range[1]);
+    return route.fulfill({
+      status: 206, contentType: 'audio/wav', body: wav.subarray(start),
+      headers: { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${wav.length - 1}/${wav.length}` },
+    });
+  });
   let config: Record<string, unknown> = { extra_settings: {}, playback_sync_enabled: false, visualizer_enabled: true };
   await page.route((url) => url.pathname.startsWith('/api/'), async (route) => {
     const url = new URL(route.request().url());
@@ -75,6 +84,7 @@ async function openLibrary(
 async function startFirstTrack(page: Page) {
   await page.getByText('First song').first().click();
   await expect(page.getByTestId('player-playpause')).toHaveAttribute('data-playing', 'true', { timeout: 20_000 });
+  await expect(page.locator('audio')).toHaveJSProperty('paused', false);
 }
 
 const canvasClears = (page: Page) => page.evaluate(() => (window as any).canvasClears as number);
@@ -120,28 +130,86 @@ test('the queue can be reordered from the keyboard, and focus stays with the tra
   await startFirstTrack(page);
   await page.locator('button:has(svg[data-testid="QueueMusicIcon"])').first().click();
 
-  const titles = () => page.locator('[class*="MuiListItem-root"]').allInnerTexts();
+  const upcoming = page.getByRole('listitem').filter({ has: page.getByRole('button', { name: /^Move down:/ }) });
   const moveDownSecond = page.getByRole('button', { name: 'Move down: Second song' });
   await expect(moveDownSecond).toBeVisible();
   await expect(page.getByRole('button', { name: 'Move up: Second song' })).toBeDisabled();
 
   await moveDownSecond.focus();
-  await page.keyboard.press('Enter');
+  await page.keyboard.press('Space');
 
-  await expect.poll(async () => {
-    const order = await titles();
-    return order.findIndex((text) => text.includes('Third song')) < order.findIndex((text) => text.includes('Second song'));
-  }).toBe(true);
+  await expect(upcoming).toContainText(['Third song', 'Second song']);
   // It reached the end, so its Move down is disabled and focus moves to its Move up.
   await expect(page.getByRole('button', { name: 'Move up: Second song' })).toBeFocused();
+  await expect(page.locator('audio')).toHaveJSProperty('paused', false);
 
   await page.keyboard.press('Enter');
 
-  await expect.poll(async () => {
-    const order = await titles();
-    return order.findIndex((text) => text.includes('Second song')) < order.findIndex((text) => text.includes('Third song'));
-  }).toBe(true);
-  await expect(page.getByRole('button', { name: 'Move down: Second song' })).toBeFocused();
+  await expect(upcoming).toContainText(['Second song', 'Third song']);
+  await expect(moveDownSecond).toBeFocused();
+  await expect(page.locator('audio')).toHaveJSProperty('paused', false);
+
+  await context.close();
+});
+
+test('the volume slider and sleep timer keep their keys during playback', async ({ browser }) => {
+  const { context, page } = await openLibrary(browser);
+  await startFirstTrack(page);
+  const audio = page.locator('audio');
+  await audio.evaluate(element => {
+    element.addEventListener('seeking', () => element.setAttribute('data-sought', 'yes'));
+  });
+
+  const volume = page.getByRole('slider', { name: 'Volume' });
+  await volume.focus();
+  await page.keyboard.press('Space');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('ArrowLeft');
+  await expect(volume).toHaveValue('79');
+  await page.keyboard.press('ArrowRight');
+  await expect(volume).toHaveValue('80');
+  await expect(volume).toBeFocused();
+  await expect(audio).toHaveJSProperty('paused', false);
+
+  const timer = page.getByRole('button', { name: 'Sleep timer', exact: true });
+  await timer.focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Sleep Timer' });
+  await expect(dialog).toBeVisible();
+  // MUI initially focuses the dialog container, before any button receives focus.
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Space');
+  await expect(audio).toHaveJSProperty('paused', false);
+  await dialog.getByRole('button', { name: 'Close' }).focus();
+  await page.keyboard.press('Space');
+  await expect(dialog).toBeHidden();
+  await expect(timer).toBeFocused();
+  await expect(audio).toHaveJSProperty('paused', false);
+  await expect(audio).not.toHaveAttribute('data-sought', 'yes');
+
+  await context.close();
+});
+
+test('page shortcuts pause, seek and resume without taking focus or repeating handled keys', async ({ browser }) => {
+  const { context, page } = await openLibrary(browser);
+  await startFirstTrack(page);
+  const audio = page.locator('audio');
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+  await expect(page.locator('body')).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(audio).toHaveJSProperty('paused', true);
+
+  const pausedAt = await position(page);
+  await page.evaluate(() => document.addEventListener('keydown', event => event.preventDefault(), { once: true }));
+  await page.keyboard.press('ArrowRight');
+  expect(await position(page)).toBeCloseTo(pausedAt);
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => position(page)).toBeCloseTo(pausedAt + 3);
+  await page.keyboard.press('ArrowLeft');
+  await expect.poll(() => position(page)).toBeCloseTo(pausedAt);
+  await page.keyboard.press('Space');
+  await expect(audio).toHaveJSProperty('paused', false);
+  await expect(page.locator('body')).toBeFocused();
 
   await context.close();
 });

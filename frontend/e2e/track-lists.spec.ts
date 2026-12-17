@@ -297,6 +297,157 @@ test('a track leaves a hand-made playlist without being deleted', async ({ brows
 // The player is loaded on first use, which on a freshly started server can take a few seconds.
 const PLAYER_READY = { timeout: 20_000 };
 
+test('history playback seeks across the whole favorite while the row keeps the time listened', async ({ browser }) => {
+  const { context, page } = await open(browser, DESKTOP, '/library', { remoteSession: null, foreignImageRequests: [] });
+  const audio = { ...track(2), duration: 300 };
+  const entry = {
+    id: 42, audio_id: audio.id, youtube_id: audio.youtube_id, title: audio.title, channel_name: audio.channel_name,
+    listened_at: new Date().toISOString(), duration_listened: 20, completed: false,
+    duration: audio.duration, is_favorite: audio.is_favorite,
+  };
+  await page.route('**/api/stats/history/**', route => route.fulfill({ json: { results: [entry], total_pages: 1 } }));
+  await page.route('**/api/stats/on-this-day/', route => route.fulfill({ json: {} }));
+  await page.route('**/api/audio/yt2/', route => {
+    if (route.request().method() !== 'POST') return route.fulfill({ json: audio });
+    expect(route.request().postDataJSON()).toEqual({ action: 'toggle_favorite' });
+    audio.is_favorite = !audio.is_favorite;
+    return route.fulfill({ json: { is_favorite: audio.is_favorite } });
+  });
+  await page.route('**/api/audio/yt2/player/', route => route.fulfill({ json: { stream_url: audio.media_url } }));
+  const wav = silentWav(audio.duration);
+  await page.route('**/media/2.wav', route => {
+    // Serve ranges so the browser can really seek into the five-minute file.
+    const range = route.request().headers().range?.match(/^bytes=(\d+)-/);
+    if (!range) return route.fulfill({ contentType: 'audio/wav', body: wav });
+    const start = Number(range[1]);
+    return route.fulfill({
+      status: 206, contentType: 'audio/wav', body: wav.subarray(start),
+      headers: { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${wav.length - 1}/${wav.length}` },
+    });
+  });
+  // The stub player API is reachable even on a loopback-only test runner.
+  await page.addInitScript(() => Object.defineProperty(navigator, 'onLine', { value: true }));
+  await page.goto('/history');
+  const row = page.locator('[data-history-page]').getByRole('listitem').filter({ hasText: audio.title });
+  await expect(row).toContainText('0:20');
+  await row.getByRole('button', { name: 'Play', exact: true }).click();
+  const element = page.locator('audio');
+  await expect(element).toHaveJSProperty('paused', false, PLAYER_READY);
+  await page.getByTestId('player-playpause').click();
+  await expect(element).toHaveJSProperty('paused', true);
+  await page.locator('.waveform-handle').locator('..').click();
+  await expect(element).toHaveJSProperty('seeking', false);
+  const midpoint = await element.evaluate((el: HTMLAudioElement) => el.currentTime);
+  expect.soft(midpoint).toBeCloseTo(150, 0);
+  const options = page.getByRole('button', { name: 'Track options' });
+  await options.click();
+  await page.getByRole('menuitem', { name: 'Remove from Favorites' }).click();
+  await options.click();
+  const add = page.getByRole('menuitem', { name: 'Add to Favorites' });
+  await expect(add).toBeVisible();
+  await page.keyboard.press('Escape');
+  // The original history response still says favorite. Replaying must keep the edit.
+  await row.click();
+  await expect(element).toHaveJSProperty('paused', false);
+  await options.click();
+  await expect(add).toBeVisible();
+  await context.close();
+});
+
+test('a related favorite saves once, updates both lists and the queue, and survives reload', async ({ browser }) => {
+  const { context, page } = await open(browser, DESKTOP, '/library', { remoteSession: null, foreignImageRequests: [] });
+  const related = track(3);
+  const writes: unknown[] = [];
+  await page.route('**/api/audio/yt2/recommendations/', route => route.fulfill({ json: { recommendations: [related] } }));
+  await page.route('**/api/audio/yt2/similar/', route => route.fulfill({ json: { similar_tracks: [related] } }));
+  await page.route('**/api/audio/yt3/', route => {
+    if (route.request().method() !== 'POST') return route.fulfill({ json: { description: 'Details' } });
+    writes.push(route.request().postDataJSON());
+    related.is_favorite = !related.is_favorite;
+    return route.fulfill({ json: { is_favorite: related.is_favorite } });
+  });
+  const element = page.locator('audio');
+  const openRelated = async () => {
+    await page.getByTestId('track-row').filter({ hasText: 'Song 2' }).click();
+    await expect(element).toHaveJSProperty('paused', false, PLAYER_READY);
+    await page.getByRole('button', { name: 'Related Tracks' }).click();
+  };
+  await openRelated();
+  await page.getByRole('button', { name: 'Remove from favorites', exact: true }).click();
+  await expect.poll(() => writes).toEqual([{ action: 'toggle_favorite' }]);
+  await page.getByText('More from Channel').click();
+  const add = page.getByRole('button', { name: 'Add to favorites', exact: true });
+  await expect(add).toHaveCount(2);
+  await expect(element).toHaveAttribute('src', '/media/2.wav');
+  await expect(element).toHaveJSProperty('paused', false);
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByTestId('player-next').click();
+  await expect(element).toHaveAttribute('src', '/media/3.wav');
+  await page.getByRole('button', { name: 'Track options' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Add to Favorites' })).toBeVisible();
+  await page.reload();
+  await openRelated();
+  await expect(add).toBeVisible();
+  await expect(element).toHaveAttribute('src', '/media/2.wav');
+  expect(writes).toEqual([{ action: 'toggle_favorite' }]);
+  await context.close();
+});
+
+test('the player uses the saved favorite state when another client changed it', async ({ browser }) => {
+  const { context, page } = await open(browser, DESKTOP, '/library', { remoteSession: null, foreignImageRequests: [] });
+  // The list still shows a favorite, but another client has already removed it.
+  let favorite = false;
+  await page.route('**/api/audio/yt2/', (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    expect(route.request().postDataJSON()).toEqual({ action: 'toggle_favorite' });
+    favorite = !favorite;
+    return route.fulfill({ json: { is_favorite: favorite } });
+  });
+
+  await page.getByTestId('track-row').filter({ hasText: 'Song 2' }).click();
+  await expect(page.getByTestId('player-playpause')).toBeVisible(PLAYER_READY);
+  const options = page.getByRole('button', { name: 'Track options' });
+  await options.click();
+  for (const expected of ['Remove from Favorites', 'Add to Favorites']) {
+    const saved = page.waitForResponse((response) =>
+      response.url().endsWith('/api/audio/yt2/') && response.request().method() === 'POST');
+    await page.getByRole('menuitem', { name: 'Remove from Favorites' }).click();
+    await (await saved).finished();
+    await options.click();
+    await expect(page.getByRole('menuitem', { name: expected })).toBeVisible();
+  }
+  await context.close();
+});
+
+test('a late favorite response leaves the next track playing with its own favorite state', async ({ browser }) => {
+  const { context, page } = await open(browser, DESKTOP, '/library', { remoteSession: null, foreignImageRequests: [] });
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/audio/yt2/', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    await held;
+    return route.fulfill({ json: { is_favorite: false } });
+  });
+
+  await page.getByTestId('track-row').filter({ hasText: 'Song 2' }).click();
+  await expect(page.getByTestId('player-playpause')).toBeVisible(PLAYER_READY);
+  const options = page.getByRole('button', { name: 'Track options' });
+  await options.click();
+  const pending = page.waitForRequest((request) => request.url().endsWith('/api/audio/yt2/') && request.method() === 'POST');
+  await page.getByRole('menuitem', { name: 'Remove from Favorites' }).click();
+  const request = await pending;
+  const next = page.getByTestId('track-row').filter({ hasText: 'Song 3' });
+  await next.click();
+  await expect(next.getByRole('img', { name: 'Now playing' })).toBeVisible();
+  release();
+  await (await request.response())?.finished();
+  await options.click();
+  await expect(page.getByRole('menuitem', { name: 'Remove from Favorites' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(next.getByRole('img', { name: 'Now playing' })).toBeVisible();
+  await context.close();
+});
+
 /** Makes these tracks' files fail to load, as a deleted file or a lost connection would. */
 async function breakMedia(page: Page, trackIds: number[]) {
   const brokenPaths = trackIds.map((id) => `/media/${id}.wav`);

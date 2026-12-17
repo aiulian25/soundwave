@@ -1,8 +1,8 @@
+import { readFile } from 'node:fs/promises';
 import { test, expect, Page } from '@playwright/test';
 
-// The API is stubbed and workers are blocked, so this needs no real login (logins are rate
-// limited across the suite), yet IndexedDB and Cache Storage are the browser's real ones.
-// Removing a playlist needs a live worker and is covered in offline.spec.ts.
+// Stub the API at context level so requests from the worker also use fixtures.
+// IndexedDB and Cache Storage are the browser's real ones.
 const STUB_ACCOUNT = { id: 1, username: 'stub', email: 'stub@example.test', password_change_required: false };
 const AUDIO_CACHE = 'soundwave-audio-v3';
 const API_CACHE = 'soundwave-api-v3';
@@ -30,12 +30,13 @@ const lyricsResponse = (words: string) => ({
 });
 
 async function stubApi(page: Page) {
-  await page.route((url) => url.pathname.startsWith('/api/'), async (route) => {
+  await page.context().route((url) => url.pathname.startsWith('/api/'), async (route) => {
     const url = new URL(route.request().url());
     const method = route.request().method();
     const json = (body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
     if (url.pathname === '/api/user/account/') return json(STUB_ACCOUNT);
+    if (url.pathname === '/api/stats/record/') return json({}, 503); // Keep unsent plays pending.
     if (url.pathname === '/api/user/config/') return json({ extra_settings: {} });
     if (url.pathname === '/api/audio/list/') return json({ data: [TRACK], next: null });
     if (url.pathname.endsWith('/lyrics/fetch/')) return json(lyricsResponse('new words'));
@@ -50,10 +51,18 @@ async function stubApi(page: Page) {
   });
 }
 
-function savePlaylistsAndPin(page: Page, playlists: unknown[], pinnedTrackIds: string[]) {
-  return page.evaluate(async ([saved, pinned, cacheName]) => {
-    const cache = await caches.open(cacheName as string);
-    for (const id of pinned as string[]) {
+const pendingWork = {
+  draft: { youtube_id: 'Y', base_revision: 'original', lines: [{ timeMs: 250, text: 'Unsent edit' }] },
+  play: {
+    event_id: 'df1b60f8-75d3-4f99-b5d0-b26a2509c455', occurred_at: '2026-01-01T00:00:00Z',
+    owner: String(STUB_ACCOUNT.id), youtube_id: 'Y', duration_listened: 45, completed: false,
+  },
+};
+
+function savePlaylistsAndPin(page: Page, playlists: unknown[], pinnedTrackIds: string[], pending?: typeof pendingWork) {
+  return page.evaluate(async ({ saved, pinned, cacheName, pending }) => {
+    const cache = await caches.open(cacheName);
+    for (const id of pinned) {
       await cache.put(`/api/audio/${id}/download/`, new Response('audio'));
     }
     const db: IDBDatabase = await new Promise((resolve, reject) => {
@@ -61,11 +70,19 @@ function savePlaylistsAndPin(page: Page, playlists: unknown[], pinnedTrackIds: s
       opening.onsuccess = () => resolve(opening.result);
       opening.onerror = () => reject(opening.error);
     });
-    const tx = db.transaction('playlists', 'readwrite');
-    (saved as unknown[]).forEach((playlist) => tx.objectStore('playlists').put(playlist));
-    await new Promise((resolve) => { tx.oncomplete = resolve; });
+    const stores = pending ? ['playlists', 'lyricsTimingDrafts', 'listeningOutbox'] : ['playlists'];
+    const tx = db.transaction(stores, 'readwrite');
+    saved.forEach((playlist) => tx.objectStore('playlists').put(playlist));
+    if (pending) {
+      tx.objectStore('lyricsTimingDrafts').put(pending.draft);
+      tx.objectStore('listeningOutbox').put(pending.play);
+    }
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
     db.close();
-  }, [playlists, pinnedTrackIds, AUDIO_CACHE] as const);
+  }, { saved: playlists, pinned: pinnedTrackIds, cacheName: AUDIO_CACHE, pending });
 }
 
 const storedLyrics = (page: Page, youtubeId: string) => page.evaluate(async (id) => {
@@ -81,6 +98,218 @@ const storedLyrics = (page: Page, youtubeId: string) => page.evaluate(async (id)
   db.close();
   return row?.plain_lyrics ?? null;
 }, youtubeId);
+
+const preserved = { drafts: [pendingWork.draft], plays: [pendingWork.play] };
+
+async function prepareCleanup(page: Page) {
+  await stubApi(page);
+  await page.goto('/offline');
+  await expect(page.getByText('Offline Storage')).toBeVisible();
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+  const playlist = (id: number, title: string, tracks: string[]) => ({
+    id, title, playlist_id: `PL${id}`, items: tracks.map(partialItem), offline: true, lastSync: Date.now(),
+  });
+  await savePlaylistsAndPin(page, [
+    playlist(1, 'First mix', ['X', 'Y']),
+    playlist(2, 'Second mix', ['Y', 'Z']),
+    playlist(3, 'Last mix', ['W']),
+  ], ['X', 'Y', 'Z', 'W', 'unrelated'], pendingWork);
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(page.getByText('First mix')).toBeVisible();
+}
+
+const cleanupState = (page: Page) => page.evaluate(async (cacheName) => {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const opening = indexedDB.open('soundwave-offline');
+    opening.onsuccess = () => resolve(opening.result);
+    opening.onerror = () => reject(opening.error);
+  });
+  const tx = db.transaction(['playlists', 'lyricsTimingDrafts', 'listeningOutbox']);
+  const playlists = tx.objectStore('playlists').getAllKeys();
+  const drafts = tx.objectStore('lyricsTimingDrafts').getAll();
+  const plays = tx.objectStore('listeningOutbox').getAll();
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+  db.close();
+  const keys = await (await caches.open(cacheName)).keys();
+  const pins = keys.map((key) => new URL(key.url).pathname.split('/')[3]).sort();
+  return { playlists: playlists.result, drafts: drafts.result, plays: plays.result, pins };
+}, AUDIO_CACHE);
+
+test('Download to device delivers the file and only Make Available Offline keeps audio', async ({ page }) => {
+  await stubApi(page);
+  const audio = Buffer.from('0123456789');
+  await page.context().route('**/api/audio/*/download/', route =>
+    route.fulfill({ contentType: 'audio/mpeg', body: audio }));
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'onLine', { get: () => true });
+  });
+  await page.goto(`/playlists/${PARTIAL_PLAYLIST_ID}`);
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+  const [download] = await Promise.all([
+    page.waitForEvent('download', { timeout: 15_000 }),
+    page.getByRole('button', { name: 'Download to device' }).first().click(),
+  ]);
+  expect(await download.failure()).toBeNull();
+  expect(await readFile(await download.path())).toEqual(audio);
+  expect(await cleanupState(page)).toMatchObject({ playlists: [], pins: [] });
+
+  await page.getByRole('button', { name: 'Make Available Offline' }).click();
+  await expect(page.getByText('2 tracks cached and available without internet')).toBeVisible();
+  expect(await cleanupState(page)).toMatchObject({ playlists: [PARTIAL_PLAYLIST.id], pins: ['X', 'Y'] });
+  await page.goto('/offline');
+  await expect(page.getByText('Saved audio · 20 Bytes')).toBeVisible();
+  await expect(page.getByRole('button', { name: /Review files outside playlists/ })).toHaveCount(0);
+});
+
+test('review keeps old downloads by default and removes only the confirmed file', async ({ page }) => {
+  await prepareCleanup(page);
+  await page.evaluate(async (cacheName) => {
+    const cache = await caches.open(cacheName);
+    const request = new Request('/api/v1/audio/old/download/?source=device', { headers: { Accept: 'audio/mpeg' } });
+    await cache.put(request, new Response('old', {
+      headers: { Vary: 'Accept', 'Content-Length': '3', 'Content-Disposition': "attachment; filename*=utf-8''Caf%C3%A9.mp3" },
+    }));
+  }, API_CACHE);
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(page.getByText('Saved audio · 28 Bytes')).toBeVisible();
+  const review = page.getByRole('button', { name: 'Review files outside playlists (2)' });
+  await review.click();
+  const old = page.locator('li', { hasText: 'Café.mp3' });
+  await expect(old).toContainText('3 Bytes');
+  const unrelated = page.locator('li', { hasText: 'unrelated' });
+  await expect(unrelated).toContainText('5 Bytes');
+  const dialog = page.getByRole('dialog');
+  await unrelated.getByRole('button', { name: 'Remove' }).click();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toBeHidden();
+  expect((await cleanupState(page)).pins).toEqual(['W', 'X', 'Y', 'Z', 'unrelated']);
+
+  await unrelated.getByRole('button', { name: 'Remove' }).click();
+  await dialog.getByRole('button', { name: 'Remove' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText('Saved audio · 23 Bytes')).toBeVisible();
+  expect(await cleanupState(page)).toEqual({ ...preserved, playlists: [1, 2, 3], pins: ['W', 'X', 'Y', 'Z'] });
+  await old.getByRole('button', { name: 'Remove' }).click();
+  await dialog.getByRole('button', { name: 'Remove' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText('Saved audio · 20 Bytes')).toBeVisible();
+  await expect(page.getByRole('button', { name: /Review files outside playlists/ })).toHaveCount(0);
+});
+
+test('review protects a track during a save in another tab and rechecks ownership after it commits', async ({ page, context }) => {
+  await stubApi(page);
+  await page.goto('/offline');
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+  await savePlaylistsAndPin(page, [], ['X']);
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await page.getByRole('button', { name: 'Review files outside playlists (1)' }).click();
+  const removeX = async () => {
+    await page.getByRole('button', { name: 'Remove', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Remove' }).click();
+    await expect(page.getByRole('dialog')).toBeHidden();
+  };
+
+  // The worker reuses X, then waits for Y before the page can record the playlist.
+  const saving = await context.newPage();
+  await saving.addInitScript(() => Object.defineProperty(navigator, 'onLine', { get: () => true }));
+  let finishTrack!: () => void;
+  const pending = new Promise<void>(resolve => { finishTrack = resolve; });
+  const trackRequested = context.waitForEvent('request', request => request.url().endsWith('/api/audio/Y/download/'));
+  await context.route('**/api/audio/Y/download/', async route => {
+    await pending;
+    await route.fulfill({ contentType: 'audio/mpeg', body: 'audio' });
+  });
+  try {
+    await saving.goto(`/playlists/${PARTIAL_PLAYLIST_ID}`);
+    await saving.getByRole('button', { name: 'Make Available Offline' }).click();
+    await trackRequested;
+    await removeX();
+    await expect(page.getByText(/The file was kept/)).toBeVisible();
+    expect(await cleanupState(page)).toMatchObject({ playlists: [], pins: ['X'] });
+  } finally {
+    finishTrack();
+  }
+  await expect(saving.getByText('2 tracks cached and available without internet')).toBeVisible();
+  await removeX();
+  await expect(page.getByText(PARTIAL_PLAYLIST.title)).toBeVisible();
+  await expect(page.getByRole('button', { name: /Review files outside playlists/ })).toHaveCount(0);
+  expect(await cleanupState(page)).toMatchObject({ playlists: [PARTIAL_PLAYLIST.id], pins: ['X', 'Y'] });
+});
+
+test('playlist cleanup preserves pending work until the account changes', async ({ page }) => {
+  await prepareCleanup(page);
+  await expect(page.getByText('Saved audio · 25 Bytes')).toBeVisible();
+  const dialog = page.getByRole('dialog');
+  await page.locator('li', { hasText: 'First mix' }).getByRole('button', { name: 'Delete' }).click();
+  await dialog.getByRole('button', { name: 'Remove' }).click();
+  await expect(dialog).toBeHidden();
+  expect(await cleanupState(page)).toEqual({ ...preserved, playlists: [2, 3], pins: ['W', 'Y', 'Z', 'unrelated'] });
+  await expect(page.getByText('Saved audio · 20 Bytes')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Clear All', exact: true }).click();
+  await expect(dialog).toContainText('Your unsent lyric timing edits and plays will be kept.');
+  await dialog.getByRole('button', { name: 'Clear All' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText('No playlists cached for offline use')).toBeVisible();
+  await expect(page.getByText('Saved audio · 5 Bytes')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Review files outside playlists (1)' })).toBeVisible();
+  expect(await cleanupState(page)).toEqual({ ...preserved, playlists: [], pins: ['unrelated'] });
+
+  await page.context().route('**/api/user/account/', (route) => route.fulfill({ json: { ...STUB_ACCOUNT, id: 2 } }));
+  await page.reload();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('soundwave_data_owner'))).toBe('2');
+  expect(await cleanupState(page)).toEqual({ playlists: [], drafts: [], plays: [], pins: [] });
+});
+
+test('playlist cleanup stops on partial failure, shows real availability and can retry', async ({ page, context }) => {
+  await prepareCleanup(page);
+  // Fail one real deletion once. The other track on the second playlist can still be removed.
+  await context.serviceWorkers()[0].evaluate(() => {
+    const remove = Cache.prototype.delete;
+    Cache.prototype.delete = async function (key, options) {
+      if (key === '/api/audio/Y/download/') {
+        Cache.prototype.delete = remove;
+        throw new Error('Simulated cache write failure');
+      }
+      return remove.call(this, key, options);
+    };
+  });
+  const dialog = page.getByRole('dialog');
+  await page.getByRole('button', { name: 'Clear All', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Clear All' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('Try again');
+  await expect(page.getByText('First mix')).toHaveCount(0);
+  await expect(page.getByText('1 of 2 tracks playable offline')).toBeVisible();
+  expect(await cleanupState(page)).toEqual({ ...preserved, playlists: [2, 3], pins: ['W', 'Y', 'unrelated'] });
+
+  await dialog.getByRole('button', { name: 'Try again' }).click();
+  await expect(dialog).toBeHidden();
+  expect(await cleanupState(page)).toEqual({ ...preserved, playlists: [], pins: ['unrelated'] });
+});
+
+test.describe('playlist cleanup without a worker', () => {
+  test.use({ serviceWorkers: 'block' });
+
+  test('explains the scope in Romanian and lets the user cancel after a refusal', async ({ page }) => {
+    await stubApi(page);
+    await page.addInitScript(() => localStorage.setItem('soundwave_language', 'ro'));
+    await page.goto('/offline');
+    await expect(page.getByText('Stocare offline')).toBeVisible();
+    await savePlaylistsAndPin(page, [{ ...PARTIAL_PLAYLIST, offline: true, lastSync: Date.now() }], ['Y'], pendingWork);
+    await page.getByRole('button', { name: 'Actualizează', exact: true }).click();
+    await page.getByRole('button', { name: 'Șterge tot' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('Se păstrează modificările de sincronizare a versurilor și redările');
+    await dialog.getByRole('button', { name: 'Șterge tot' }).click();
+    await expect(dialog.getByRole('alert')).toContainText('Încearcă din nou');
+    await dialog.getByRole('button', { name: 'Anulează' }).click();
+    await expect(dialog).toBeHidden();
+    expect(await cleanupState(page)).toEqual({ ...preserved, playlists: [PARTIAL_PLAYLIST.id], pins: ['Y'] });
+  });
+});
 
 test('the offline page follows the bytes across reloads and eviction', async ({ browser }) => {
   const context = await browser.newContext({ serviceWorkers: 'block' });

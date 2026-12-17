@@ -31,16 +31,18 @@ const PLAYLIST = {
   items: [],
 };
 
-async function stubApi(page: Page) {
+async function stubApi(page: Page, getPlaylist: () => { items: unknown[] } = () => PLAYLIST) {
+  // This fixture serves the online API even when Chromium has only loopback access.
+  await page.addInitScript(() => Object.defineProperty(navigator, 'onLine', { value: true }));
   await page.route((url) => url.pathname.startsWith('/api/'), async (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
 
     if (url.pathname === '/api/user/account/') return json(STUB_ACCOUNT);
     if (url.pathname === '/api/user/config/') return json({ extra_settings: {} });
-    if (url.pathname === '/api/playlist/') return json({ data: [PLAYLIST], next: null });
-    if (url.pathname === `/api/playlist/${PLAYLIST_ID}/`) return json(PLAYLIST);
-    if (url.pathname === `/api/playlist/${PLAYLIST_ID}/items/`) return json({ data: PLAYLIST.items, next: null });
+    if (url.pathname === '/api/playlist/') return json({ data: [getPlaylist()], next: null });
+    if (url.pathname === `/api/playlist/${PLAYLIST_ID}/`) return json(getPlaylist());
+    if (url.pathname === `/api/playlist/${PLAYLIST_ID}/items/`) return json({ data: getPlaylist().items, next: null });
     return json({ data: [] });
   });
 }
@@ -72,5 +74,45 @@ test('the playlist card shows local tracks out of the remote total', async ({ br
 
   await expect(page.getByText('40/100')).toBeVisible();
 
+  await context.close();
+});
+
+test('Play All queues only the available tracks as a restored custom playlist fills in', async ({ browser }) => {
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  const page = await context.newPage();
+  const titles = ['Kept song', 'Re-fetched song'];
+  let downloaded = 0;
+  await stubApi(page, () => ({
+    ...PLAYLIST, playlist_type: 'custom', subscribed: false, remote_total: null, item_count: 2,
+    remote_unavailable_count: 0, pending: 0, failed: 0, local_available: downloaded,
+    downloaded_count: downloaded, progress_percent: downloaded * 50,
+    items: titles.map((title, position) => ({
+      id: position + 1, position, added_date: '',
+      audio: {
+        id: position + 1, youtube_id: `yt${position}`, title, channel_name: 'Channel', duration: 60,
+        file_path: position < downloaded ? `${position}.wav` : '',
+      },
+    })),
+  }));
+  // Keep media buffering so playback cannot advance while we inspect the real player queue.
+  await page.route('**/media/**', () => {});
+  await page.goto(`/playlists/${PLAYLIST_ID}`);
+  const playAll = page.getByRole('button', { name: 'Play All', exact: true });
+  const statValue = (label: string) => page.getByText(label, { exact: true }).locator('xpath=following-sibling::*[1]');
+  await expect(page.getByTestId('track-row')).toHaveCount(2);
+  await expect(statValue('Downloaded')).toHaveText('0');
+  await expect(playAll).toBeDisabled();
+
+  for (downloaded of [1, 2]) {
+    await page.reload();
+    await expect(statValue('Total Tracks')).toHaveText('2');
+    await expect(statValue('Downloaded')).toHaveText(String(downloaded));
+    await expect(page.getByText('Not Downloaded', { exact: true })).toHaveCount(2 - downloaded);
+    await expect(playAll).toBeEnabled();
+    await playAll.click();
+    await page.getByRole('button', { name: /^Queue \(/ }).click();
+    await expect(page.getByRole('listitem')).toContainText(titles.slice(0, downloaded));
+    await expect(page.getByRole('listitem')).toHaveCount(downloaded);
+  }
   await context.close();
 });
