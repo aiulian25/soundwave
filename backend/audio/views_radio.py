@@ -95,8 +95,14 @@ class RadioStartView(ApiBaseView):
             seed_title = "Auto-DJ"
             seed_artist = "Energy-sequenced session"
 
-        # Create or update radio session
-        session, created = RadioSession.objects.update_or_create(
+        # Install the actual opening pick and its counters in one write. A seed
+        # supplied for an artist or mix need not be the track that was selected.
+        if mode in ('track', 'sonic') and seed_youtube_id:
+            first_track = seed_audio
+        else:
+            first_track = self._get_first_track_for_mode(request.user, mode, seed_channel_id, curve)
+
+        session, _ = RadioSession.objects.update_or_create(
             user=request.user,
             defaults={
                 'mode': mode,
@@ -105,23 +111,15 @@ class RadioStartView(ApiBaseView):
                 'seed_title': seed_title,
                 'seed_artist': seed_artist,
                 'is_active': True,
-                'current_youtube_id': seed_youtube_id,
-                'played_youtube_ids': [seed_youtube_id] if seed_youtube_id else [],
+                'current_youtube_id': first_track.youtube_id if first_track else '',
+                'played_youtube_ids': [first_track.youtube_id] if first_track else [],
                 'skipped_youtube_ids': [],
+                'selection_count': 1 if first_track else 0,
+                'skip_count': 0,
                 'variety_level': variety_level,
                 'energy_curve': curve,
             }
         )
-        
-        # Get the first track (seed track or auto-selected)
-        if mode in ('track', 'sonic') and seed_youtube_id:
-            first_track = seed_audio
-        else:
-            first_track = self._get_first_track_for_mode(request.user, mode, seed_channel_id, curve)
-            if first_track:
-                session.current_youtube_id = first_track.youtube_id
-                session.played_youtube_ids = [first_track.youtube_id]
-                session.save()
         
         session_data = RadioSessionSerializer(session).data
 
@@ -172,17 +170,18 @@ class RadioStartView(ApiBaseView):
 
 class RadioStopView(ApiBaseView):
     """Stop the current radio session"""
-    
+
+    @transaction.atomic
     def post(self, request):
         try:
-            session = RadioSession.objects.get(user=request.user)
+            session = RadioSession.objects.select_for_update().get(user=request.user)
             session.is_active = False
-            session.save()
+            session.save(update_fields=['is_active', 'updated_at'])
             
             return Response({
                 'message': 'Radio stopped',
-                'tracks_played': len(session.played_youtube_ids),
-                'tracks_skipped': len(session.skipped_youtube_ids),
+                'tracks_played': session.selection_count,
+                'tracks_skipped': session.skip_count,
             })
         except RadioSession.DoesNotExist:
             return Response({
@@ -251,8 +250,8 @@ class RadioNextTrackView(ApiBaseView):
 
         return Response({
             'track': AudioSerializer(next_track).data,
-            'queue_position': len(session.played_youtube_ids),
-            'total_played': len(session.played_youtube_ids),
+            'queue_position': session.selection_count,
+            'total_played': session.selection_count,
             'radio_mode': session.mode,
             'seed_title': session.seed_title,
             'reason': reason,
@@ -365,7 +364,8 @@ class RadioNextTrackView(ApiBaseView):
         reasons = []
 
         curve = session.energy_curve or DEFAULT_CURVE
-        position = len(session.played_youtube_ids)
+        # The opening pick used position zero. Each prior pick advances the curve once.
+        position = session.selection_count
         progress = min(position / AUTODJ_SESSION_LENGTH, 1.0) if AUTODJ_SESSION_LENGTH else 1.0
         target = energy_target(curve, progress)
 
@@ -572,10 +572,12 @@ def _not_the_current_track():
 
 class RadioSkipView(ApiBaseView):
     """Report that a track was skipped"""
-    
+
+    @transaction.atomic
     def post(self, request):
         try:
-            session = RadioSession.objects.get(user=request.user, is_active=True)
+            # Check the current ID under the same lock as the history update.
+            session = RadioSession.objects.select_for_update().get(user=request.user, is_active=True)
         except RadioSession.DoesNotExist:
             return Response(
                 {'error': 'No active radio session'},
@@ -702,10 +704,11 @@ class RadioSettingsView(ApiBaseView):
                 'disliked_channels_count': 0,
             })
     
+    @transaction.atomic
     def post(self, request):
         """Update radio settings"""
         try:
-            session = RadioSession.objects.get(user=request.user)
+            session = RadioSession.objects.select_for_update().get(user=request.user)
         except RadioSession.DoesNotExist:
             return Response(
                 {'error': 'No radio session exists'},
@@ -719,13 +722,17 @@ class RadioSettingsView(ApiBaseView):
         max_history = request.data.get('max_history_size')
         if max_history is not None:
             session.max_history_size = max(10, min(200, int(max_history)))
+            session.played_youtube_ids = session.played_youtube_ids[-session.max_history_size:]
         
         # Option to reset learning
         if request.data.get('reset_learning'):
             session.liked_channels = []
             session.disliked_channels = []
         
-        session.save()
+        session.save(update_fields=[
+            'variety_level', 'max_history_size', 'played_youtube_ids',
+            'liked_channels', 'disliked_channels', 'updated_at',
+        ])
         
         return Response({
             'message': 'Settings updated',

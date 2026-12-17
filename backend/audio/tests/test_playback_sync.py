@@ -3,9 +3,14 @@
 Run: python manage.py test audio.tests.test_playback_sync --settings=config.settings_test
 """
 import random
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Event
+from unittest.mock import patch
 
-from django.test import TestCase
+from django.db import connection
+from django.db.models import QuerySet
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -15,13 +20,15 @@ from audio.serializers_playback_sync import MAX_QUEUE_IDS
 from user.models import Account, UserConfig
 
 SYNC_URL = '/api/playback-sync/'
+STATUS_URL = '/api/playback-sync/status/'
 QUEUE_URL = '/api/playback-sync/queue/'
 CONFIG_URL = '/api/user/config/'
 QUEUE_SIZE = 100
 
 
-class PlaybackSyncTestCase(TestCase):
+class PlaybackSyncFixtures:
     def setUp(self):
+        super().setUp()
         self.alice = Account.objects.create_user('alice_sync', 'alice_sync@test.local', 'Alicepw_2026!')
         self.bob = Account.objects.create_user('bob_sync', 'bob_sync@test.local', 'Bobpw_2026!')
         self.client = APIClient()
@@ -49,7 +56,7 @@ class PlaybackSyncTestCase(TestCase):
         return body
 
 
-class PreferenceTests(PlaybackSyncTestCase):
+class PreferenceTests(PlaybackSyncFixtures, TestCase):
     def test_defaults_to_enabled(self):
         self.assertIs(self.client.get(CONFIG_URL).json()['playback_sync_enabled'], True)
 
@@ -69,7 +76,7 @@ class PreferenceTests(PlaybackSyncTestCase):
         self.assertIs(other.get(CONFIG_URL).json()['playback_sync_enabled'], True)
 
 
-class WriteGateTests(PlaybackSyncTestCase):
+class WriteGateTests(PlaybackSyncFixtures, TestCase):
     def sync(self):
         return self.client.post(SYNC_URL, {'youtube_id': 'TRACK_000', 'position': 5}, format='json')
 
@@ -85,6 +92,23 @@ class WriteGateTests(PlaybackSyncTestCase):
         self.assertEqual(self.sync().status_code, 409)
         self.assertFalse(PlaybackSession.objects.filter(user=self.alice).exists())
 
+    def test_disabled_sync_keeps_the_saved_session_until_the_owner_clears_it(self):
+        track, = self.make_library(1)
+        self.save_session(['gone', track], 0)
+        UserConfig.objects.create(user=self.alice, playback_sync_enabled=False)
+
+        self.assertEqual(self.sync().status_code, 409)
+        self.assertEqual(self.client.get(SYNC_URL).status_code, 404)
+        self.assertEqual(self.client.get(STATUS_URL).json(), {'has_session': False})
+        self.assertEqual(self.restored()['ids'], [track])
+
+        other = APIClient()
+        other.force_authenticate(self.bob)
+        self.assertFalse(other.delete(SYNC_URL).json()['deleted'])
+        self.assertTrue(self.client.delete(SYNC_URL).json()['deleted'])
+        self.assertEqual(self.client.get(QUEUE_URL).status_code, 404)
+        self.assertFalse(self.client.delete(SYNC_URL).json()['deleted'])
+
     def test_the_queue_size_is_bounded(self):
         self.make_library(1)
         body = {'youtube_id': 'TRACK_000', 'position': 0, 'queue_youtube_ids': ['x'] * (MAX_QUEUE_IDS + 1)}
@@ -98,7 +122,67 @@ class WriteGateTests(PlaybackSyncTestCase):
         self.assertEqual((session.youtube_id, session.device_id), ('TRACK_001', 'laptop'))
 
 
-class QueueRestoreTests(PlaybackSyncTestCase):
+class ConcurrentSessionTests(PlaybackSyncFixtures, TransactionTestCase):
+    def check_stale_read(self, url):
+        first, second = self.make_library(2)
+        self.save_session(['gone'], 0)
+        fresh = {
+            'youtube_id': first, 'position': 27.5, 'device_id': 'phone',
+            'queue_youtube_ids': [first, 'gone', second, first], 'queue_index': 3,
+        }
+        missed, saved = Event(), Event()
+        exists = QuerySet.exists
+
+        def pause_on_miss(queryset):
+            result = exists(queryset)
+            if queryset.model is Audio and not result and not missed.is_set():
+                missed.set()
+                if not saved.wait(timeout=5):
+                    raise TimeoutError('Second device did not finish saving')
+            return result
+
+        def read():
+            reader = APIClient()
+            reader.force_authenticate(self.alice)
+            try:
+                with patch.object(QuerySet, 'exists', pause_on_miss):
+                    return reader.get(url)
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(read)
+            try:
+                self.assertTrue(missed.wait(timeout=5), 'GET did not observe the missing track')
+                written = self.client.post(SYNC_URL, fresh, format='json')
+                self.assertEqual(written.status_code, 200, written.content)
+                self.assertFalse(written.json()['created'])
+            finally:
+                saved.set()
+            stale = pending.result(timeout=5)
+
+        self.assertEqual(stale.status_code, 404 if url == SYNC_URL else 200)
+        if url == STATUS_URL:
+            self.assertEqual(stale.json(), {'has_session': False})
+        latest = self.client.get(SYNC_URL)
+        self.assertEqual(latest.status_code, 200, latest.content)
+        session = latest.json()['session']
+        self.assertEqual({key: session[key] for key in fresh}, fresh)
+        status = self.client.get(STATUS_URL).json()
+        self.assertTrue(status['has_session'])
+        self.assertEqual((status['youtube_id'], status['position']), (first, 27.5))
+        queue = self.restored()
+        self.assertEqual(queue['ids'], [first, second, first])
+        self.assertEqual((queue['index'], queue['missing']), (2, 1))
+
+    def test_session_read_preserves_a_newer_post(self):
+        self.check_stale_read(SYNC_URL)
+
+    def test_status_read_preserves_a_newer_post(self):
+        self.check_stale_read(STATUS_URL)
+
+
+class QueueRestoreTests(PlaybackSyncFixtures, TestCase):
     def test_a_shuffled_queue_of_100_returns_in_its_saved_order(self):
         library = self.make_library()
         shuffled = random.Random(7).sample(library, len(library))
@@ -155,7 +239,7 @@ class QueueRestoreTests(PlaybackSyncTestCase):
         self.assertEqual(other.get(QUEUE_URL).status_code, 404)
 
 
-class LiveSessionTests(PlaybackSyncTestCase):
+class LiveSessionTests(PlaybackSyncFixtures, TestCase):
     """Other devices show a session as playing only while its device keeps reporting."""
 
     def setUp(self):

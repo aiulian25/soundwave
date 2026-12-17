@@ -45,6 +45,9 @@ class RadioSession(models.Model):
     # Current state
     is_active = models.BooleanField(default=True)
     current_youtube_id = models.CharField(max_length=50, blank=True, help_text="Currently playing track")
+    # Picks include the opening track and replays. Feedback never advances Auto-DJ.
+    selection_count = models.PositiveBigIntegerField(default=0, db_default=0, editable=False)
+    skip_count = models.PositiveBigIntegerField(default=0, db_default=0, editable=False)
     
     # History tracking (to avoid repeats)
     played_youtube_ids = models.JSONField(default=list, help_text="List of recently played YouTube IDs")
@@ -79,23 +82,30 @@ class RadioSession(models.Model):
         with transaction.atomic():
             current = RadioSession.objects.select_for_update().get(pk=self.pk)
             current._record(youtube_id, was_skipped)
-            current.save(update_fields=['played_youtube_ids', 'skipped_youtube_ids', 'current_youtube_id', 'updated_at'])
+            current.save(update_fields=[
+                'played_youtube_ids', 'skipped_youtube_ids', 'current_youtube_id',
+                'selection_count', 'skip_count', 'updated_at',
+            ])
         self.played_youtube_ids = current.played_youtube_ids
         self.skipped_youtube_ids = current.skipped_youtube_ids
         self.current_youtube_id = current.current_youtube_id
+        self.selection_count = current.selection_count
+        self.skip_count = current.skip_count
+
+    @staticmethod
+    def _remember(history, youtube_id, limit):
+        """Keep one occurrence of each ID, ordered by its most recent use."""
+        recent = [item for item in history if item != youtube_id]
+        recent.append(youtube_id)
+        return recent[-limit:]
 
     def _record(self, youtube_id, was_skipped):
         if was_skipped:
-            if youtube_id not in self.skipped_youtube_ids:
-                self.skipped_youtube_ids.append(youtube_id)
-                if len(self.skipped_youtube_ids) > SKIP_HISTORY_SIZE:
-                    self.skipped_youtube_ids = self.skipped_youtube_ids[-SKIP_HISTORY_SIZE:]
+            self.skip_count += 1
+            self.skipped_youtube_ids = self._remember(self.skipped_youtube_ids, youtube_id, SKIP_HISTORY_SIZE)
         else:
-            if youtube_id not in self.played_youtube_ids:
-                self.played_youtube_ids.append(youtube_id)
-                # Trim history to max size
-                if len(self.played_youtube_ids) > self.max_history_size:
-                    self.played_youtube_ids = self.played_youtube_ids[-self.max_history_size:]
+            self.selection_count += 1
+            self.played_youtube_ids = self._remember(self.played_youtube_ids, youtube_id, self.max_history_size)
 
         self.current_youtube_id = youtube_id
     
@@ -132,7 +142,12 @@ class RadioSession(models.Model):
         self.played_youtube_ids = []
         self.skipped_youtube_ids = []
         self.current_youtube_id = ''
-        self.save()
+        self.selection_count = 0
+        self.skip_count = 0
+        self.save(update_fields=[
+            'played_youtube_ids', 'skipped_youtube_ids', 'current_youtube_id',
+            'selection_count', 'skip_count', 'updated_at',
+        ])
 
 
 class RadioTrackFeedback(models.Model):

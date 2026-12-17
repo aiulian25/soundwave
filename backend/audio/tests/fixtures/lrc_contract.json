@@ -17,5 +17,14 @@
   {"name": "stamp inside text is not a stamp", "lrc": "words [00:01.00] more", "events": []},
   {"name": "unicode kept", "lrc": "[00:01.00]Îți mulțumesc 日本語", "events": [[1000, "Îți mulțumesc 日本語"]]},
   {"name": "windows line endings", "lrc": "[00:01.00]one\r\n[00:02.00]two\r\n", "events": [[1000, "one"], [2000, "two"]]},
+  {"name": "LF", "lrc": "[00:01]a\n[00:02]b", "events": [[1000, "a"], [2000, "b"]]},
+  {"name": "CRLF", "lrc": "[00:01]a\r\n[00:02]b", "events": [[1000, "a"], [2000, "b"]]},
+  {"name": "bare CR", "lrc": "[00:01]a\r[00:02]b", "events": [[1000, "a"], [2000, "b"]]},
+  {
+    "name": "mixed endings with a late offset and tied Unicode lines",
+    "lrc": "[la:ro]\r\n[00:01.250][00:03]Șoapte\r[offset:+125]\r[00:01.25]日本語\n[00:02]ecou\r",
+    "retained": "[offset:+125]\n[00:01.250][00:03]Șoapte\n[00:01.25]日本語\n[00:02]ecou",
+    "events": [[1125, "Șoapte"], [1125, "日本語"], [1875, "ecou"], [2875, "Șoapte"]]
+  },
   {"name": "nothing", "lrc": "", "events": []}
 ]

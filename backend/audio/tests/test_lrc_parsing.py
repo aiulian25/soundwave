@@ -26,17 +26,30 @@ class LrcContractTests(SimpleTestCase):
             with self.subTest(case['name']):
                 expected = [(text, time_ms) for time_ms, text in case['events']]
                 self.assertEqual(parse_lrc_to_synced_lyrics(case['lrc']), expected)
+                canonical = format_lrc(parse_lrc(case['lrc']))
+                self.assertEqual(parse_lrc_to_synced_lyrics(canonical), expected)
 
 
 class UploadTests(SimpleTestCase):
+    def test_uploaded_text_preserves_contract_events(self):
+        for case in CONTRACT:
+            with self.subTest(case['name']):
+                synced, plain, _language = parse_lrc_content(case['lrc'])
+                self.assertNotIn('\r', synced)
+                self.assertNotIn('\r', plain)
+                if 'retained' in case:
+                    self.assertEqual(synced, case['retained'])
+                self.assertEqual([list(event) for event in parse_lrc(synced)], case['events'])
+                self.assertEqual(parse_lrc_to_synced_lyrics(synced), [(text, ms) for ms, text in case['events']])
+
     def test_upload_keeps_what_later_parsers_need(self):
-        source = '[ar:Someone]\n[offset:+500]\n[00:10.00][00:30.00]chorus\n[00:20.00]verse'
-
-        synced, plain, _language = parse_lrc_content(source)
-
-        self.assertEqual(parse_lrc(synced), parse_lrc(source))
-        self.assertEqual(plain, 'chorus\nverse')
-        self.assertNotIn('[ar:', synced)
+        lines = ['[ar:Someone]', '[la:ro]', '[offset:+500]', '[00:10.00][00:30.00]chorus', '[00:20.00]verse']
+        for ending in ('\n', '\r\n', '\r'):
+            with self.subTest(ending=ending):
+                synced, plain, language = parse_lrc_content(ending.join(lines))
+                self.assertEqual(synced, '[offset:+500]\n[00:10.00][00:30.00]chorus\n[00:20.00]verse')
+                self.assertEqual(plain, 'chorus\nverse')
+                self.assertEqual(language, 'ro')
 
     def test_upload_without_an_offset_adds_nothing(self):
         synced, _plain, _language = parse_lrc_content('[00:10.00]alpha')
@@ -44,10 +57,10 @@ class UploadTests(SimpleTestCase):
         self.assertEqual(synced, '[00:10.00]alpha')
 
     def test_plain_download_shows_no_timing(self):
-        self.assertEqual(
-            text_without_timing('[offset:+500]\n[00:10.00][00:30.00]chorus').strip(),
-            'chorus',
-        )
+        for ending in ('\n', '\r\n', '\r'):
+            with self.subTest(ending=ending):
+                source = ending.join(['[offset:+500]', '[00:10.00][00:30.00]chorus', '[00:20]verse'])
+                self.assertEqual(text_without_timing(source).strip(), 'chorus\nverse')
 
 
 class CanonicalFormTests(SimpleTestCase):

@@ -11,13 +11,15 @@ import time
 import uuid
 import zipfile
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
-from unittest import mock
+from queue import Queue
+from unittest import mock, skipUnless
 
 from django.core.cache import cache
 from django.core.signals import request_finished
-from django.db import DatabaseError, close_old_connections, connections
+from django.db import DatabaseError, close_old_connections, connection, connections, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -42,7 +44,7 @@ from audio.models_export import (
     STATUS_RUNNING,
     ExportJob,
 )
-from audio.tasks import build_playlist_export, sweep_export_scratch
+from audio.tasks import _run_export, build_playlist_export, sweep_export_scratch
 from playlist.models import Playlist, PlaylistItem
 from user.models import Account
 
@@ -448,7 +450,8 @@ class JobLifecycleTests(ExportTestCase):
         self.job = self._job(self.playlist, tracks_total=2)
 
     def _run(self):
-        build_playlist_export.apply(args=[str(self.job.pk)])
+        with self.captureOnCommitCallbacks(execute=True):
+            build_playlist_export.apply(args=[str(self.job.pk)]).get()
         self.job.refresh_from_db()
 
     def test_finishes_ready_with_an_expiry_and_a_real_file(self):
@@ -706,7 +709,8 @@ class JobApiTests(ExportTestCase):
     def test_discarding_a_ready_result_frees_its_space(self):
         job = self._ready_job()
 
-        self.client.delete(f'/api/export-jobs/{job.pk}/')
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.delete(f'/api/export-jobs/{job.pk}/')
 
         self.assertEqual(self._scratch_contents(), [])
 
@@ -721,6 +725,172 @@ class JobApiTests(ExportTestCase):
         self.assertEqual([row['id'] for row in response.data['data']], [str(ready.pk)])
         everything = self.client.get('/api/export-jobs/')
         self.assertEqual([row['id'] for row in everything.data['data']], [str(ready.pk)])
+
+
+class ExportReconciliationTests(ExportFixtures, TransactionTestCase):
+    """Use real commits and a private scratch tree for the API, worker and sweeper."""
+
+    def setUp(self):
+        super().setUp()
+        self.job = self._job(self._playlist(self._track()), tracks_total=1)
+        self.url = f'/api/export-jobs/{self.job.pk}/'
+
+    def _run(self):
+        build_playlist_export.apply(args=[str(self.job.pk)]).get()
+        self.job.refresh_from_db()
+
+    def _ready_archive(self):
+        self._run()
+        self.assertEqual(self.job.status, STATUS_READY)
+        archive = Path(self.job.scratch_dir, self.job.file_name)
+        self.assertTrue(archive.is_file())
+        return archive
+
+    def _assert_cleaned(self, status):
+        self.job.refresh_from_db()
+        self.assertEqual((self.job.status, self.job.scratch_dir), (status, ''))
+        self.assertEqual(self._scratch_contents(), [])
+
+    @skipUnless(connection.vendor == 'postgresql', 'Requires concurrent PostgreSQL transactions')
+    def test_cancel_waiting_for_publication_discards_the_finished_zip(self):
+        pid = Queue()
+
+        def cancel():
+            client = APIClient()
+            client.force_authenticate(self.owner)
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute('SELECT pg_backend_pid()')
+                    pid.put(cursor.fetchone()[0])
+                return client.delete(self.url).status_code
+            finally:
+                connection.close()
+
+        self.job.status = STATUS_RUNNING
+        self.job.started_at = timezone.now()
+        self.job.save()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic(), connection.cursor() as cursor:
+                _run_export(self.job)
+                self.job.refresh_from_db()
+                self.assertEqual(self.job.status, STATUS_READY)
+                self.assertTrue(Path(self.job.scratch_dir, self.job.file_name).is_file())
+                # DELETE still sees running. Commit only once it is waiting on our write.
+                pending = pool.submit(cancel)
+                cancel_pid = pid.get(timeout=5)
+                deadline = time.monotonic() + 5
+                while True:
+                    cursor.execute('SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))', [cancel_pid])
+                    if cursor.fetchone()[0]:
+                        break
+                    if pending.done() or time.monotonic() >= deadline:
+                        self.fail('Cancellation did not overlap with publication')
+                    time.sleep(0.01)
+            self.assertEqual(pending.result(timeout=5), 204)
+        self._assert_cleaned(STATUS_CANCELED)
+        self.assertEqual(self.client.delete(self.url).status_code, 204)
+
+    def test_cancel_before_finish_leaves_the_writer_in_control(self):
+        def cancel_while_writing(*args, **kwargs):
+            self.assertEqual(self.client.delete(self.url).status_code, 204)
+            sweep_export_scratch()
+            self.job.refresh_from_db()
+            self.assertEqual(self.job.status, STATUS_CANCELED)
+            self.assertEqual(self._scratch_contents(), [Path(self.job.scratch_dir)])
+            return fake_export(*args, **kwargs)
+
+        self.exporter.side_effect = cancel_while_writing
+        self._run()
+        self.exporter.assert_called_once()
+        self._assert_cleaned(STATUS_CANCELED)
+
+    def test_rolled_back_discard_keeps_the_download(self):
+        archive = self._ready_archive()
+        with transaction.atomic():
+            self.assertEqual(self.client.delete(self.url).status_code, 204)
+            transaction.set_rollback(True)
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.status, STATUS_READY)
+        self.assertTrue(archive.is_file())
+        self.assertEqual(b''.join(self.client.get(self.url + 'download/').streaming_content), archive.read_bytes())
+
+    def test_canceled_worker_that_fails_still_releases_its_directory(self):
+        def interrupted(*args, **kwargs):
+            self.assertEqual(self.client.delete(self.url).status_code, 204)
+            raise OSError(errno.ENOSPC, 'Out of space')
+
+        self.exporter.side_effect = interrupted
+        self._run()
+        self._assert_cleaned(STATUS_CANCELED)
+
+    def test_failed_discard_is_retried_and_a_second_sweep_is_harmless(self):
+        archive = self._ready_archive()
+        with mock.patch.object(os, 'unlink', side_effect=PermissionError(errno.EACCES, 'busy')):
+            self.assertEqual(self.client.delete(self.url).status_code, 204)
+        self.job.refresh_from_db()
+        self.assertEqual((self.job.status, self.job.scratch_dir), (STATUS_CANCELED, str(archive.parent)))
+        self.assertTrue(archive.exists())
+        sweep_export_scratch()
+        self._assert_cleaned(STATUS_CANCELED)
+        sweep_export_scratch()
+        self._assert_cleaned(STATUS_CANCELED)
+
+    def test_killed_canceled_writer_is_reclaimed_only_after_its_lease(self):
+        work = self.scratch / 'interrupted'
+        work.mkdir(parents=True)
+        partial = work / 'partial.zip'
+        partial.write_bytes(b'unfinished')
+        old = timezone.now() - timedelta(hours=8)
+        os.utime(work, (old.timestamp(), old.timestamp()))
+        jobs = ExportJob.objects.filter(pk=self.job.pk)
+        jobs.update(status=STATUS_RUNNING, scratch_dir=str(work), started_at=timezone.now(), created_at=old)
+        self.assertEqual(self.client.delete(self.url).status_code, 204)
+        sweep_export_scratch()
+        self.assertTrue(partial.exists())
+        # Past the worker lease, well before the six-hour orphan cleanup.
+        jobs.update(started_at=timezone.now() - timedelta(hours=1))
+        sweep_export_scratch()
+        self._assert_cleaned(STATUS_CANCELED)
+
+    def test_expiry_preserves_the_path_until_removal_succeeds(self):
+        archive = self._ready_archive()
+        ExportJob.objects.filter(pk=self.job.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
+        with mock.patch.object(os, 'unlink', side_effect=OSError(errno.EBUSY, 'busy')):
+            sweep_export_scratch()
+        self.job.refresh_from_db()
+        self.assertEqual((self.job.status, self.job.scratch_dir), (STATUS_EXPIRED, str(archive.parent)))
+        sweep_export_scratch()
+        self._assert_cleaned(STATUS_EXPIRED)
+
+    def test_missing_ready_file_is_gone_on_every_download(self):
+        self._ready_archive().unlink()
+        for _ in range(2):
+            response = self.client.get(self.url + 'download/')
+            self.assertEqual(response.status_code, 410)
+            self.assertEqual(response.json(), {'error': 'This export is no longer available.'})
+        self._assert_cleaned(STATUS_EXPIRED)
+        self.assertEqual(self.client.get('/api/export-jobs/').json()['data'], [])
+
+    def test_archive_lost_before_publication_fails_without_leaving_a_running_job(self):
+        def lose_archive(*args, **kwargs):
+            outcome = write_playlist_zip(*args, **kwargs)
+            outcome.path.unlink()
+            return outcome
+
+        with mock.patch('audio.tasks.write_playlist_zip', side_effect=lose_archive):
+            self._run()
+        self._assert_cleaned(STATUS_FAILED)
+
+    def test_cancel_during_download_open_is_not_overwritten_by_expiry(self):
+        self._ready_archive()
+
+        def cancel_then_open(*args, **kwargs):
+            self.assertEqual(self.client.delete(self.url).status_code, 204)
+            return open(*args, **kwargs)
+
+        with mock.patch('audio.views_export.open', side_effect=cancel_then_open):
+            self.assertEqual(self.client.get(self.url + 'download/').status_code, 410)
+        self._assert_cleaned(STATUS_CANCELED)
 
 
 class SweepTests(ExportTestCase):
@@ -738,7 +908,8 @@ class SweepTests(ExportTestCase):
         job = self._ready_job()
         ExportJob.objects.filter(pk=job.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
 
-        sweep_export_scratch()
+        with self.captureOnCommitCallbacks(execute=True):
+            sweep_export_scratch()
 
         job.refresh_from_db()
         self.assertEqual(job.status, STATUS_EXPIRED)
@@ -760,7 +931,8 @@ class SweepTests(ExportTestCase):
         job = self._job(self.playlist, status=STATUS_RUNNING, scratch_dir=str(leftover), started_at=started_long_ago)
         ExportJob.objects.filter(pk=job.pk).update(created_at=started_long_ago)
 
-        sweep_export_scratch()
+        with self.captureOnCommitCallbacks(execute=True):
+            sweep_export_scratch()
 
         job.refresh_from_db()
         self.assertEqual(job.status, STATUS_FAILED)

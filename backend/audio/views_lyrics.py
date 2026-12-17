@@ -24,7 +24,7 @@ from audio.serializers_lyrics import (
     LyricsMissingFetchSerializer,
     LyricsCacheCleanupSerializer,
 )
-from audio.lrc import offset_tag_line, text_without_timing
+from audio.lrc import normalize_lrc_line_endings, offset_tag_line, text_without_timing
 from audio.lyrics_timing import InvalidLyricsTiming, LyricsChanged, save_lyrics_timing
 from audio.lyrics_service import LyricsService, LRCLIBClient, clean_title_for_lyrics, LRC_TIMESTAMP_PATTERN
 from audio.tasks_lyrics import (
@@ -46,6 +46,7 @@ def parse_lrc_content(lrc_content: str) -> tuple[str, str, str]:
     Returns:
         tuple: (synced_lyrics, plain_lyrics, language)
     """
+    lrc_content = normalize_lrc_line_endings(lrc_content)
     lines = lrc_content.strip().split('\n')
     synced_lines = []
     metadata = {}

@@ -10,8 +10,8 @@ class RadioSessionSerializer(serializers.ModelSerializer):
     """Serializer for radio session data"""
     
     seed_track = serializers.SerializerMethodField()
-    tracks_played = serializers.SerializerMethodField()
-    tracks_skipped = serializers.SerializerMethodField()
+    tracks_played = serializers.IntegerField(source='selection_count', read_only=True)
+    tracks_skipped = serializers.IntegerField(source='skip_count', read_only=True)
     
     class Meta:
         model = RadioSession
@@ -48,12 +48,6 @@ class RadioSessionSerializer(serializers.ModelSerializer):
             }
         except Audio.DoesNotExist:
             return None
-    
-    def get_tracks_played(self, obj):
-        return len(obj.played_youtube_ids)
-    
-    def get_tracks_skipped(self, obj):
-        return len(obj.skipped_youtube_ids)
 
 
 class StartRadioSerializer(serializers.Serializer):

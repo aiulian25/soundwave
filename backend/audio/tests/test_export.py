@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 import zipfile
+from copy import copy
 from io import BytesIO
 from pathlib import Path
 from unittest import mock
@@ -23,6 +24,7 @@ from audio.export import (
     convert_audio,
     export_track_to_file,
     sanitize_export_filename,
+    write_playlist_zip,
     ExportSourceUnavailable,
     ExportedTrack,
     WARNING_ARTWORK_UNAVAILABLE,
@@ -52,6 +54,30 @@ class SanitizeExportFilenameTests(TestCase):
     def test_falls_back_when_empty(self):
         self.assertEqual(sanitize_export_filename('   ', 'fallback'), 'fallback')
         self.assertEqual(sanitize_export_filename('', 'fallback'), 'fallback')
+
+    def test_zip_filename_fits_the_filesystem_including_the_extension(self):
+        exact = '音' * 83 + 'AB'
+        cases = (
+            ('a' * 500, 'a' * 100),
+            ('音' * 100, '音' * 83),
+            (exact, exact),
+            (exact + 'C', exact),
+            ('𐐀' * 100, '𐐀' * 62),
+            ('Cafe\u0301 東京', 'Café 東京'),
+            ('/.:🎵', 'playlist'),
+        )
+        for title, expected in cases:
+            with self.subTest(title=title), tempfile.TemporaryDirectory() as work:
+                result = write_playlist_zip([], {'format': 'mp3'}, work, title)
+                self.assertEqual(result.path, Path(work) / f'{expected}.zip')
+                self.assertLessEqual(len(result.path.name.encode('utf-8')), 255)
+                with zipfile.ZipFile(result.path) as archive:
+                    self.assertEqual(archive.namelist(), [])
+
+    def test_fallback_is_sanitized_and_bounded_too(self):
+        self.assertEqual(sanitize_export_filename('🎵', '../audio_ID'), 'audio_ID')
+        self.assertLessEqual(len(sanitize_export_filename('', '音' * 100).encode('utf-8')), 255)
+        self.assertTrue(sanitize_export_filename('', ''))
 
 
 class ExportSourceGuardTests(TestCase):
@@ -191,6 +217,41 @@ class RealExportTests(TestCase):
 
         self.assertEqual(exported.path.parent, self.output)
         self.assertEqual(exported.path.name, 'RealTrack One.mp3')
+
+    def test_single_export_shortens_only_the_filename(self):
+        for extension in ('mp3', 'flac'):
+            with self.subTest(extension=extension):
+                self.audio.title = 'A' + '音' * 83 + 'B' + 'Cafe\u0301' * 15
+                result = self._export(extension, quality='original')
+                self.assertEqual(len(result.path.name.encode('utf-8')), 255)
+                self.assertEqual(result.path.suffix, f'.{extension}')
+                title = ID3(result.path)['TIT2'].text if extension == 'mp3' else FLAC(result.path)['title']
+                self.assertEqual(title, [self.audio.title])
+
+    def test_collisions_after_truncation_and_normalization_keep_every_track_and_tag(self):
+        prefix = '音' * 100
+        titles = [prefix] * 9 + [prefix + '別', 'Cafe\u0301', 'Café', '🎵']
+        tracks = []
+        for title in titles:
+            track = copy(self.audio)
+            track.title = title
+            tracks.append(track)
+        options = {'format': 'flac', 'quality': 'original', 'embed_artwork': False, 'embed_lyrics': False}
+
+        result = write_playlist_zip(tracks, options, self.output, 'Mix')
+
+        self.assertEqual(result.exported_count, len(titles))
+        with zipfile.ZipFile(result.path) as archive:
+            self.assertIsNone(archive.testzip())
+            names = archive.namelist()
+            self.assertEqual(len(set(names)), len(titles))
+            self.assertEqual(names[0], '音' * 83 + '.flac')
+            self.assertEqual(names[1], '音' * 82 + ' (2).flac')
+            self.assertEqual(names[9], '音' * 81 + ' (10).flac')
+            self.assertEqual(names[10:], ['Café.flac', 'Café (2).flac', 'audio_REAL_1.flac'])
+            for name, title in zip(names, titles):
+                self.assertLessEqual(len(name.encode('utf-8')), 255)
+                self.assertEqual(FLAC(BytesIO(archive.read(name)))['title'], [title])
 
     def test_failed_tag_write_is_reported(self):
         with mock.patch('audio.tag_writer.write_metadata_to_file', return_value=False):

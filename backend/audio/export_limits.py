@@ -8,11 +8,15 @@ import logging
 import shutil
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from django.conf import settings
 from django.core.cache import cache
+from django.db import transaction
 from django.http import FileResponse
+
+from audio.models_export import STATUS_CANCELED, STATUS_EXPIRED, STATUS_FAILED, ExportJob
 
 logger = logging.getLogger(__name__)
 
@@ -76,12 +80,42 @@ def new_scratch_dir():
 
 
 def remove_scratch_dir(path):
-    """Refuses anything outside the scratch folder, so a bad stored path can never reach media."""
-    target = Path(path).resolve()
-    if scratch_root().resolve() not in target.parents:
-        logger.error('[Export] Refused to remove %s: outside the scratch folder', target)
-        return
-    shutil.rmtree(target, ignore_errors=True)
+    """Return True only when the directory is gone. Never remove source media."""
+    try:
+        target = Path(path).resolve()
+        if scratch_root().resolve() not in target.parents:
+            logger.error('[Export] Refused to remove %s: outside the scratch folder', target)
+            return False
+        # A previous attempt may have removed the directory, or just one child.
+        with suppress(FileNotFoundError):
+            shutil.rmtree(target)
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            return True
+    except OSError as error:
+        logger.warning('[Export] Could not remove %s: %s', path, error)
+    return False
+
+
+def cleanup_job_after_commit(job_id, worker_dir=None):
+    """Once the writer has stopped, serialize cleanup with other callbacks and sweeps."""
+    def cleanup():
+        with transaction.atomic():
+            job = ExportJob.objects.select_for_update().only('status', 'scratch_dir').filter(pk=job_id).first()
+            if job is None:
+                # The playlist or account may have disappeared during conversion.
+                if worker_dir:
+                    remove_scratch_dir(worker_dir)
+                return
+            if job.status not in (STATUS_CANCELED, STATUS_EXPIRED, STATUS_FAILED) or not job.scratch_dir:
+                return
+            if worker_dir and str(worker_dir) != job.scratch_dir:
+                return
+            if remove_scratch_dir(job.scratch_dir):
+                ExportJob.objects.filter(pk=job_id, scratch_dir=job.scratch_dir).update(scratch_dir='')
+
+    transaction.on_commit(cleanup)
 
 
 def take_slot(group, capacity, lifetime_seconds):

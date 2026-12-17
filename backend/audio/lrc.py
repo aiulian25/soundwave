@@ -1,5 +1,6 @@
 """What LRC text means, as one contract shared by upload, tag writing and the player.
 
+- LF, CRLF and bare CR delimit lines. Upload and formatting use LF.
 - A line starts with one or more `[m:ss]`, `[mm:ss.x]`, `[mm:ss.xx]` or `[mm:ss.xxx]` stamps;
   minutes are unbounded. A shorter fraction is a decimal, so `.5` is 500 ms.
 - Each stamp on a line is its own event with the same text.
@@ -33,6 +34,11 @@ class LyricEvent(NamedTuple):
     text: str
 
 
+def normalize_lrc_line_endings(lrc_text: str) -> str:
+    """Normalize before matching offset tags, since multiline anchors need LF."""
+    return lrc_text.replace('\r\n', '\n').replace('\r', '\n')
+
+
 def _stamp_milliseconds(minutes, seconds, fraction):
     whole_seconds = int(minutes) * _SECONDS_PER_MINUTE + int(seconds)
     fraction_ms = int((fraction or '').ljust(_FRACTION_DIGITS, '0'))
@@ -41,18 +47,19 @@ def _stamp_milliseconds(minutes, seconds, fraction):
 
 def offset_tag_line(lrc_text):
     """The source's `[offset:N]` line, if it has one, for keeping beside the timed lines."""
-    match = _OFFSET_TAG_RE.search(lrc_text or '')
+    match = _OFFSET_TAG_RE.search(normalize_lrc_line_endings(lrc_text or ''))
     return match.group(0).strip() if match else ''
 
 
 def text_without_timing(lrc_text):
     """LRC text for reading: no stamps and no offset tag."""
-    return re.sub(LRC_TIMESTAMP_PATTERN, '', _OFFSET_TAG_RE.sub('', lrc_text or ''))
+    text_source = normalize_lrc_line_endings(lrc_text or '')
+    return re.sub(LRC_TIMESTAMP_PATTERN, '', _OFFSET_TAG_RE.sub('', text_source))
 
 
 def parse_lrc(lrc_text):
     """Every lyric event in LRC text, in time order."""
-    text_source = lrc_text or ''
+    text_source = normalize_lrc_line_endings(lrc_text or '')
     offset_match = _OFFSET_TAG_RE.search(text_source)
     offset_ms = int(offset_match.group(1)) if offset_match else 0
 

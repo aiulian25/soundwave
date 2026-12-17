@@ -8,6 +8,7 @@ import logging
 import shutil
 import subprocess
 import json
+import unicodedata
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,7 @@ _FLAC_COMPRESSION_LEVEL = '8'
 _FFMPEG_TIMEOUT_SECONDS = 300
 _ARTWORK_FETCH_TIMEOUT_SECONDS = 10
 _MAX_SAFE_TITLE_LENGTH = 100
+_MAX_FILENAME_BYTES = 255
 _EXPORT_SUMMARY_NAME = 'export-summary.json'
 # Upper bounds from the ZIP format, ZIP64 extras included: one stored entry's local header and
 # central-directory record (its name counted separately), and the end-of-archive records.
@@ -59,11 +61,23 @@ class ExportSourceUnavailable(Exception):
     """Raised when an Audio has no readable on-disk source file to export."""
 
 
-def sanitize_export_filename(title, fallback):
-    """Reduce a title to a filesystem/ZIP-safe base name (no path separators)."""
-    safe = "".join(c for c in (title or '') if c.isalnum() or c in (' ', '-', '_')).strip()
-    safe = safe[:_MAX_SAFE_TITLE_LENGTH]
-    return safe or fallback
+def sanitize_export_filename(title, fallback, *, suffix=''):
+    """Fit a safe stem and the writer's suffix into one UTF-8 path component."""
+    def clean(value):
+        normalized = unicodedata.normalize('NFC', value or '')
+        return ''.join(c for c in normalized if c.isalnum() or c in ' -_').strip()
+
+    stem = clean(title) or clean(fallback) or 'export'
+    budget = _MAX_FILENAME_BYTES - len(suffix.encode('utf-8'))
+    encoded = stem[:_MAX_SAFE_TITLE_LENGTH].encode('utf-8')
+    # The input is valid UTF-8, so only an incomplete final character can be dropped.
+    return encoded[:budget].decode('utf-8', errors='ignore').rstrip() + suffix
+
+
+def _track_filename(audio, target_format, number=1):
+    fallback = f"audio_{audio.youtube_id or audio.id}"
+    suffix = f' ({number}).{target_format}' if number > 1 else f'.{target_format}'
+    return sanitize_export_filename(audio.title, fallback, suffix=suffix)
 
 
 def _ffmpeg_codec_args(target_format, quality):
@@ -185,8 +199,7 @@ def export_track_to_file(audio, target_format, quality, output_dir, *,
     source_path = _resolve_source_path(audio)
 
     if not filename:
-        fallback = f"audio_{audio.youtube_id or audio.id}"
-        filename = f"{sanitize_export_filename(audio.title, fallback)}.{target_format}"
+        filename = _track_filename(audio, target_format)
     output_path = Path(output_dir) / filename
 
     convert_audio(source_path, target_format, quality, output_path)
@@ -234,13 +247,11 @@ def exportable_playlist_tracks(playlist):
 
 def _unique_zip_arcname(audio, target_format, used_names):
     """Build a collision-free, path-safe archive name for this track."""
-    fallback = f"audio_{audio.youtube_id or audio.id}"
-    base = sanitize_export_filename(audio.title, fallback)
-    candidate = f"{base}.{target_format}"
-    counter = 2
+    counter = 1
+    candidate = _track_filename(audio, target_format)
     while candidate in used_names:
-        candidate = f"{base} ({counter}).{target_format}"
         counter += 1
+        candidate = _track_filename(audio, target_format, counter)
     used_names.add(candidate)
     return candidate
 
@@ -266,8 +277,7 @@ def write_playlist_zip(tracks, options, work_dir, title, *, still_wanted=None, r
     work_dir = Path(work_dir)
     tracks_dir = work_dir / 'tracks'
     tracks_dir.mkdir()
-    zip_base = sanitize_export_filename(title, 'playlist')
-    outcome = ZipOutcome(work_dir / f'{zip_base}.zip')
+    outcome = ZipOutcome(work_dir / sanitize_export_filename(title, 'playlist', suffix='.zip'))
     target_format = options['format']
     used_names = set()
     committed_bytes = _reserved_zip_bytes(len(tracks))

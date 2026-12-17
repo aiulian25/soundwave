@@ -17,6 +17,7 @@ import threading
 from unittest import mock, skipUnless
 
 from django.db import connection, connections
+from django.db.migrations.executor import MigrationExecutor
 from django.forms.models import model_to_dict
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
@@ -252,6 +253,124 @@ class AutoDjSkipFeedbackTests(TestCase):
             seen.add(response.json()['track']['youtube_id'])
 
         self.assertIn('SKIPPED', seen)
+
+
+class RadioProgressTests(TestCase):
+    """SW-025: recency is bounded, but every successful pick counts."""
+
+    def setUp(self):
+        self.owner = Account.objects.create_user('radio_progress', 'progress@test.local')
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+
+    def post(self, action, **data):
+        response = self.client.post(f'/api/radio/{action}/', data, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()
+
+    def test_winddown_reaches_its_terminal_target_at_every_history_limit(self):
+        # Enough tracks to leave a candidate outside the last 20 plus one skip.
+        # With only 22 tracks, the 28 picks must also include replays.
+        for i in range(22):
+            make_audio(self.owner, f'song{i}', energy=0.9 - i * 0.04)
+
+        for limit in (10, 25, 50):
+            with self.subTest(limit=limit):
+                start = self.post('start', mode='autodj', curve='winddown')
+                self.assertEqual(start['session']['tracks_played'], 1)
+                self.post('settings', max_history_size=limit)
+                self.post('skip', youtube_id=start['first_track']['youtube_id'])
+                targets = []
+                totals = []
+                for _ in range(27):
+                    response = self.client.get('/api/radio/next/')
+                    self.assertEqual(response.status_code, 200, response.content)
+                    pick = response.json()
+                    targets.append(float(pick['reason'].split('energy ~')[1]))
+                    totals.append((pick['queue_position'], pick['total_played']))
+                # The opening pick has target 0.90. Each interval drops 0.032
+                # until the 26th pick, then the curve stays at 0.10.
+                expected = [max(100, 900 - 32 * i) / 1000 for i in range(1, 28)]
+                self.assertEqual(targets, [round(value, 2) for value in expected])
+                self.assertEqual(totals, [(n, n) for n in range(2, 29)])
+                status = self.client.get('/api/radio/status/').json()['session']
+                self.assertEqual((status['tracks_played'], status['tracks_skipped']), (28, 1))
+                stopped = self.post('stop')
+                self.assertEqual((stopped['tracks_played'], stopped['tracks_skipped']), (28, 1))
+
+    def test_replayed_and_reskipped_ids_move_back_inside_the_exclusion_window(self):
+        session = RadioSession.objects.create(user=self.owner)
+        for skipped, size in ((False, 20), (True, 10)):
+            with self.subTest(skipped=skipped):
+                ids = [f'{skipped}-{i}' for i in range(size + 2)]
+                for track in [*ids[:-1], ids[0], ids[-1]]:
+                    session.add_to_history(track, was_skipped=skipped)
+                self.assertIn(ids[0], session.get_excluded_ids())
+                self.assertNotIn(ids[1], session.get_excluded_ids())
+                recent = session.skipped_youtube_ids if skipped else session.played_youtube_ids
+                self.assertEqual(recent, [*ids[1:-1], ids[0], ids[-1]])
+
+    def test_shrinking_history_and_resetting_learning_preserve_totals(self):
+        session = RadioSession.objects.create(user=self.owner)
+        for i in range(35):
+            session.add_to_history(str(i))
+            session.add_to_history(str(i), was_skipped=True)
+        self.post('settings', max_history_size=10, reset_learning=True)
+        session.refresh_from_db()
+        self.assertEqual(session.played_youtube_ids, list(map(str, range(25, 35))))
+        self.assertEqual(session.skipped_youtube_ids, list(map(str, range(5, 35))))
+        status = self.client.get('/api/radio/status/').json()['session']
+        self.assertEqual((status['tracks_played'], status['tracks_skipped']), (35, 35))
+        session.reset()
+        reset = self.client.get('/api/radio/status/').json()['session']
+        self.assertEqual((reset['tracks_played'], reset['tracks_skipped']), (0, 0))
+
+    def test_feedback_and_exhaustion_never_advance_the_session(self):
+        make_audio(self.owner, 'seed')
+        self.post('start', mode='track', seed_youtube_id='seed')
+        self.post('like', youtube_id='seed', feedback_type='played')
+        self.post('skip', youtube_id='seed')
+        self.post('skip', youtube_id='seed')
+        self.assertEqual(self.client.get('/api/radio/next/').status_code, 404)
+        status = self.client.get('/api/radio/status/').json()['session']
+        self.assertEqual((status['tracks_played'], status['tracks_skipped']), (1, 2))
+        empty = self.post('start', mode='artist', seed_channel_id='absent', seed_youtube_id='seed')
+        self.assertIsNone(empty['first_track'])
+        self.assertEqual(empty['session']['tracks_played'], 0)
+        self.assertEqual(empty['session']['tracks_skipped'], 0)
+
+    def test_exhausted_autodj_pool_still_counts_the_random_fallback(self):
+        make_audio(self.owner, 'only', energy=0.2)
+        for _ in range(HIGH_SKIP_THRESHOLD):
+            RadioTrackFeedback.objects.create(user=self.owner, youtube_id='only', feedback_type='skipped')
+        empty = self.post('start', mode='autodj', curve='winddown')
+        self.assertIsNone(empty['first_track'])
+        pick = self.client.get('/api/radio/next/').json()
+        self.assertEqual(pick['reason'], RANDOM_FALLBACK_REASON)
+        self.assertEqual((pick['track']['youtube_id'], pick['total_played']), ('only', 1))
+        self.assertEqual(self.client.get('/api/radio/next/').status_code, 404)
+        self.assertEqual(self.post('stop')['tracks_played'], 1)
+
+
+class RadioProgressUpgradeTests(TransactionTestCase):
+    def test_existing_sessions_keep_their_retained_totals_and_can_continue(self):
+        executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
+        before = [('audio', '0019_progress_order')]
+        previous = executor.migrate(before).apps.get_model('audio', 'RadioSession')
+        owner = Account.objects.create_user('old_radio', 'old_radio@test.local')
+        old = previous.objects.create(
+            user_id=owner.pk, current_youtube_id='b', played_youtube_ids=['a', 'b'], skipped_youtube_ids=['a'],
+        )
+        MigrationExecutor(connection).migrate(latest)
+        session = RadioSession.objects.get(user=owner)
+        self.assertEqual((session.updated_at, session.current_youtube_id), (old.updated_at, 'b'))
+        session.add_to_history('a')
+        client = APIClient()
+        client.force_authenticate(owner)
+        status = client.get('/api/radio/status/').json()['session']
+        self.assertEqual((status['tracks_played'], status['tracks_skipped']), (3, 1))
 
 
 class RadioHistoryTests(TestCase):
@@ -525,7 +644,8 @@ class ConcurrentNextTrackTests(TransactionTestCase):
             try:
                 client = APIClient()
                 client.force_authenticate(user=user)
-                returned.append(client.get('/api/radio/next/').json()['track']['youtube_id'])
+                pick = client.get('/api/radio/next/').json()
+                returned.append((pick['track']['youtube_id'], pick['total_played']))
             finally:
                 connections.close_all()
 
@@ -534,6 +654,6 @@ class ConcurrentNextTrackTests(TransactionTestCase):
             [thread.start() for thread in threads]
             [thread.join() for thread in threads]
 
-        self.assertEqual(sorted(returned), ['TRACK_A', 'TRACK_B'])
+        self.assertEqual(sorted(returned), [('TRACK_A', 1), ('TRACK_B', 2)])
         self.assertEqual(sorted(RadioSession.objects.get(user=user).played_youtube_ids), ['TRACK_A', 'TRACK_B'])
 

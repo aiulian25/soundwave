@@ -1,4 +1,8 @@
-"""Views for cross-device playback sync"""
+"""Views for cross-device playback sync.
+
+Keep session reads read-only. By the time a track lookup fails, another
+device may have replaced the session under the same user primary key.
+"""
 
 from rest_framework.response import Response
 from rest_framework import status
@@ -43,8 +47,6 @@ class PlaybackSyncView(ApiBaseView):
             ).exists()
             
             if not audio_exists:
-                # Track was deleted, clear the session
-                session.delete()
                 return Response(
                     {'message': 'No active playback session'},
                     status=status.HTTP_404_NOT_FOUND
@@ -201,7 +203,6 @@ class PlaybackSyncStatusView(ApiBaseView):
             ).exists()
             
             if not audio_exists:
-                session.delete()
                 return Response({'has_session': False})
             
             return Response({
