@@ -14,25 +14,41 @@ Security invariants:
 import logging
 import re
 
-from django.db import DataError, transaction
+from django.db import DataError, models, transaction
+from django.db.models import Prefetch
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+from kombu.exceptions import OperationalError as BrokerError
+from redis import RedisError
+
+from appsettings import backup_format
+from appsettings.backup_format import BackupValidationError
 
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 APP_NAME = 'soundwave'
 
-# Per-entity caps — reject the whole payload above these before any DB work.
+# Small definitions stay readable by v1 clients. Multipart and legacy recovery
+# allow twice the v1 counts, with independent byte and part ceilings.
 MAX_AUDIO = 5000
 MAX_PLAYLISTS = 500
 MAX_PLAYLIST_ITEMS = 20000
 MAX_SMART_PLAYLISTS = 200
 MAX_RULES_PER_SMART = 50
 MAX_CHANNELS = 1000
-# Enqueue a download for every restored-but-not-downloaded track — kept equal to
-# MAX_AUDIO so a restore never leaves placeholder rows with nothing driving them.
-MAX_DOWNLOAD_ENQUEUE = MAX_AUDIO
+MAX_PART_BYTES = 5 * 1024 * 1024
+MAX_BACKUP_BYTES = 20 * 1024 * 1024
+MAX_PARTS = 32
+MAX_DOWNLOAD_ENQUEUE = 2 * MAX_AUDIO
+
+
+def _section_limits():
+    return {
+        'audio': MAX_AUDIO, 'playlists': MAX_PLAYLISTS, 'smart_playlists': MAX_SMART_PLAYLISTS,
+        'channels': MAX_CHANNELS, 'user_config': 1,
+    }
+
 
 _ALLOWED_TOP_LEVEL_KEYS = {
     'schema_version', 'app', 'exported_at',
@@ -47,30 +63,22 @@ _USER_CONFIG_FIELDS = [
     'theme', 'volume', 'repeat_mode', 'shuffle_enabled', 'smart_shuffle_enabled',
     'smart_shuffle_history_size', 'visualizer_theme', 'visualizer_enabled',
     'visualizer_glow', 'seek_duration', 'audio_quality', 'items_per_page',
-    'prefetch_enabled', 'extra_settings',
+    'playback_sync_enabled', 'prefetch_enabled', 'extra_settings',
 ]
 # Restore coerces UserConfig by type so a malformed backup can't corrupt config or
 # raise on save; anything of the wrong type is skipped.
 _USER_CONFIG_INT_FIELDS = {'volume', 'smart_shuffle_history_size', 'seek_duration', 'items_per_page'}
-_USER_CONFIG_BOOL_FIELDS = {'shuffle_enabled', 'smart_shuffle_enabled', 'visualizer_enabled', 'visualizer_glow', 'prefetch_enabled'}
+_USER_CONFIG_BOOL_FIELDS = {
+    'shuffle_enabled', 'smart_shuffle_enabled', 'visualizer_enabled', 'visualizer_glow',
+    'playback_sync_enabled', 'prefetch_enabled',
+}
 _USER_CONFIG_STR_FIELDS = {'theme', 'repeat_mode', 'visualizer_theme', 'audio_quality'}
-
-_RULE_FIELDS = ['field', 'operator', 'value', 'value_2']
 
 # Restored channel sync depth must obey the same allow-list as F6 (bounds sync fan-out).
 _ALLOWED_SYNC_DEPTHS = (0, 25, 50, 100, 200)
 
 
 UNSTORABLE_VALUE_MESSAGE = 'Invalid backup: a value is too long or out of range. Nothing was restored.'
-
-
-class BackupValidationError(Exception):
-    """Raised when a restore payload is malformed, wrong-version, or over a cap."""
-
-    def __init__(self, message, status_code=400):
-        super().__init__(message)
-        self.message = message
-        self.status_code = status_code
 
 
 def _iso(value):
@@ -120,28 +128,56 @@ def _clamp_sync_depth(value):
 # --------------------------------------------------------------------------- build
 
 def build_backup(user):
-    """Serialize the user's library definition into a versioned JSON-safe dict."""
+    """Produce either a compatible v1 definition or a self-contained multipart file."""
     from audio.models import Audio
-    from playlist.models import Playlist
-    from playlist.models_smart import SmartPlaylist
+    from playlist.models import Playlist, PlaylistItem
+    from playlist.models_smart import SmartPlaylist, SmartPlaylistRule
     from channel.models import Channel
 
-    return {
-        'schema_version': SCHEMA_VERSION,
-        'app': APP_NAME,
-        'exported_at': timezone.now().isoformat(),
-        'audio': [_serialize_audio(a) for a in Audio.objects.filter(owner=user)],
-        'playlists': [
-            _serialize_playlist(p)
-            for p in Playlist.objects.filter(owner=user).prefetch_related('items__audio')
-        ],
-        'smart_playlists': [
-            _serialize_smart(s)
-            for s in SmartPlaylist.objects.filter(owner=user).prefetch_related('rules')
-        ],
-        'channels': [_serialize_channel(c) for c in Channel.objects.filter(owner=user)],
+    items = PlaylistItem.objects.filter(playlist__owner=user)
+    if items.count() > 2 * MAX_PLAYLIST_ITEMS:
+        raise BackupValidationError(f'Backup exceeds {2 * MAX_PLAYLIST_ITEMS} playlist items.')
+    # Bound rows before loading related data. The API breaks position ties by ID.
+    playlists = Playlist.objects.filter(owner=user).prefetch_related(Prefetch(
+        'items', queryset=items.select_related('audio').only(
+            'playlist_id', 'position', 'audio__owner_id', 'audio__youtube_id',
+        ).order_by('position', 'id'),
+    ))
+    smart = SmartPlaylist.objects.filter(owner=user, is_system=False).prefetch_related(Prefetch(
+        'rules', to_attr='backup_rules',
+        queryset=SmartPlaylistRule.objects.order_by('order', 'id')[:2 * MAX_RULES_PER_SMART + 1],
+    ))
+    sources = {
+        'audio': (Audio.objects.filter(owner=user).defer('description', 'chapters', 'feature_vector'), _serialize_audio),
+        'playlists': (playlists, _serialize_playlist),
+        'smart_playlists': (smart, _serialize_smart),
+        'channels': (Channel.objects.filter(owner=user), _serialize_channel),
+    }
+    data = {
+        'schema_version': SCHEMA_VERSION, 'app': APP_NAME, 'exported_at': timezone.now().isoformat(),
         'user_config': _serialize_user_config(user),
     }
+    limits = _section_limits()
+    used = len(backup_format.encode(data))
+    for key, (query, serialize) in sources.items():
+        limit = 2 * limits[key]
+        if query.count() > limit:
+            raise BackupValidationError(f'Backup exceeds {limit} {key} records.')
+        data[key] = []
+        for row in query.order_by('pk')[:limit + 1].iterator(chunk_size=100):
+            record = serialize(row)
+            used += len(backup_format.encode(record))
+            check_file_size(used)
+            data[key].append(record)
+
+    # Run the same preflight as restore, including validation of the actual rules.
+    _, multipart, warnings = _validate_envelope(data, recover_legacy=True)
+    if warnings:
+        raise BackupValidationError('Cannot export this library without losing data. ' + ' '.join(warnings))
+    if multipart:
+        data = backup_format.pack(data, limits, MAX_PART_BYTES, MAX_PARTS)
+        check_file_size(len(backup_format.encode(data)))
+    return data
 
 
 def library_counts(user):
@@ -155,7 +191,7 @@ def library_counts(user):
         'audio': Audio.objects.filter(owner=user).count(),
         'playlists': Playlist.objects.filter(owner=user).count(),
         'smart_playlists': SmartPlaylist.objects.filter(owner=user, is_system=False).count(),
-        'channels': Channel.objects.filter(owner=user, subscribed=True).count(),
+        'channels': Channel.objects.filter(owner=user).count(),
         'favorites': Audio.objects.filter(owner=user, is_favorite=True).count(),
     }
 
@@ -184,12 +220,11 @@ def _serialize_audio(audio):
 
 
 def _serialize_playlist(playlist):
-    items = [
-        {'youtube_id': item.audio.youtube_id, 'position': item.position}
-        for item in playlist.items.all()
-        if item.audio and item.audio.youtube_id
-    ]
-    items.sort(key=lambda entry: entry['position'])
+    items = []
+    for item in playlist.items.all():
+        if item.audio.owner_id != playlist.owner_id:
+            raise BackupValidationError('A playlist contains a track outside this library.')
+        items.append({'youtube_id': item.audio.youtube_id, 'position': item.position})
     return {
         'playlist_id': playlist.playlist_id,
         'title': playlist.title,
@@ -217,7 +252,7 @@ def _serialize_smart(smart_playlist):
         'preset_type': smart_playlist.preset_type,
         'rules': [
             {'field': rule.field, 'operator': rule.operator, 'value': rule.value, 'value_2': rule.value_2}
-            for rule in smart_playlist.rules.order_by('order')
+            for rule in smart_playlist.backup_rules
         ],
     }
 
@@ -237,59 +272,175 @@ def _serialize_channel(channel):
 
 def _serialize_user_config(user):
     from user.models import UserConfig
-    config, _ = UserConfig.objects.get_or_create(user=user)
+    config = UserConfig.objects.filter(user=user).first() or UserConfig(user=user)
     return {field: getattr(config, field) for field in _USER_CONFIG_FIELDS}
 
 
 # ------------------------------------------------------------------------- restore
 
-def _validate_envelope(data):
-    if not isinstance(data, dict):
-        raise BackupValidationError('Invalid backup: expected a JSON object')
-    if data.get('schema_version') != SCHEMA_VERSION:
-        raise BackupValidationError(f'Unsupported backup version (expected {SCHEMA_VERSION})')
-    if data.get('app') != APP_NAME:
-        raise BackupValidationError('This file is not a SoundWave backup')
-
-    unknown = set(data.keys()) - _ALLOWED_TOP_LEVEL_KEYS
-    if unknown:
-        raise BackupValidationError(f'Unknown fields in backup: {", ".join(sorted(unknown))}')
-
-    _reject_over_cap(data.get('audio'), MAX_AUDIO, 'audio')
-    _reject_over_cap(data.get('playlists'), MAX_PLAYLISTS, 'playlists')
-    _reject_over_cap(data.get('smart_playlists'), MAX_SMART_PLAYLISTS, 'smart_playlists')
-    _reject_over_cap(data.get('channels'), MAX_CHANNELS, 'channels')
-
-    total_items = sum(len(_as_list(p.get('items'))) for p in _as_list(data.get('playlists')) if isinstance(p, dict))
-    if total_items > MAX_PLAYLIST_ITEMS:
-        raise BackupValidationError('Backup has too many playlist items')
+def check_file_size(size):
+    if size > MAX_BACKUP_BYTES:
+        raise BackupValidationError(f'Backup exceeds the {MAX_BACKUP_BYTES}-byte file limit.', status_code=413)
 
 
-def _reject_over_cap(value, cap, label):
-    if value is None:
-        return
-    if not isinstance(value, list):
-        raise BackupValidationError(f'Invalid backup: "{label}" must be a list')
-    if len(value) > cap:
-        raise BackupValidationError(f'Backup has too many {label} (limit {cap})')
+def _records(data, key):
+    records = data.get(key, [])
+    if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
+        raise BackupValidationError(f'Invalid backup: "{key}" must be a list of objects.')
+    return records
 
 
-def restore_backup(request, data, dry_run=False):
-    """Validate then either preview (dry-run counts) or apply the restore.
+def _unique_keys(rows, field, max_length):
+    keys = set()
+    for row in rows:
+        key = row.get(field)
+        if not _valid_natural_key(key) or len(key) > max_length or key in keys:
+            raise BackupValidationError(f'Invalid or duplicate {field} in backup.')
+        keys.add(key)
+    return keys
 
-    Ownership is taken solely from request.user. Returns a summary dict of counts.
-    """
-    _validate_envelope(data)
-    user = request.user
 
-    audio_list = _as_list(data.get('audio'))
-    playlist_list = _as_list(data.get('playlists'))
-    smart_list = _as_list(data.get('smart_playlists'))
-    channel_list = _as_list(data.get('channels'))
+def _check_storage(model, rows):
+    """Catch lossy casts and PostgreSQL column limits even when exporting from SQLite."""
+    fields = {field.name: field for field in model._meta.fields if not field.primary_key}
+    for row in rows:
+        for key, value in row.items():
+            field = fields.get(key)
+            if field is None or (value is None and field.null):
+                continue
+            if isinstance(field, models.BooleanField) and type(value) is not bool:
+                raise BackupValidationError(f'Expected true or false for {key}.')
+            if isinstance(field, models.IntegerField) and (type(value) is not int or not -(2**31) <= value < 2**31):
+                raise BackupValidationError(UNSTORABLE_VALUE_MESSAGE)
+            if isinstance(field, (models.CharField, models.TextField)):
+                if not isinstance(value, str) or '\x00' in value or (field.max_length and len(value) > field.max_length):
+                    raise BackupValidationError(UNSTORABLE_VALUE_MESSAGE)
 
+
+def _smart_definition(entry):
+    """Never trim, coerce or discard part of a rule set to make it pass validation."""
+    from playlist.serializers_smart import SmartPlaylistDefinitionSerializer
+
+    serializer = SmartPlaylistDefinitionSerializer(data=entry)
+    if not serializer.is_valid():
+        raise BackupValidationError('Invalid smart playlist or rule. Repair the definition before retrying.')
+    for field, value in serializer.validated_data.items():
+        if entry.get(field) != value:
+            raise BackupValidationError(f'Restoring this smart playlist would change its {field}.')
+    return serializer
+
+
+def _validate_records(data):
+    """Check references and fidelity across all parts, including the legacy merge policies."""
+    from audio.models import Audio
+    from channel.models import Channel
+    from playlist.models import Playlist, PlaylistItem
+    from user.models import UserConfig
+
+    warnings = set()
+    audio = data['audio']
+    _check_storage(Audio, audio)
+    _check_storage(Playlist, data['playlists'])
+    track_ids = _unique_keys(audio, 'youtube_id', 50)
+    _unique_keys(data['playlists'], 'playlist_id', 100)
+    for playlist in data['playlists']:
+        items = _records(playlist, 'items')
+        if not _unique_keys(items, 'youtube_id', 50) <= track_ids:
+            raise BackupValidationError('A playlist refers to a track missing from the backup.')
+        _check_storage(PlaylistItem, items)
+
+    names = set()
+    for smart in data['smart_playlists']:
+        if type(smart.get('is_system', False)) is not bool:
+            raise BackupValidationError('Invalid system smart playlist flag.')
+        if smart.get('is_system'):
+            warnings.add('System smart playlists are managed by the destination and will be skipped.')
+            continue
+        _smart_definition(smart)
+        if smart['name'] in names:
+            raise BackupValidationError('Duplicate smart playlist name in backup.')
+        names.add(smart['name'])
+
+    channels = [row for row in data['channels'] if _valid_natural_key(row.get('channel_id'))]
+    if len(channels) != len(data['channels']):
+        warnings.add('Channels with invalid IDs will be skipped.')
+    _check_storage(Channel, channels)
+    _unique_keys(channels, 'channel_id', 50)
+    if any(p.get('playlist_type', 'youtube') == '' for p in data['playlists']):
+        warnings.add('Playlists without a type will use YouTube.')
+    if any(c.get('download_quality', 'auto') == '' for c in channels):
+        warnings.add('Channels without a download quality will use automatic quality.')
+    if any(_clamp_sync_depth(c.get('sync_depth')) != c.get('sync_depth', 50) for c in channels):
+        warnings.add('Unsupported channel sync depths will be set to 50.')
+    if any(_as_rating(a.get('rating')) != a.get('rating', 0) for a in audio):
+        warnings.add('Invalid ratings will be treated as unrated.')
+    if any(a.get(key) is not None and _as_datetime(a[key]) is None
+           for a in audio for key in ('published_date', 'last_played')):
+        warnings.add('Invalid track dates will use the default values.')
+    config = data.get('user_config', {})
+    valid_config = _config_values(config) if isinstance(config, dict) else {}
+    _check_storage(UserConfig, [valid_config])
+    if valid_config != config:
+        warnings.add('Unrecognized or incorrectly typed settings will be skipped.')
+    return sorted(warnings)
+
+
+def _validate_envelope(data, *, recover_legacy=False, raw_size=0):
+    """Return checked sections, whether v1 limits were exceeded, and legacy warnings."""
+    if not isinstance(data, dict) or data.get('app') != APP_NAME:
+        raise BackupValidationError('This file is not a SoundWave backup.')
+    version = data.get('schema_version')
+    if type(version) is not int or version not in (SCHEMA_VERSION, 2):
+        raise BackupValidationError('Unsupported backup version (expected 1 or 2).')
+    size = max(raw_size, len(backup_format.encode(data)))
+    check_file_size(size)
+    limits = _section_limits()
+    if version == 2:
+        data = backup_format.unpack(data, limits, MAX_PART_BYTES, MAX_PARTS)
+    elif set(data) - _ALLOWED_TOP_LEVEL_KEYS:
+        raise BackupValidationError('Unknown fields in backup.')
+
+    sections = {key: _records(data, key) for key in limits if key != 'user_config'}
+    if 'user_config' in data:
+        sections['user_config'] = data['user_config']
+    scale = 2 if version == 2 or recover_legacy else 1
+    counts = [(key, len(sections[key]), limit) for key, limit in limits.items() if key != 'user_config']
+    item_count = sum(len(_records(p, 'items')) for p in sections['playlists'])
+    rule_count = max((len(_records(s, 'rules')) for s in sections['smart_playlists']), default=0)
+    counts.extend([('playlist items', item_count, MAX_PLAYLIST_ITEMS),
+                   ('rules per smart playlist', rule_count, MAX_RULES_PER_SMART)])
+    oversized = size > MAX_PART_BYTES
+    for label, count, limit in counts:
+        if count > limit * scale:
+            raise BackupValidationError(f'Backup has too many {label} (limit {limit * scale}).')
+        oversized = oversized or count > limit
+    if oversized and scale == 1:
+        raise BackupValidationError('This v1 file exceeds 5 MiB. Use Settings to recover it.', status_code=413)
+    warnings = _validate_records(sections)
+    if version == 2 and warnings:
+        raise BackupValidationError(' '.join(warnings))
+    return sections, oversized, warnings
+
+
+def restore_backup(request, data, dry_run=False, *, recover_legacy=False, raw_size=0):
+    """Validate every part before previewing or applying one owner-scoped definition."""
+    sections, oversized, warnings = _validate_envelope(data, recover_legacy=recover_legacy, raw_size=raw_size)
+    args = (sections['audio'], sections['playlists'], sections['smart_playlists'], sections['channels'])
     if dry_run:
-        return _preview(user, audio_list, playlist_list, smart_list, channel_list)
-    return _apply(request, audio_list, playlist_list, smart_list, channel_list, data.get('user_config'))
+        summary = _preview(request.user, *args)
+        if summary['audio_new'] < summary['audio_total']:
+            warnings.append('Existing tracks keep their metadata and ratings. Missing favorites and ratings are added.')
+        if summary['channels_new'] < summary['channels_total']:
+            warnings.append('Existing channels will keep their settings.')
+        if summary['smart_playlists_new'] < summary['smart_playlists_total']:
+            warnings.append('Existing smart playlists with matching names will keep their current rules.')
+        if summary['playlists_new'] < summary['playlists_total']:
+            warnings.append('Existing playlists keep their settings and positions. Only missing tracks are added.')
+        if data['schema_version'] == 1 and oversized:
+            warnings.append('Keep the original. Large legacy records may exceed the limits for a new export.')
+        summary.update(warnings=warnings, legacy_recovery=data['schema_version'] == 1 and oversized)
+        return summary
+    return _apply(request, *args, sections.get('user_config'))
 
 
 def _preview(user, audio_list, playlist_list, smart_list, channel_list):
@@ -299,7 +450,6 @@ def _preview(user, audio_list, playlist_list, smart_list, channel_list):
     from playlist.models import Playlist
     from playlist.models_smart import SmartPlaylist
     from channel.models import Channel
-    from download.models import DownloadQueue
 
     backup_audio_ids = {a.get('youtube_id') for a in audio_list if isinstance(a, dict) and _valid_natural_key(a.get('youtube_id'))}
     valid_playlists = [p for p in playlist_list if isinstance(p, dict) and _valid_natural_key(p.get('playlist_id'))]
@@ -311,16 +461,9 @@ def _preview(user, audio_list, playlist_list, smart_list, channel_list):
     ]
 
     existing_audio_ids = set(Audio.objects.filter(owner=user).values_list('youtube_id', flat=True))
-    downloaded_ids = set(Audio.objects.filter(owner=user).exclude(file_path='').values_list('youtube_id', flat=True))
-    active_queue_ids = set(
-        DownloadQueue.objects.filter(owner=user, youtube_id__in=backup_audio_ids)
-        .exclude(status='failed').values_list('youtube_id', flat=True)
-    )
     existing_playlists = set(Playlist.objects.filter(owner=user).values_list('playlist_id', flat=True))
     existing_channels = set(Channel.objects.filter(owner=user).values_list('channel_id', flat=True))
     existing_smart_names = set(SmartPlaylist.objects.filter(owner=user).values_list('name', flat=True))
-
-    downloads = [yid for yid in backup_audio_ids if yid not in downloaded_ids and yid not in active_queue_ids]
 
     return {
         'audio_total': len(backup_audio_ids),
@@ -331,34 +474,50 @@ def _preview(user, audio_list, playlist_list, smart_list, channel_list):
         'smart_playlists_new': len([s for s in valid_smart if s.get('name') not in existing_smart_names]),
         'channels_total': len(valid_channels),
         'channels_new': len([c for c in valid_channels if c.get('channel_id') not in existing_channels]),
-        'downloads_to_enqueue': min(len(downloads), MAX_DOWNLOAD_ENQUEUE),
+        'downloads_to_enqueue': len(_download_plan(user, audio_list)),
     }
 
 
 def _apply(request, audio_list, playlist_list, smart_list, channel_list, user_config):
-    user = request.user
+    from user.models import Account
+
     summary = {
         'channels_created': 0,
         'audio_created': 0,
         'playlists_created': 0,
         'playlist_items_created': 0,
         'smart_playlists_created': 0,
-        'downloads_enqueued': 0,
     }
 
     try:
         with transaction.atomic():
+            # Serialize imports with one another and with publication for this account.
+            user = Account.objects.select_for_update(no_key=True).get(pk=request.user.pk)
             _restore_user_config(user, user_config)
             _restore_channels(user, channel_list, summary)
             audio_map = _restore_audio(user, audio_list, summary)
             _restore_playlists(user, playlist_list, audio_map, summary)
             _restore_smart_playlists(request, smart_list, summary)
+            queue_ids = _enqueue_downloads(user, _download_plan(user, audio_list, lock=True))
     except (DataError, OverflowError, UnicodeEncodeError) as error:
         raise BackupValidationError(UNSTORABLE_VALUE_MESSAGE) from error
 
-    # Enqueue AFTER commit so the worker sees the committed placeholder rows.
-    _enqueue_downloads(user, audio_list, summary)
+    # Keep notification errors outside the import error handler. An enclosing transaction
+    # can still roll back, in which case Django discards the callback.
+    summary.update(downloads_enqueued=len(queue_ids), downloads_dispatched=0, downloads_deferred=len(queue_ids))
+    if queue_ids:
+        transaction.on_commit(lambda: _notify_downloads(user.pk, queue_ids, summary))
     return summary
+
+
+def _config_values(config):
+    return {
+        key: value for key, value in config.items()
+        if (key == 'extra_settings' and isinstance(value, dict))
+        or (key in _USER_CONFIG_INT_FIELDS and type(value) is int)
+        or (key in _USER_CONFIG_BOOL_FIELDS and isinstance(value, bool))
+        or (key in _USER_CONFIG_STR_FIELDS and isinstance(value, str))
+    }
 
 
 def _restore_user_config(user, user_config):
@@ -366,22 +525,8 @@ def _restore_user_config(user, user_config):
         return
     from user.models import UserConfig
     config, _ = UserConfig.objects.get_or_create(user=user)
-    for field in _USER_CONFIG_FIELDS:
-        if field not in user_config:
-            continue
-        value = user_config[field]
-        if field == 'extra_settings':
-            if isinstance(value, dict):
-                config.extra_settings = value
-        elif field in _USER_CONFIG_INT_FIELDS:
-            if isinstance(value, int) and not isinstance(value, bool):
-                setattr(config, field, value)
-        elif field in _USER_CONFIG_BOOL_FIELDS:
-            if isinstance(value, bool):
-                setattr(config, field, value)
-        elif field in _USER_CONFIG_STR_FIELDS:
-            if isinstance(value, str):
-                setattr(config, field, value)
+    for field, value in _config_values(user_config).items():
+        setattr(config, field, value)
     config.save()
 
 
@@ -456,27 +601,6 @@ def _restore_audio(user, audio_list, summary):
     return audio_map
 
 
-def _resolve_audio(user, youtube_id, audio_map):
-    if youtube_id in audio_map:
-        return audio_map[youtube_id]
-    from audio.models import Audio
-    audio_obj, _ = Audio.objects.get_or_create(
-        owner=user,
-        youtube_id=youtube_id,
-        defaults={
-            'title': '',
-            'channel_id': '',
-            'channel_name': '',
-            'duration': 0,
-            'file_path': '',
-            'file_size': 0,
-            'published_date': timezone.now(),
-        },
-    )
-    audio_map[youtube_id] = audio_obj
-    return audio_obj
-
-
 def _restore_playlists(user, playlist_list, audio_map, summary):
     from playlist.models import Playlist, PlaylistItem
     for entry in playlist_list:
@@ -502,7 +626,7 @@ def _restore_playlists(user, playlist_list, audio_map, summary):
         for item in _as_list(entry.get('items')):
             if not isinstance(item, dict) or not _valid_natural_key(item.get('youtube_id')):
                 continue
-            audio_obj = _resolve_audio(user, item['youtube_id'], audio_map)
+            audio_obj = audio_map[item['youtube_id']]
             _, item_created = PlaylistItem.objects.get_or_create(
                 playlist=playlist,
                 audio=audio_obj,
@@ -511,84 +635,128 @@ def _restore_playlists(user, playlist_list, audio_map, summary):
             if item_created:
                 summary['playlist_items_created'] += 1
 
+        # Even an unchanged membership can already have a file in this library.
+        transaction.on_commit(lambda pk=playlist.pk: Playlist.recount(pk, user.pk), robust=True)
+
 
 def _restore_smart_playlists(request, smart_list, summary):
-    from playlist.models_smart import SmartPlaylist, SmartPlaylistRule
-    from playlist.serializers_smart import SmartPlaylistCreateSerializer
+    from playlist.models_smart import SmartPlaylist
 
     user = request.user
     existing_names = set(SmartPlaylist.objects.filter(owner=user).values_list('name', flat=True))
-
-    # Drop only invalid rules / default invalid enums, so one bad rule (e.g. from a newer
-    # app version) does not discard the whole playlist and its valid rules.
-    valid_rule_fields = {choice[0] for choice in SmartPlaylistRule._meta.get_field('field').choices}
-    valid_rule_operators = {choice[0] for choice in SmartPlaylistRule._meta.get_field('operator').choices}
-    valid_match_modes = {choice[0] for choice in SmartPlaylist._meta.get_field('match_mode').choices}
-    valid_order_bys = {choice[0] for choice in SmartPlaylist._meta.get_field('order_by').choices}
-
     for entry in smart_list:
-        if not isinstance(entry, dict) or entry.get('is_system'):
+        if entry.get('is_system') or entry['name'] in existing_names:
             continue
-        name = entry.get('name')
-        if not isinstance(name, str) or not name.strip() or name in existing_names:
-            continue
-
-        rules = [
-            rule for rule in _as_list(entry.get('rules'))
-            if isinstance(rule, dict)
-            and rule.get('field') in valid_rule_fields
-            and rule.get('operator') in valid_rule_operators
-        ][:MAX_RULES_PER_SMART]
-
-        match_mode = _as_str(entry.get('match_mode'))
-        order_by = _as_str(entry.get('order_by'))
-        payload = {
-            'name': name,
-            'description': _as_str(entry.get('description')),
-            'icon': _as_str(entry.get('icon')) or 'auto_awesome',
-            'color': _as_str(entry.get('color')) or '#7C3AED',
-            'match_mode': match_mode if match_mode in valid_match_modes else 'all',
-            'order_by': order_by if order_by in valid_order_bys else '-downloaded_date',
-            'limit': _as_optional_int(entry.get('limit')),
-            'rules': [{key: _as_str(rule.get(key)) for key in _RULE_FIELDS} for rule in rules],
-        }
-        serializer = SmartPlaylistCreateSerializer(data=payload, context={'request': request})
-        if not serializer.is_valid():
-            logger.info('[Restore] Skipping invalid smart playlist "%s": %s', name, serializer.errors)
-            continue
-        serializer.save(owner=user)
-        existing_names.add(name)
+        _smart_definition(entry).save(owner=user)
+        existing_names.add(entry['name'])
         summary['smart_playlists_created'] += 1
 
 
-def _enqueue_downloads(user, audio_list, summary):
+def _download_plan(user, audio_list, *, lock=False, missing_only=False):
+    """Match both video IDs and manual links that have not acquired an ID yet."""
     from audio.models import Audio
-    from download.claims import requeue_if_failed
+    from download.models import DownloadQueue
+    from task.tasks import is_deleted_or_private_entry, is_permanently_unavailable
+
+    candidates = {
+        entry['youtube_id']: entry for entry in audio_list
+        if _valid_natural_key(entry['youtube_id']) and not is_deleted_or_private_entry(entry)
+    }
+    existing = Audio.objects.filter(owner=user, youtube_id__in=candidates)
+    for audio in existing.values('youtube_id', 'file_path', 'title'):
+        if audio['file_path'] or is_deleted_or_private_entry(audio):
+            candidates.pop(audio['youtube_id'])
+
+    urls = {f'https://www.youtube.com/watch?v={video}': video for video in candidates}
+    queued = DownloadQueue.objects.filter(owner=user).filter(
+        models.Q(youtube_id__in=candidates) | models.Q(url__in=urls)
+    ).order_by('pk')
+    if lock:
+        queued = queued.select_for_update()
+    restart = {}
+    for row in queued:
+        video = urls.get(row.url, row.youtube_id)
+        if (missing_only or row.status not in ('failed', 'completed')
+                or is_deleted_or_private_entry({'title': row.title})
+                or is_permanently_unavailable(row.error_message)):
+            candidates.pop(video, None)
+        else:
+            restart[video] = row
+    return [(entry, restart.get(video)) for video, entry in candidates.items()][:MAX_DOWNLOAD_ENQUEUE]
+
+
+def _enqueue_downloads(user, plan):
+    """Save all eligible work inside the caller's transaction without contacting the broker."""
+    from download.models import DownloadQueue
+
+    queue_ids = []
+    for entry, row in plan:
+        video = entry['youtube_id']
+        if row is None:
+            row, created = DownloadQueue.objects.get_or_create(
+                owner=user, url=f'https://www.youtube.com/watch?v={video}',
+                defaults={
+                    'youtube_id': video, 'title': entry.get('title', ''),
+                    'channel_name': entry.get('channel_name', ''), 'auto_start': True,
+                },
+            )
+            if not created:
+                continue
+        else:
+            # A retry must be eligible for the pending sweep even if the last attempt was recent.
+            row.status = 'pending'
+            row.auto_start = True
+            row.started_date = row.completed_date = None
+            row.source_channel_id = None
+            row.save(update_fields=['status', 'auto_start', 'started_date', 'completed_date', 'source_channel_id'])
+        queue_ids.append(row.pk)
+    return queue_ids
+
+
+def _notify_downloads(owner_id, queue_ids, summary):
     from download.models import DownloadQueue
     from task.tasks import download_audio_task
 
-    downloaded_ids = set(Audio.objects.filter(owner=user).exclude(file_path='').values_list('youtube_id', flat=True))
-    enqueued = 0
-    for entry in audio_list:
-        if enqueued >= MAX_DOWNLOAD_ENQUEUE:
+    pending = DownloadQueue.objects.filter(pk__in=queue_ids, owner_id=owner_id, status='pending', auto_start=True)
+    pending_ids = set(pending.values_list('pk', flat=True))
+    summary['downloads_deferred'] = len(pending_ids)
+    for queue_id in queue_ids:
+        if queue_id not in pending_ids:
+            continue
+        try:
+            download_audio_task.delay(queue_id)
+        except (BrokerError, RedisError, OSError) as error:
+            # Stop after the first outage. Beat resumes pending work without blocking a large import.
+            logger.warning(
+                'Restore deferred %d download notifications (%s)', summary['downloads_deferred'], type(error).__name__,
+            )
             break
-        if not isinstance(entry, dict) or not _valid_natural_key(entry.get('youtube_id')):
-            continue
-        youtube_id = entry['youtube_id']
-        if youtube_id in downloaded_ids:
-            continue
-        queue_item, created = DownloadQueue.objects.get_or_create(
-            owner=user,
-            url=f'https://www.youtube.com/watch?v={youtube_id}',
-            defaults={
-                'youtube_id': youtube_id,
-                'title': _as_str(entry.get('title')),
-                'channel_name': _as_str(entry.get('channel_name')),
-                'auto_start': True,
-            },
-        )
-        if created or queue_item.status == 'failed':
-            requeue_if_failed(queue_item)
-            download_audio_task.delay(queue_item.id)
-            enqueued += 1
-    summary['downloads_enqueued'] = enqueued
+        summary['downloads_dispatched'] += 1
+        summary['downloads_deferred'] -= 1
+
+
+def reconcile_restore_downloads(owner_id, *, apply=False):
+    """Fill gaps from interrupted restores. Leave every existing queue decision alone."""
+    from audio.models import Audio
+    from user.models import Account
+
+    last_pk = 0
+    count = 0
+    while True:
+        with transaction.atomic():
+            owners = Account.objects.filter(pk=owner_id)
+            if apply:
+                owners = owners.select_for_update(no_key=True)
+            owner = owners.first()
+            if owner is None:
+                return count
+            tracks = Audio.objects.filter(owner=owner, pk__gt=last_pk, file_path='').order_by('pk')
+            if apply:
+                tracks = tracks.select_for_update()
+            batch = list(tracks.values('pk', 'youtube_id', 'title', 'channel_name')[:500])
+            if not batch:
+                return count
+            plan = _download_plan(owner, batch, lock=apply, missing_only=True)
+            # The normal pending sweep delivers these jobs even when the broker is offline now.
+            count += len(_enqueue_downloads(owner, plan)) if apply else len(plan)
+            last_pk = batch[-1]['pk']
