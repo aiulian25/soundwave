@@ -15,14 +15,18 @@ import re
 import logging
 import secrets
 import time
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
+from threading import Lock, RLock
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import signing
-from django.core.cache import cache
+from django.core.cache import caches
+from django.core.cache.backends.redis import RedisCache
 from django.http import StreamingHttpResponse, HttpResponse, Http404, HttpResponseForbidden
 from django.utils.http import http_date
 from pathlib import Path
+from redis.exceptions import RedisError
 from rest_framework.exceptions import AuthenticationFailed
 from common.expiring_token import ExpiringTokenAuthentication
 from common.rate_limiter import get_client_ip
@@ -164,23 +168,53 @@ def range_file_iterator(file_obj, offset=0, chunk_size=8192, length=None):
         yield data
 
 
-def stream_file_iterator(file_obj, offset=0, chunk_size=8192, length=None, on_close=None, on_chunk=None):
-    """Iterate file chunks, calling on_chunk before each, and always run cleanup when streaming ends."""
-    try:
-        for chunk in range_file_iterator(file_obj, offset=offset, chunk_size=chunk_size, length=length):
-            if on_chunk:
-                on_chunk()
-            yield chunk
-    finally:
-        try:
-            file_obj.close()
-        except Exception:
-            pass
-        if on_close:
+class _FileStream:
+    """Django registers close() immediately, even if the client never reads a chunk."""
+
+    def __init__(self, file_obj, chunks, on_close, on_chunk):
+        self._file = file_obj
+        self._chunks = chunks
+        self._on_close = on_close
+        self._on_chunk = on_chunk
+        self._closed = False
+        # A concurrent close must not be followed by a late renewal.
+        self._lock = RLock()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        with self._lock:
+            if self._closed:
+                raise StopIteration
             try:
-                on_close()
-            except Exception:
-                pass
+                chunk = next(self._chunks)
+                if self._on_chunk:
+                    self._on_chunk()
+                return chunk
+            except BaseException:
+                # Includes EOF. Propagate read errors after releasing resources.
+                self.close()
+                raise
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._file.close()
+            except OSError:
+                logger.warning("Failed to close streaming media file", exc_info=True)
+            finally:
+                if self._on_close:
+                    self._on_close()
+
+
+def stream_file_iterator(file_obj, offset=0, chunk_size=8192, length=None, on_close=None, on_chunk=None):
+    """Return a single-pass iterator with explicit, idempotent cleanup."""
+    chunks = range_file_iterator(file_obj, offset=offset, chunk_size=chunk_size, length=length)
+    return _FileStream(file_obj, chunks, on_close, on_chunk)
 
 
 _STREAM_SLOT_KEY = 'media_stream_slot:{scope}:{index}'
@@ -188,6 +222,18 @@ _MIN_STREAM_SLOT_TTL_SECONDS = 30
 # How many times per slot lifetime a stream that is still sending renews its slot.
 _STREAM_SLOT_RENEWALS_PER_LIFETIME = 3
 _STREAM_SLOT_TOKEN_BYTES = 8
+# LocMemCache shares its keys across threads. Serialize acquisition with the
+# ownership check and mutation below. Redis performs those operations server-side.
+_local_slot_lock = Lock()
+_REDIS_UPDATE_SLOT = """
+local owner = redis.call('GET', KEYS[1])
+if ARGV[2] == '0' then
+    if owner == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+elseif not owner or owner == ARGV[1] then
+    return redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+end
+return 0
+"""
 
 
 @dataclass
@@ -220,15 +266,42 @@ def _acquire_media_stream_slot(request, user):
     token = secrets.token_hex(_STREAM_SLOT_TOKEN_BYTES)
 
     try:
-        for index in range(limit):
-            key = _STREAM_SLOT_KEY.format(scope=scope, index=index)
-            if cache.add(key, token, timeout=ttl):
-                return _StreamSlot(key, token, ttl, time.monotonic()), None
+        backend = caches['default']
+        with nullcontext() if isinstance(backend, RedisCache) else _local_slot_lock:
+            for index in range(limit):
+                key = _STREAM_SLOT_KEY.format(scope=scope, index=index)
+                if backend.add(key, token, timeout=ttl):
+                    return _StreamSlot(key, token, ttl, time.monotonic()), None
         return None, f"Too many concurrent media streams (limit: {limit})"
     except Exception as exc:
         # Fail open if cache is unavailable so playback remains usable.
         logger.warning("Media rate-limit backend unavailable; allowing request: %s", exc)
         return None, None
+
+
+def _update_media_stream_slot(slot, *, renew):
+    """Renew or release only our lease. A stalled reader may retake a vacant slot."""
+    try:
+        backend = caches['default']
+        if isinstance(backend, RedisCache):
+            # Match the prefixed key and serialized value written by Django's add().
+            key = backend.make_and_validate_key(slot.key)
+            client = backend._cache
+            token = client._serializer.dumps(slot.token)
+            client.get_client(key, write=True).eval(_REDIS_UPDATE_SLOT, 1, key, token, slot.ttl if renew else 0)
+            return
+
+        with _local_slot_lock:
+            if backend.get(slot.key) == slot.token:
+                if renew:
+                    backend.touch(slot.key, slot.ttl)
+                else:
+                    backend.delete(slot.key)
+            elif renew:
+                backend.add(slot.key, slot.token, timeout=slot.ttl)
+    except (RedisError, OSError):
+        # Leave the TTL in force if the cache goes down during playback.
+        logger.warning("Could not update media stream slot", exc_info=True)
 
 
 def _renew_media_stream_slot(slot):
@@ -239,27 +312,42 @@ def _renew_media_stream_slot(slot):
     if now - slot.renewed_at < slot.ttl / _STREAM_SLOT_RENEWALS_PER_LIFETIME:
         return
     slot.renewed_at = now
-    try:
-        if cache.get(slot.key) == slot.token:
-            cache.touch(slot.key, slot.ttl)
-        else:
-            # Expired while this stream was stalled: take the place back if it is still free.
-            cache.add(slot.key, slot.token, timeout=slot.ttl)
-    except Exception:
-        pass
+    _update_media_stream_slot(slot, renew=True)
 
 
 def _release_media_stream_slot(slot):
     """Free this stream's slot, and only if it is still this stream's."""
-    if not slot:
-        return
-    try:
-        # ponytail: get-then-delete, not atomic; a slot expiring between the two could free a
-        # newer stream's place. Use a Redis compare-and-delete script if that window ever matters.
-        if cache.get(slot.key) == slot.token:
-            cache.delete(slot.key)
-    except Exception:
-        pass
+    if slot:
+        _update_media_stream_slot(slot, renew=False)
+
+
+def _resolve_byte_range(header: str, size: int) -> range | None:
+    """Return the requested bytes, an empty range for 416, or None to serve the whole file."""
+    match = re.fullmatch(r'[ \t]*bytes[ \t]*=[ \t]*(\d*)-(\d*)[ \t]*', header, re.IGNORECASE | re.ASCII)
+    if not match:
+        return None
+
+    first, last = match.groups()
+    if not first and not last:
+        return None
+
+    # A header may contain more digits than int() accepts. Compare normalized
+    # decimals before clipping so even a reversed range beyond EOF is ignored.
+    def bounded(digits):
+        return size if len(digits) > len(str(size)) else int(digits or '0')
+
+    left = first.lstrip('0')
+    right = last.lstrip('0')
+    if not first:
+        return range(max(0, size - bounded(right)), size)
+    if last and (len(right), right) < (len(left), left):
+        return None
+
+    start = bounded(left)
+    if start >= size:
+        return range(0)
+    # HTTP's last position is inclusive. A missing or oversized end means EOF.
+    return range(start, min(size, bounded(right) + 1) if last else size)
 
 
 def serve_media_with_range(request, path, document_root):
@@ -328,21 +416,9 @@ def serve_media_with_range(request, path, document_root):
         logger.debug(f"Media file not found: {path}")
         raise Http404(f"Media file not found: {path}")
     
-    # Get file size
-    file_size = full_path.stat().st_size
+    file_stat = full_path.stat()
+    file_size = file_stat.st_size
 
-    # Limit concurrent media streaming requests per user/IP to reduce abuse.
-    stream_slot, stream_limit_error = _acquire_media_stream_slot(request, user)
-    if stream_limit_error:
-        logger.warning("Blocked media request for %s: %s", path, stream_limit_error)
-        response = HttpResponse(stream_limit_error, status=429)
-        response['Retry-After'] = '5'
-        return response
-    
-    # Get Range header
-    range_header = request.META.get('HTTP_RANGE', '').strip()
-    range_match = re.match(r'bytes=(\d+)-(\d*)', range_header)
-    
     # Determine content type
     content_type = 'application/octet-stream'
     ext = full_path.suffix.lower()
@@ -358,75 +434,52 @@ def serve_media_with_range(request, path, document_root):
         '.opus': 'audio/opus',
     }
     content_type = content_types.get(ext, content_type)
-    
-    # Open file
-    try:
-        file_obj = open(full_path, 'rb')
-    except OSError:
-        _release_media_stream_slot(stream_slot)
-        raise Http404(f"Media file not found: {path}")
-    
-    # Handle Range request (for seeking)
-    if range_match:
-        start = int(range_match.group(1))
-        end = range_match.group(2)
-        end = int(end) if end else file_size - 1
-        
-        # Validate range
-        if start >= file_size or end >= file_size or start > end:
-            file_obj.close()
-            _release_media_stream_slot(stream_slot)
-            response = HttpResponse(status=416)  # Range Not Satisfiable
-            response['Content-Range'] = f'bytes */{file_size}'
-            return response
-        
-        # Calculate content length for this range
-        length = end - start + 1
-        
-        # Create streaming response with partial content
-        response = StreamingHttpResponse(
-            stream_file_iterator(
-                file_obj,
-                offset=start,
-                length=length,
-                on_close=lambda: _release_media_stream_slot(stream_slot),
-                on_chunk=lambda: _renew_media_stream_slot(stream_slot),
-            ),
-            status=206,  # Partial Content
-            content_type=content_type,
-        )
-        response['Content-Length'] = str(length)
-        response['Content-Range'] = f'bytes {start}-{end}/{file_size}'
-        response['Accept-Ranges'] = 'bytes'
-        
-    else:
-        # Serve entire file
-        response = StreamingHttpResponse(
-            stream_file_iterator(
-                file_obj,
-                on_close=lambda: _release_media_stream_slot(stream_slot),
-                on_chunk=lambda: _renew_media_stream_slot(stream_slot),
-            ),
-            content_type=content_type,
-        )
-        response['Content-Length'] = str(file_size)
-        response['Accept-Ranges'] = 'bytes'
-    
-    # Caching headers. Use `private`: this media is per-user (ownership enforced by
-    # user_can_access_media above), so it must NEVER be stored by shared/proxy/CDN
-    # caches and served to another tenant. `private` still lets the browser's own HTTP
-    # cache — and the Service Worker Cache Storage, which is independent of
-    # Cache-Control — cache it for seek/offline performance.
-    response['Cache-Control'] = 'private, max-age=3600'
-    response['Last-Modified'] = http_date(full_path.stat().st_mtime)
-    
-    # Add Content-Disposition for download fallback
-    response['Content-Disposition'] = f'inline; filename="{full_path.name}"'
-    
-    # iOS Safari specific headers for better audio streaming
-    response['X-Content-Type-Options'] = 'nosniff'
 
-    # APP-11: no wildcard CORS here. Same-origin playback (the SPA + Service Worker)
-    # needs no CORS headers. Any legitimate cross-origin use is handled centrally by
-    # corsheaders, which reflects only CORS_ALLOWED_ORIGINS (never "*" with creds).
-    return response
+    # Limit concurrent media streaming requests per user/IP to reduce abuse.
+    stream_slot, stream_limit_error = _acquire_media_stream_slot(request, user)
+    if stream_limit_error:
+        logger.warning("Blocked media request for %s: %s", path, stream_limit_error)
+        response = HttpResponse(stream_limit_error, status=429)
+        response['Retry-After'] = '5'
+        return response
+
+    # Keep ownership here until a complete response can take over cleanup.
+    with ExitStack() as setup:
+        setup.callback(_release_media_stream_slot, stream_slot)
+        byte_range = _resolve_byte_range(request.META.get('HTTP_RANGE', ''), file_size)
+        try:
+            file_obj = open(full_path, 'rb')
+        except OSError:
+            raise Http404(f"Media file not found: {path}")
+        setup.callback(file_obj.close)
+
+        if byte_range is not None and not byte_range:
+            response = HttpResponse(status=416)
+            response['Content-Range'] = f'bytes */{file_size}'
+            response['Content-Length'] = '0'
+            response['Accept-Ranges'] = 'bytes'
+            return response
+
+        stream = stream_file_iterator(
+            file_obj,
+            offset=byte_range.start if byte_range else 0,
+            length=len(byte_range) if byte_range else None,
+            on_close=lambda: _release_media_stream_slot(stream_slot),
+            on_chunk=lambda: _renew_media_stream_slot(stream_slot),
+        )
+        response = StreamingHttpResponse(stream, status=206 if byte_range else 200, content_type=content_type)
+        response['Content-Length'] = str(len(byte_range) if byte_range else file_size)
+        if byte_range:
+            response['Content-Range'] = f'bytes {byte_range.start}-{byte_range.stop - 1}/{file_size}'
+        response['Accept-Ranges'] = 'bytes'
+
+        # This media is per-user. Keep it out of shared/proxy/CDN caches while
+        # allowing the browser's private cache and offline playback.
+        response['Cache-Control'] = 'private, max-age=3600'
+        response['Last-Modified'] = http_date(file_stat.st_mtime)
+        response['Content-Disposition'] = f'inline; filename="{full_path.name}"'
+        response['X-Content-Type-Options'] = 'nosniff'
+
+        # APP-11: no wildcard CORS here. corsheaders reflects only allowed origins.
+        setup.pop_all()
+        return response

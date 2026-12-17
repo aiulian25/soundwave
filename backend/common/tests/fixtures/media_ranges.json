@@ -1,0 +1,59 @@
+[
+  {
+    "source": "0123456789",
+    "cases": [
+      {"range": null, "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=0-0", "status": 206, "body": "0", "contentRange": "bytes 0-0/10"},
+      {"range": "bytes=2-4", "status": 206, "body": "234", "contentRange": "bytes 2-4/10"},
+      {"range": "bytes=7-9", "status": 206, "body": "789", "contentRange": "bytes 7-9/10"},
+      {"range": "bytes=7-10", "status": 206, "body": "789", "contentRange": "bytes 7-9/10"},
+      {"range": "bytes=7-15", "status": 206, "body": "789", "contentRange": "bytes 7-9/10"},
+      {"range": "bytes=8-100", "status": 206, "body": "89", "contentRange": "bytes 8-9/10"},
+      {"range": "bytes=9-9", "status": 206, "body": "9", "contentRange": "bytes 9-9/10"},
+      {"range": "bytes=5-", "status": 206, "body": "56789", "contentRange": "bytes 5-9/10"},
+      {"range": "bytes=0-", "status": 206, "body": "0123456789", "contentRange": "bytes 0-9/10"},
+      {"range": "bytes=-1", "status": 206, "body": "9", "contentRange": "bytes 9-9/10"},
+      {"range": "bytes=-3", "status": 206, "body": "789", "contentRange": "bytes 7-9/10"},
+      {"range": "bytes=-10", "status": 206, "body": "0123456789", "contentRange": "bytes 0-9/10"},
+      {"range": "bytes=-20", "status": 206, "body": "0123456789", "contentRange": "bytes 0-9/10"},
+      {"range": "BYTES=2-4", "status": 206, "body": "234", "contentRange": "bytes 2-4/10"},
+      {"range": " bytes = 0007-09 ", "status": 206, "body": "789", "contentRange": "bytes 7-9/10"},
+      {"range": "bytes\t=\t7-9", "status": 206, "body": "789", "contentRange": "bytes 7-9/10"},
+      {"range": "bytes=\u00a07-9", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=7-18446744073709551616", "status": 206, "body": "789", "contentRange": "bytes 7-9/10"},
+      {"range": "bytes=-18446744073709551616", "status": 206, "body": "0123456789", "contentRange": "bytes 0-9/10"},
+      {"range": "bytes=10-", "status": 416, "body": "", "contentRange": "bytes */10"},
+      {"range": "bytes=10-20", "status": 416, "body": "", "contentRange": "bytes */10"},
+      {"range": "bytes=20-", "status": 416, "body": "", "contentRange": "bytes */10"},
+      {"range": "bytes=-0", "status": 416, "body": "", "contentRange": "bytes */10"},
+      {"range": "bytes=-000", "status": 416, "body": "", "contentRange": "bytes */10"},
+      {"range": "bytes=9007199254740992-9007199254740993", "status": 416, "body": "", "contentRange": "bytes */10"},
+      {"range": "bytes=abc", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "items=0-1", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=-", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=5-2", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=12-4", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=7-02", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=7-9junk", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=7-no", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=7-9,0-1", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=0-1,3-4", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=0-1, -1", "status": 200, "body": "0123456789", "contentRange": null},
+      {"range": "bytes=9007199254740993-9007199254740992", "status": 200, "body": "0123456789", "contentRange": null}
+    ]
+  },
+  {
+    "source": "",
+    "cases": [
+      {"range": null, "status": 200, "body": "", "contentRange": null},
+      {"range": "bytes=0-0", "status": 416, "body": "", "contentRange": "bytes */0"},
+      {"range": "bytes=0-", "status": 416, "body": "", "contentRange": "bytes */0"},
+      {"range": "bytes=-5", "status": 416, "body": "", "contentRange": "bytes */0"},
+      {"range": "bytes=-0", "status": 416, "body": "", "contentRange": "bytes */0"},
+      {"range": "bytes=5-2", "status": 200, "body": "", "contentRange": null},
+      {"range": "bytes=0-1,3-4", "status": 200, "body": "", "contentRange": null}
+    ]
+  }
+]
