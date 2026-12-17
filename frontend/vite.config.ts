@@ -2,6 +2,8 @@
 import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 
+const backend = process.env.SW_PROXY_TARGET || 'http://127.0.0.1:8000'
+
 export default defineConfig({
   plugins: [react()],
   test: {
@@ -11,16 +13,13 @@ export default defineConfig({
     include: ['src/**/*.{test,spec}.{ts,tsx}'],
   },
   server: {
+    host: '127.0.0.1',
     port: 3000,
+    strictPort: true,
     proxy: {
-      '/api': {
-        target: 'http://localhost:8888',
-        changeOrigin: true,
-      },
-      '/media': {
-        target: 'http://localhost:8888',
-        changeOrigin: true,
-      },
+      // Preserve the browser's Host so proxied login and CSRF checks see the UI origin.
+      '/api': { target: backend },
+      '/media': { target: backend },
     },
   },
   build: {

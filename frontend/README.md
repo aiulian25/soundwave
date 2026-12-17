@@ -22,11 +22,13 @@ npm ci
 
 ### Run Development Server
 
+Start Django first using the [standalone setup](../README.md#standalone-development-with-django-and-vite). In a second terminal, run the following from `frontend/`.
+
 ```bash
 npm run dev
 ```
 
-The app will be available at `http://localhost:3000`
+Open `http://127.0.0.1:3000` and sign in with the account you created.
 
 ### Build for Production
 
@@ -77,9 +79,7 @@ src/
 
 ## 🔌 API Integration
 
-The frontend connects to the Django backend API at:
-- Development: `http://localhost:8000/api/`
-- Production: Configured via proxy
+Vite forwards `/api` and `/media` to `http://127.0.0.1:8000` by default. To use the [source Compose service](../README.md#build-from-source-with-docker-compose) instead, start Vite with `SW_PROXY_TARGET=http://127.0.0.1:8889 npm run dev`. The built app uses the same origin as the page.
 
 ## 📱 Responsive Design
 
@@ -99,7 +99,7 @@ The application is optimized for:
 
 ## 🔐 Authentication
 
-The login page integrates with the Django backend authentication system. Upon successful login, a token is stored in localStorage and used for subsequent API requests.
+Django sets a session cookie after login. The initial Compose account must change its password before continuing.
 
 ## 🎵 Audio Player
 

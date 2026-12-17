@@ -12,7 +12,7 @@ help:
 	@echo "make frontend  - Install frontend dependencies"
 	@echo "make backend   - Install backend dependencies"
 	@echo "make clean     - Remove containers, keeping all data"
-	@echo "make scan          - Quick image vulnerability scan (trivy/grype/hadolint)"
+	@echo "make scan          - Image and Dockerfile checks (trivy, grype and hadolint must all be installed and pass)"
 	@echo "make security-scan - Full security suite (code, deps, config, secrets, SBOM, image)"
 
 build:
@@ -45,14 +45,27 @@ clean:
 	docker compose down
 	@echo "Containers removed. Your database and audio are untouched."
 
-IMAGE_TAG ?= soundwave:latest
-
+scan: export IMAGE_TAG ?= soundwave:latest
 scan:
-	@echo "=== Scanning Docker image for vulnerabilities ==="
-	@command -v trivy >/dev/null 2>&1 && trivy image --exit-code 1 --severity HIGH,CRITICAL $(IMAGE_TAG) || echo "trivy not found — install: https://aquasecurity.github.io/trivy"
-	@command -v grype >/dev/null 2>&1 && grype $(IMAGE_TAG) --fail-on high || echo "grype not found — install: https://github.com/anchore/grype"
-	@command -v hadolint >/dev/null 2>&1 && hadolint Dockerfile || echo "hadolint not found — install: https://github.com/hadolint/hadolint"
-	@echo "=== Scan complete ==="
+	@echo "=== Scanning Docker image and Dockerfile ==="
+	@failed=0; summary='Scan summary'; \
+	run_scan_check() { \
+		tool=$$1; url=$$2; shift 2; \
+		if ! command -v "$$tool" >/dev/null 2>&1; then \
+			printf '%s is required. Install it from %s\n' "$$tool" "$$url" >&2; \
+			result=missing; failed=1; \
+		elif "$$tool" "$$@"; then \
+			result=passed; \
+		else \
+			result="failed (exit $$?)"; failed=1; \
+		fi; \
+		summary="$$summary | $$tool=$$result"; \
+	}; \
+	run_scan_check trivy https://aquasecurity.github.io/trivy image --exit-code 1 --severity HIGH,CRITICAL "$$IMAGE_TAG"; \
+	run_scan_check grype https://github.com/anchore/grype "$$IMAGE_TAG" --fail-on high; \
+	run_scan_check hadolint https://github.com/hadolint/hadolint Dockerfile; \
+	printf '%s\n' "$$summary"; \
+	exit "$$failed"
 
 # Full security suite — mirrors SECURITY_ASSESSMENT.md §8 and the CI security-scan workflow.
 # Reports are written to ./security-reports (gitignored). Pass ARGS for options, e.g.
