@@ -27,7 +27,7 @@ from audio.tasks_artwork import archive_artwork_task
 from audio.views import artwork_ticket_path
 from common.safe_http import FetchedResponse, FetchRefused, REFUSED_TOO_LARGE
 from common.streaming import make_media_ticket
-from user.models import Account
+from user.models import Account, APIKey
 
 ARTWORK_URL = 'https://i.ytimg.com/vi/ART_TEST_ID/hqdefault.jpg'
 ARTWORK_PATH = '/api/audio/{youtube_id}/artwork/'
@@ -120,6 +120,54 @@ class ArtworkProxyAuthTests(TestCase):
         fake_get.return_value = _fetched()
         self.client.force_authenticate(user=self.alice)
         resp = self.client.get(self.url_for('ART_ALICE_1'))
+        self.assertEqual(resp.status_code, 200)
+
+    # --- an API key reaches only what its scopes name --------------------------
+    def every_way_to_send(self, raw_key):
+        return {
+            'Token header': ({}, {'HTTP_AUTHORIZATION': f'Token {raw_key}'}),
+            'ApiKey header': ({}, {'HTTP_AUTHORIZATION': f'ApiKey {raw_key}'}),
+            'query parameter': ({'key': raw_key}, {}),
+        }
+
+    @mock.patch(FETCH)
+    def test_a_key_without_the_audio_scope_learns_nothing_about_the_library(self, fake_get):
+        fake_get.return_value = _fetched()
+        api_key, raw_key = APIKey.create_for_user(self.alice)
+        for scope in ('scope_stats', 'scope_channels', 'scope_playlists', 'scope_downloads'):
+            setattr(api_key, scope, True)
+        api_key.save()
+
+        for label, (query, headers) in self.every_way_to_send(raw_key).items():
+            with self.subTest(label):
+                owned = self.client.get(self.url_for('ART_ALICE_1'), query, **headers)
+                missing = self.client.get(self.url_for('NOPE_NOT_HERE'), query, **headers)
+
+                self.assertEqual((owned.status_code, missing.status_code), (403, 403))
+                self.assertEqual(owned.content, missing.content)
+        fake_get.assert_not_called()
+
+    @mock.patch(FETCH)
+    def test_a_key_with_the_audio_scope_serves_its_owners_artwork_only(self, fake_get):
+        fake_get.return_value = _fetched()
+        _make_audio(self.bob, 'ART_BOB_1')
+        api_key, raw_key = APIKey.create_for_user(self.alice)
+        api_key.scope_audio = True
+        api_key.save()
+
+        for label, (query, headers) in self.every_way_to_send(raw_key).items():
+            with self.subTest(label):
+                self.assertEqual(self.client.get(self.url_for('ART_ALICE_1'), query, **headers).status_code, 200)
+                self.assertEqual(self.client.get(self.url_for('ART_BOB_1'), query, **headers).status_code, 404)
+
+    @mock.patch(FETCH)
+    def test_a_ticket_is_enough_whatever_key_comes_with_it(self, fake_get):
+        fake_get.return_value = _fetched()
+        _api_key, raw_key = APIKey.create_for_user(self.alice)
+        ticket = self.ticket_for(self.alice, 'ART_ALICE_1')
+
+        resp = self.client.get(self.url_for('ART_ALICE_1'), {'t': ticket, 'key': raw_key})
+
         self.assertEqual(resp.status_code, 200)
 
     # --- the ticket is bound to one track -------------------------------------

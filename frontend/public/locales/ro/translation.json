@@ -2089,6 +2089,13 @@
         "backToSetup": "Înapoi la configurare",
         "verifyAndEnable": "Verifică și activează"
       },
+      "proofDialog": {
+        "passwordPrompt": "Introdu parola curentă pentru a configura autentificarea în doi pași.",
+        "password": "Parola curentă",
+        "codePrompt": "Introdu codul de 6 cifre din aplicația de autentificare. Codurile de rezervă actuale nu vor mai funcționa.",
+        "code": "Cod de verificare",
+        "continue": "Continuă"
+      },
       "disableDialog": {
         "title": "Dezactivează autentificarea în doi pași",
         "warning": "Dezactivarea autentificării în doi pași va face contul tău mai puțin sigur.",
@@ -2193,6 +2200,8 @@
       "audioCacheCleared": "Cache-ul audio a fost golit cu succes",
       "audioCacheClearFailed": "Golirea cache-ului a eșuat",
       "setup2faFailed": "Configurarea 2FA a eșuat",
+      "currentPasswordIncorrect": "Parola curentă este incorectă",
+      "tooManyAttempts": "Prea multe încercări eșuate. Te rugăm să încerci mai târziu.",
       "twoFactorEnabled": "Autentificarea în doi pași a fost activată cu succes!",
       "invalidVerificationCode": "Cod de verificare invalid",
       "twoFactorDisabled": "Autentificarea în doi pași a fost dezactivată",

@@ -361,6 +361,8 @@ docker exec soundwave python manage.py reconcile_media_sizes          # dry run
 docker exec soundwave python manage.py reconcile_media_sizes --apply  # update stored sizes
 ```
 
+Artwork kept on the server counts too. Artwork downloaded through the API by an older version has no recorded size; add `--artwork` to the same commands to fill it in.
+
 For a large library, preview one batch at a time. If the first batch prints `last_pk=812`, resume after that key.
 
 ```bash
@@ -379,7 +381,9 @@ docker exec soundwave python manage.py remove_orphan_artwork          # dry run:
 docker exec soundwave python manage.py remove_orphan_artwork --apply
 ```
 
-One download is limited by `MAX_DOWNLOAD_BYTES` (4 GiB), `MAX_DOWNLOAD_DURATION_SECONDS` (24 hours) and `MIN_FREE_DISK_BYTES` (1 GiB must stay free); all three can be set in the environment. Downloading and converting one track may take up to `DOWNLOAD_TASK_SOFT_LIMIT_SECONDS` (4 hours): converting a long mix is slow on a small server, about 30 minutes for three hours of audio; the default Original quality does not convert. Downloads run in their own worker, `DOWNLOAD_WORKER_CONCURRENCY` (2) at a time, so lyrics, artwork and syncs never wait behind them. An account can hold up to `MAX_UNFINISHED_DOWNLOADS_PER_USER` (10,000) queued downloads that have not completed; past that, links it adds itself are refused until the queue is cleared or drains. Subscriptions keep syncing, and admin accounts are not limited.
+One download is limited by `MAX_DOWNLOAD_BYTES` (4 GiB), `MAX_DOWNLOAD_DURATION_SECONDS` (24 hours) and `MIN_FREE_DISK_BYTES` (1 GiB must stay free); all three can be set in the environment. While it runs, a download reserves the most it can hold on disk at once, against both the account's quota and the free space left after other downloads' reservations: the source, plus the converted file written beside it. Converting to FLAC (Best quality) reserves the track's uncompressed size, several times what the finished file takes, so a long FLAC download needs that much room until it finishes; its quota is then settled at the real size. Downloading and converting one track may take up to `DOWNLOAD_TASK_SOFT_LIMIT_SECONDS` (4 hours): converting a long mix is slow on a small server, about 30 minutes for three hours of audio; the default Original quality does not convert. Downloads run in their own worker, `DOWNLOAD_WORKER_CONCURRENCY` (2) at a time, so lyrics, artwork and syncs never wait behind them. An account can hold up to `MAX_UNFINISHED_DOWNLOADS_PER_USER` (10,000) queued downloads that have not completed; past that, links it adds itself are refused until the queue is cleared or drains, and its subscriptions queue only what fits, picking up the rest on later syncs. Admin accounts are not limited. However long the queue is, only about 100 downloads at a time are handed to the workers; every five minutes more follow, with accounts taking turns.
+
+Artwork requests made through the API share the general worker with everything else, so an account can have one artwork download pending at a time and can queue 60 artwork and metadata jobs an hour. The web interface does not use these endpoints.
 
 ## What SoundWave contacts
 

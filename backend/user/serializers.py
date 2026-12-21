@@ -79,6 +79,16 @@ class TwoFactorVerifySerializer(serializers.Serializer):
     code = serializers.CharField(min_length=6, max_length=6)
 
 
+class TwoFactorSetupRequestSerializer(serializers.Serializer):
+    """Proof that whoever turns 2FA on is the account's owner"""
+    password = serializers.CharField(trim_whitespace=False)
+
+
+class TwoFactorProofSerializer(serializers.Serializer):
+    """An authenticator code, or one of the longer backup codes"""
+    code = serializers.CharField(min_length=6, max_length=14)
+
+
 class TwoFactorStatusSerializer(serializers.Serializer):
     """2FA status"""
     enabled = serializers.BooleanField()

@@ -272,7 +272,7 @@ class _PlaylistEntriesYDL:
     """Stand-in for yt_dlp.YoutubeDL returning one playlist entry."""
 
     def __init__(self, opts):
-        pass
+        self.params = opts
 
     def __enter__(self):
         return self

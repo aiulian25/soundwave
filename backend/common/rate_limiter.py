@@ -149,6 +149,12 @@ class SustainedRateThrottle(UserRateThrottle):
     scope = 'sustained'
 
 
+class ArtworkJobRateThrottle(UserRateThrottle):
+    """Each of these requests occupies a general worker, which syncs, lyrics and exports share."""
+    rate = '60/hour'
+    scope = 'artwork_jobs'
+
+
 # Sensitive action rate limiting for authenticated users
 SENSITIVE_ACTION_MAX_ATTEMPTS = 5
 SENSITIVE_ACTION_LOCKOUT_DURATION = 30 * 60  # 30 minutes

@@ -1,30 +1,47 @@
 """Celery tasks for artwork and metadata management"""
 from celery import shared_task
 from celery.utils.log import get_task_logger
+from django.core.cache import cache
 from django.core.files.base import ContentFile
+from django.db import transaction
 from django.db.models import Q
+from functools import partial
 import os
 from pathlib import Path
 
 from audio.models import Audio
-from audio.models_artwork import Artwork, MusicMetadata, ArtistInfo
+from audio.models_artwork import Artwork, MusicMetadata, ArtistInfo, remove_image_nothing_keeps
 from audio.artwork_images import (
     InvalidArtworkImage,
     MAX_ARTWORK_BYTES,
     decoded_mime_type,
     load_artwork_image,
+    write_artwork_file,
 )
 from common.safe_http import FetchRefused, fetch_public_url
 from channel.models import Channel
 from audio.lastfm_client import LastFMClient
 from audio.fanart_client import FanartClient
 from audio.id3_service import ID3TagService
-from audio.storage_service import ensure_private_file
+from audio.storage_service import (
+    IngestionRefused,
+    ensure_private_file,
+    lock_storage_owner,
+    refuse_if_added_bytes_exceed_quota,
+)
 from audio.artwork_archive import EXTENSION_BY_MIME_TYPE, THUMBNAIL_TYPE, archive_artwork, archive_track_artwork
 
 logger = get_task_logger(__name__)
 
-ARTWORK_FETCH_DEADLINE_SECONDS = 60
+ARTWORK_FETCH_DEADLINE_SECONDS = 20
+# The fetch checks its deadline between reads of the body, so a server that sends its headers a
+# byte at a time outlasts it. These end the task itself.
+ARTWORK_TASK_SOFT_LIMIT_SECONDS = 30
+ARTWORK_TASK_LIMIT_SECONDS = 40
+# An account has one requested download waiting or running at a time. The entry expires on its
+# own in case the task is lost before it can clear it.
+PENDING_DOWNLOAD_KEY = 'artwork_download_pending:{account_id}'
+PENDING_DOWNLOAD_EXPIRY_SECONDS = 10 * 60
 
 
 @shared_task(bind=True, max_retries=3)
@@ -319,63 +336,97 @@ def fetch_artist_artwork(self, channel_id: int):
         raise self.retry(exc=e, countdown=300)
 
 
-@shared_task(bind=True, max_retries=3)
-def download_artwork(self, artwork_id: int):
+def request_artwork_download(artwork_id, account_id):
+    """Queue a download someone asked for, unless their account has one pending already.
+
+    Returns the id of the artwork whose download is pending: this one, whether it was queued now
+    or before, or the other one that has to finish first. None if that finished just now.
+    """
+    pending_key = PENDING_DOWNLOAD_KEY.format(account_id=account_id)
+    if not cache.add(pending_key, artwork_id, PENDING_DOWNLOAD_EXPIRY_SECONDS):
+        return cache.get(pending_key)
+    try:
+        download_artwork.delay(artwork_id, requested_by=account_id)
+    except Exception:
+        cache.delete(pending_key)
+        raise
+    return artwork_id
+
+
+def _clear_pending_download(artwork_id, account_id):
+    pending_key = PENDING_DOWNLOAD_KEY.format(account_id=account_id)
+    # The entry may have expired and been taken by a later request.
+    if cache.get(pending_key) == artwork_id:
+        cache.delete(pending_key)
+
+
+def _keep_downloaded_image(artwork, image_data, extension):
+    """Write the image as this row's own file if it fits its owner's quota.
+
+    One file per row, so deleting any row frees exactly the bytes it was counted for.
+    """
+    with transaction.atomic():
+        account = lock_storage_owner(artwork.owner_id)
+        # Raises if the row was deleted during the fetch, before anything is written.
+        kept = Artwork.objects.select_for_update().get(pk=artwork.pk)
+        if account is not None:
+            refuse_if_added_bytes_exceed_quota(account, len(image_data) - (kept.file_size or 0))
+        replaced_path = kept.local_path
+        kept.local_path = write_artwork_file(f'artwork_{kept.pk}.{extension}', image_data)
+        kept.file_size = len(image_data)
+        kept.save(update_fields=['local_path', 'file_size'])
+        if replaced_path and replaced_path != kept.local_path:
+            transaction.on_commit(partial(remove_image_nothing_keeps, replaced_path))
+
+
+def _download_artwork(artwork_id):
+    artwork = Artwork.objects.get(id=artwork_id)
+
+    if not artwork.url:
+        logger.warning(f"No URL for artwork {artwork_id}")
+        return
+
+    # Artwork.url can be user-supplied through ArtworkViewSet, so the fetch is bounded and
+    # every hop validated, and only a decoded image ever reaches the disk.
+    try:
+        fetched = fetch_public_url(artwork.url, MAX_ARTWORK_BYTES, ARTWORK_FETCH_DEADLINE_SECONDS)
+        extension = EXTENSION_BY_MIME_TYPE[decoded_mime_type(fetched.content)]
+        _keep_downloaded_image(artwork, fetched.content, extension)
+    except (FetchRefused, InvalidArtworkImage, IngestionRefused) as refusal:
+        logger.warning("Refused artwork fetch for artwork %s: %s", artwork_id, refusal)
+        return
+
+    logger.info(f"Downloaded artwork {artwork_id}")
+
+    # If it's audio cover, embed in file
+    if artwork.audio and artwork.artwork_type in ['audio_cover', 'audio_thumbnail']:
+        embed_artwork_in_audio.delay(artwork.audio.id, artwork_id)
+
+
+@shared_task(
+    bind=True, max_retries=3,
+    soft_time_limit=ARTWORK_TASK_SOFT_LIMIT_SECONDS, time_limit=ARTWORK_TASK_LIMIT_SECONDS,
+)
+def download_artwork(self, artwork_id: int, requested_by: int = None):
     """
     Download artwork from URL and save locally
     
     Args:
         artwork_id: Artwork ID
+        requested_by: Account that asked for it, or None when a background fetch did. A request
+            is not retried, since whoever made it can ask again.
     """
     try:
-        artwork = Artwork.objects.get(id=artwork_id)
-        
-        if not artwork.url:
-            logger.warning(f"No URL for artwork {artwork_id}")
-            return
-
-        # Artwork.url can be user-supplied through ArtworkViewSet, so the fetch is bounded and
-        # every hop validated, and only a decoded image ever reaches the disk.
-        try:
-            fetched = fetch_public_url(artwork.url, MAX_ARTWORK_BYTES, ARTWORK_FETCH_DEADLINE_SECONDS)
-            ext = EXTENSION_BY_MIME_TYPE[decoded_mime_type(fetched.content)]
-        except (FetchRefused, InvalidArtworkImage) as refusal:
-            logger.warning("Refused artwork fetch for artwork %s: %s", artwork_id, refusal)
-            return
-        
-        # Generate filename
-        if artwork.audio:
-            filename = f"audio_{artwork.audio.id}_{artwork.artwork_type}_{artwork.source}.{ext}"
-        elif artwork.channel:
-            filename = f"channel_{artwork.channel.id}_{artwork.artwork_type}_{artwork.source}.{ext}"
-        else:
-            filename = f"artwork_{artwork.id}.{ext}"
-        
-        # Save to media directory
-        from django.conf import settings
-        artwork_dir = Path(settings.MEDIA_ROOT) / 'artwork'
-        artwork_dir.mkdir(parents=True, exist_ok=True)
-        
-        filepath = artwork_dir / filename
-        
-        with open(filepath, 'wb') as f:
-            f.write(fetched.content)
-        
-        # Update artwork record
-        artwork.local_path = str(filepath.relative_to(settings.MEDIA_ROOT))
-        artwork.save()
-        
-        logger.info(f"Downloaded artwork {artwork_id} to {filepath}")
-        
-        # If it's audio cover, embed in file
-        if artwork.audio and artwork.artwork_type in ['audio_cover', 'audio_thumbnail']:
-            embed_artwork_in_audio.delay(artwork.audio.id, artwork_id)
-        
+        _download_artwork(artwork_id)
     except Artwork.DoesNotExist:
         logger.error(f"Artwork {artwork_id} not found")
     except Exception as e:
         logger.error(f"Error downloading artwork {artwork_id}: {e}")
-        raise self.retry(exc=e, countdown=300)
+        if requested_by is None:
+            raise self.retry(exc=e, countdown=300)
+    finally:
+        if requested_by is not None:
+            _clear_pending_download(artwork_id, requested_by)
 
 
 @shared_task(bind=True)
@@ -427,6 +478,10 @@ def embed_artwork_in_audio(self, audio_id: int, artwork_id: int = None):
         if audio_path.exists():
             success = service.embed_cover_art(str(audio_path), image_data, mime_type)
             if success:
+                # The image is now part of the track's file, which counts against the quota.
+                Audio.objects.filter(pk=audio.pk, file_path=audio.file_path).update(
+                    file_size=audio_path.stat().st_size
+                )
                 logger.info(f"Embedded artwork in audio {audio_id}")
             else:
                 logger.error(f"Failed to embed artwork in audio {audio_id}")

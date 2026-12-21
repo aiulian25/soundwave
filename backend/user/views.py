@@ -28,7 +28,9 @@ from user.serializers import (
     LoginSerializer,
     UserConfigSerializer,
     TwoFactorSetupSerializer,
+    TwoFactorSetupRequestSerializer,
     TwoFactorVerifySerializer,
+    TwoFactorProofSerializer,
     TwoFactorStatusSerializer,
     APIKeySerializer,
     APIKeyCreateSerializer,
@@ -54,6 +56,8 @@ AVATAR_DIR = Path(getattr(settings, 'DATA_DIR', '/app/data')) / 'avatars'
 PRESET_AVATAR_PREFIX = 'preset_'
 # Random part of an uploaded avatar's name, so two uploads in the same second never share a file.
 AVATAR_NAME_RANDOM_BYTES = 8
+# Also counts wrong passwords given to set up 2FA, so neither offers extra guesses at the password.
+CHANGE_PASSWORD_ACTION = 'change_password'
 
 audit_log = logging.getLogger('security.audit')
 logger = logging.getLogger(__name__)
@@ -395,7 +399,7 @@ class ChangePasswordView(ApiBaseView):
         )
         
         user = request.user
-        action_type = 'change_password'
+        action_type = CHANGE_PASSWORD_ACTION
         
         # Check if locked out
         locked, remaining_seconds = is_sensitive_action_locked(user.id, action_type)
@@ -709,12 +713,60 @@ class TwoFactorStatusView(ApiBaseView):
 
 
 class TwoFactorSetupView(ApiBaseView):
-    """Setup 2FA"""
+    """Setup 2FA.
+
+    The answer holds the new secret, so a session or token is not enough to get one: it could
+    lock the owner out. The password is required, and while 2FA is enabled setup is refused.
+    Changing authenticator means disabling first, which takes a current code or a backup code.
+    """
 
     def post(self, request):
         """Generate 2FA secret and QR code"""
+        from common.rate_limiter import (
+            is_sensitive_action_locked,
+            record_sensitive_action_failure,
+            clear_sensitive_action_attempts,
+            SENSITIVE_ACTION_MAX_ATTEMPTS,
+        )
+
         user = request.user
-        
+
+        locked, remaining_seconds = is_sensitive_action_locked(user.id, CHANGE_PASSWORD_ACTION)
+        if locked:
+            return Response(
+                {
+                    'error': 'Too many failed attempts. Please try again later.',
+                    'locked': True,
+                    'remaining_seconds': remaining_seconds,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS
+            )
+
+        serializer = TwoFactorSetupRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        if not user.check_password(serializer.validated_data['password']):
+            attempts, is_now_locked, lockout_duration = record_sensitive_action_failure(
+                user.id, CHANGE_PASSWORD_ACTION
+            )
+            if is_now_locked:
+                return Response(
+                    {
+                        'error': f'Too many failed attempts. Locked for {lockout_duration // 60} minutes.',
+                        'locked': True,
+                        'remaining_seconds': lockout_duration,
+                    },
+                    status=status.HTTP_429_TOO_MANY_REQUESTS
+                )
+            return Response(
+                {
+                    'error': 'Current password is incorrect',
+                    'remaining_attempts': SENSITIVE_ACTION_MAX_ATTEMPTS - attempts,
+                },
+                status=status.HTTP_401_UNAUTHORIZED
+            )
+        clear_sensitive_action_attempts(user.id, CHANGE_PASSWORD_ACTION)
+
         # Generate new secret
         secret = generate_totp_secret()
         uri = get_totp_uri(secret, user.username)
@@ -725,9 +777,16 @@ class TwoFactorSetupView(ApiBaseView):
 
         # Store secret encrypted and codes hashed (not enabled yet). The raw
         # secret/codes are returned ONCE in this response for the user to save.
-        user.two_factor_secret = encrypt_secret(secret)
-        user.backup_codes = hash_backup_codes(backup_codes)
-        user.save()
+        # Checked by the write itself, so enabling 2FA at the same moment is not overwritten.
+        stored = Account.objects.filter(pk=user.pk, two_factor_enabled=False).update(
+            two_factor_secret=encrypt_secret(secret), backup_codes=hash_backup_codes(backup_codes),
+        )
+        if not stored:
+            audit_log.warning("Refused 2FA setup while enabled user=%s ip=%s", user.username, get_client_ip(request))
+            return Response(
+                {'error': 'Two-factor authentication is already enabled. Disable it first to set it up again.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         serializer = TwoFactorSetupSerializer({
             'secret': secret,
@@ -834,7 +893,7 @@ class TwoFactorDisableView(ApiBaseView):
                 status=status.HTTP_429_TOO_MANY_REQUESTS
             )
         
-        serializer = TwoFactorVerifySerializer(data=request.data)
+        serializer = TwoFactorProofSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         
         code = serializer.validated_data['code']

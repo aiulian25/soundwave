@@ -277,6 +277,7 @@ class RepairAndCancelTests(MediaLifecycleTestCase):
         class FakeYoutubeDL:
             def __init__(self, options):
                 self.template = options['outtmpl']
+                self.params = options
 
             def __enter__(self):
                 return self

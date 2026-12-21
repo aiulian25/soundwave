@@ -42,6 +42,8 @@ class CredentialMatrixTestCase(TestCase):
         )
         self.token_key = Token.objects.create(user=self.owner).key
         self.api_key, self.raw_api_key = APIKey.create_for_user(self.owner)
+        self.api_key.scope_audio = True  # artwork needs it
+        self.api_key.save(update_fields=['scope_audio'])
 
         self.session = Client()
         self.session.force_login(self.owner)

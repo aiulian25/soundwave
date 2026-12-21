@@ -46,6 +46,7 @@ import ThemePreview from '../components/ThemePreview';
 import VisualizerThemePreview from '../components/VisualizerThemePreview';
 import PWASettingsCard from '../components/PWASettingsCard';
 import PasskeySettings from '../components/PasskeySettings';
+import TwoFactorProofDialog from '../components/TwoFactorProofDialog';
 import UserProfileCard from '../components/UserProfileCard';
 import BackupRestoreCard from '../components/BackupRestoreCard';
 import ApiKeysCard from '../components/ApiKeysCard';
@@ -55,6 +56,15 @@ import { useSettings } from '../context/SettingsContext';
 import type { AudioQuality } from '../hooks/useUserSettings';
 import { visualizerThemes } from '../config/visualizerThemes';
 import { useTranslation } from 'react-i18next';
+
+const AUTHENTICATOR_CODE_LENGTH = 6;
+const BACKUP_CODE_LENGTH = 14;
+const UNAUTHORIZED_STATUS = 401;
+const BAD_REQUEST_STATUS = 400;
+const TOO_MANY_REQUESTS_STATUS = 429;
+
+/** What the owner has to prove who they are for. */
+type ProofPurpose = 'setup' | 'regenerate';
 
 interface TwoFactorStatus {
   enabled: boolean;
@@ -78,6 +88,8 @@ export default function SettingsPage() {
   const [setupData, setSetupData] = useState<TwoFactorSetup | null>(null);
   const [verificationCode, setVerificationCode] = useState('');
   const [disableCode, setDisableCode] = useState('');
+  const [proofPurpose, setProofPurpose] = useState<ProofPurpose | null>(null);
+  const [proofError, setProofError] = useState('');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [showBackupCodes, setShowBackupCodes] = useState(false);
@@ -140,15 +152,25 @@ export default function SettingsPage() {
     }
   };
 
-  const handleSetup2FA = async () => {
+  const askForProof = (purpose: ProofPurpose) => {
+    setError('');
+    setProofError('');
+    setProofPurpose(purpose);
+  };
+
+  const handleSetup2FA = async (password: string) => {
     try {
-      setError('');
-      const response = await userAPI.twoFactorSetup();
+      const response = await userAPI.twoFactorSetup({ password });
+      setProofPurpose(null);
       setSetupData(response.data);
-      setSetupDialogOpen(true);
       setShowBackupCodes(false);
-    } catch (err) {
-      setError(t('settings.alerts.setup2faFailed'));
+      setSetupDialogOpen(true);
+    } catch (err: any) {
+      const messageByStatus: Record<number, string> = {
+        [UNAUTHORIZED_STATUS]: t('settings.alerts.currentPasswordIncorrect'),
+        [TOO_MANY_REQUESTS_STATUS]: t('settings.alerts.tooManyAttempts'),
+      };
+      setProofError(messageByStatus[err.response?.status] ?? t('settings.alerts.setup2faFailed'));
     }
   };
 
@@ -180,17 +202,23 @@ export default function SettingsPage() {
     }
   };
 
-  const handleRegenerateCodes = async () => {
+  const handleRegenerateCodes = async (code: string) => {
     try {
-      setError('');
-      const response = await userAPI.twoFactorRegenerateCodes();
-      setSetupData({ ...setupData!, backup_codes: response.data.backup_codes });
+      const response = await userAPI.twoFactorRegenerateCodes({ code });
+      setProofPurpose(null);
+      // Shown at once: the previous codes have stopped working and these cannot be fetched again.
+      setSetupData({ secret: '', qr_code: '', backup_codes: response.data.backup_codes });
       setShowBackupCodes(true);
+      setSetupDialogOpen(true);
       setSuccess(t('settings.alerts.backupCodesRegenerated'));
       loadTwoFactorStatus();
       setTimeout(() => setSuccess(''), 3000);
-    } catch (err) {
-      setError(t('settings.alerts.regenerateBackupCodesFailed'));
+    } catch (err: any) {
+      const messageByStatus: Record<number, string> = {
+        [BAD_REQUEST_STATUS]: t('settings.alerts.invalidVerificationCode'),
+        [TOO_MANY_REQUESTS_STATUS]: t('settings.alerts.tooManyAttempts'),
+      };
+      setProofError(messageByStatus[err.response?.status] ?? t('settings.alerts.regenerateBackupCodesFailed'));
     }
   };
 
@@ -409,7 +437,7 @@ export default function SettingsPage() {
               <Button
                 variant="contained"
                 size="small"
-                onClick={handleSetup2FA}
+                onClick={() => askForProof('setup')}
                 startIcon={<SecurityIcon />}
               >
                 {t('settings.twoFactor.enableButton')}
@@ -441,7 +469,7 @@ export default function SettingsPage() {
                       variant="outlined"
                       size="small"
                       startIcon={<RefreshIcon />}
-                      onClick={handleRegenerateCodes}
+                      onClick={() => askForProof('regenerate')}
                     >
                       {t('settings.twoFactor.regenerateCodesButton')}
                     </Button>
@@ -737,9 +765,34 @@ export default function SettingsPage() {
         </CardContent>
       </Card>
 
+      {proofPurpose === 'setup' && (
+        <TwoFactorProofDialog
+          title={t('settings.twoFactor.setupDialog.title')}
+          prompt={t('settings.twoFactor.proofDialog.passwordPrompt')}
+          label={t('settings.twoFactor.proofDialog.password')}
+          kind="password"
+          error={proofError}
+          onConfirm={handleSetup2FA}
+          onClose={() => setProofPurpose(null)}
+        />
+      )}
+      {proofPurpose === 'regenerate' && (
+        <TwoFactorProofDialog
+          title={t('settings.twoFactor.regenerateCodesButton')}
+          prompt={t('settings.twoFactor.proofDialog.codePrompt')}
+          label={t('settings.twoFactor.proofDialog.code')}
+          kind="code"
+          error={proofError}
+          onConfirm={handleRegenerateCodes}
+          onClose={() => setProofPurpose(null)}
+        />
+      )}
+
       {/* Setup 2FA Dialog */}
       <Dialog open={setupDialogOpen} onClose={() => setSetupDialogOpen(false)} maxWidth="sm" fullWidth>
-        <DialogTitle>{t('settings.twoFactor.setupDialog.title')}</DialogTitle>
+        <DialogTitle>
+          {t(twoFactorStatus.enabled ? 'settings.twoFactor.backupCodesTitle' : 'settings.twoFactor.setupDialog.title')}
+        </DialogTitle>
         <DialogContent>
           {setupData && (
             <Box>
@@ -821,20 +874,24 @@ export default function SettingsPage() {
                     {t('settings.twoFactor.downloadCodesButton')}
                   </Button>
 
-                  <Button
-                    fullWidth
-                    variant="text"
-                    onClick={() => setShowBackupCodes(false)}
-                  >
-                    {t('settings.twoFactor.setupDialog.backToSetup')}
-                  </Button>
+                  {!twoFactorStatus.enabled && (
+                    <Button
+                      fullWidth
+                      variant="text"
+                      onClick={() => setShowBackupCodes(false)}
+                    >
+                      {t('settings.twoFactor.setupDialog.backToSetup')}
+                    </Button>
+                  )}
                 </>
               )}
             </Box>
           )}
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setSetupDialogOpen(false)}>{t('common.cancel')}</Button>
+          <Button onClick={() => setSetupDialogOpen(false)}>
+            {t(twoFactorStatus.enabled ? 'common.close' : 'common.cancel')}
+          </Button>
           {!showBackupCodes && (
             <Button onClick={handleVerify2FA} variant="contained" disabled={verificationCode.length !== 6}>
               {t('settings.twoFactor.setupDialog.verifyAndEnable')}
@@ -860,7 +917,7 @@ export default function SettingsPage() {
             placeholder="000000"
             value={disableCode}
             onChange={(e) => setDisableCode(e.target.value)}
-            inputProps={{ maxLength: 6 }}
+            inputProps={{ maxLength: BACKUP_CODE_LENGTH }}
           />
 
           {error && (
@@ -875,7 +932,7 @@ export default function SettingsPage() {
             onClick={handleDisable2FA}
             variant="contained"
             color="error"
-            disabled={disableCode.length !== 6}
+            disabled={![AUTHENTICATOR_CODE_LENGTH, BACKUP_CODE_LENGTH].includes(disableCode.length)}
           >
             {t('settings.twoFactor.disableDialog.disableButton')}
           </Button>

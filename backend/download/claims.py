@@ -5,6 +5,7 @@ a lease that expired, takes that away, so a stale worker can never publish or ov
 """
 
 import logging
+import math
 import threading
 import uuid
 from contextlib import contextmanager
@@ -182,19 +183,36 @@ class QueueLimitReached(Exception):
     """The owner already holds as many unfinished queue rows as one account may."""
 
 
-def _refuse_if_queue_would_overflow(account, canonical_urls):
+def _queue_room(account):
+    """How many more unfinished rows the account may hold."""
     # Accounts without a storage limit are the operators; they are not limited here either.
     if account.has_unlimited_storage:
-        return
+        return math.inf
+    # Failed and dismissed rows persist as well, so only completed downloads are left out.
+    unfinished_count = DownloadQueue.objects.filter(owner=account).exclude(status=COMPLETED_STATUS).count()
+    return max(0, settings.MAX_UNFINISHED_DOWNLOADS_PER_USER - unfinished_count)
+
+
+def lock_queue_room(owner):
+    """The room a subscription sync may fill, held for it until its transaction ends.
+
+    Call before locking the subscription or any queue row: requests and workers lock the
+    account first too.
+    """
+    if owner.has_unlimited_storage:
+        return math.inf
+    account = lock_storage_owner(owner.pk)
+    return _queue_room(account) if account else 0
+
+
+def _refuse_if_queue_would_overflow(account, canonical_urls):
     queued = DownloadQueue.objects.filter(owner=account)
     already_queued = set(queued.filter(url__in=canonical_urls).values_list('url', flat=True))
     new_row_count = len(set(canonical_urls) - already_queued)
     if new_row_count == 0:
         return
-    # Failed and dismissed rows persist as well, so only completed downloads are left out.
-    unfinished_count = queued.exclude(status=COMPLETED_STATUS).count()
-    limit = settings.MAX_UNFINISHED_DOWNLOADS_PER_USER
-    if unfinished_count + new_row_count > limit:
+    if new_row_count > _queue_room(account):
+        limit = settings.MAX_UNFINISHED_DOWNLOADS_PER_USER
         raise QueueLimitReached(
             f'Your download queue is full ({limit} unfinished downloads). Clear some or let them finish first.'
         )

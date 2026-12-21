@@ -9,9 +9,10 @@ from audio.artwork_archive import archive_track_artwork
 from common.ytdlp_session import COOKIES_FILE, INTERNAL_ADDRESS_MESSAGE, youtube_session
 from audio.storage_service import (
     DOWNLOAD_TOO_LARGE_MARKER,
+    KEEP_SOURCE_CODEC,
     IngestionRefused,
     absolute_media_path,
-    estimated_download_bytes,
+    download_budget,
     finished_download_path,
     media_file_present,
     owner_download_template,
@@ -23,11 +24,13 @@ from audio.storage_service import (
     reserve_download,
     validated_file_size,
 )
+from download.broker_room import download_message_room
 from download.claims import (
     claim_download,
     expired_claims,
     fail_claim,
     keep_claim_alive,
+    lock_queue_room,
     locked_claim,
 )
 from download.cookie_health import COOKIES_FILE_ACCESS_MARKER, COOKIES_REFRESH_MARKER
@@ -38,7 +41,8 @@ from itertools import islice
 from django.utils import timezone
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Exists, Q
+from django.db.models import Exists, F, Q, Window
+from django.db.models.functions import RowNumber
 from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist
 from importlib.util import find_spec
@@ -88,9 +92,8 @@ def _cache_playlist_video_ids(playlist, ordered_ids):
 # YouTube audio is already lossy, so every preset but 'original' re-encodes it: that costs
 # CPU and disk and cannot add quality. yt-dlp's codec 'best' keeps the source stream as it
 # is and only moves it into its own container (Opus -> .opus, AAC -> .m4a).
-_KEEP_SOURCE_CODEC = 'best'
 _QUALITY_PRESETS = {
-    'original': {'preferredcodec': _KEEP_SOURCE_CODEC},
+    'original': {'preferredcodec': KEEP_SOURCE_CODEC},
     'flac':     {'preferredcodec': 'flac'},
     'best':     {'preferredcodec': 'flac'},
     'ultra':    {'preferredcodec': 'flac'},
@@ -107,6 +110,16 @@ def _postprocessor_for_quality(quality):
     e.g. 'original' -> {'preferredcodec': 'best'}; 'high' -> {'preferredcodec':'m4a','preferredquality':'320'}.
     """
     return dict(_QUALITY_PRESETS.get((quality or '').strip().lower(), _QUALITY_PRESETS[_DEFAULT_QUALITY]))
+
+
+# yt-dlp gives these to FFmpeg as output options of the audio conversion. -fs stops FFmpeg
+# writing once the file reaches the size, so a conversion cannot outgrow its reservation.
+_CONVERSION_OUTPUT_OPTIONS = 'extractaudio+ffmpeg_o'
+_FFMPEG_SIZE_LIMIT = '-fs'
+
+
+def _conversion_size_limit(output_bytes):
+    return {_CONVERSION_OUTPUT_OPTIONS: [_FFMPEG_SIZE_LIMIT, str(output_bytes)]}
 
 
 def _stored_format(file_path):
@@ -687,7 +700,7 @@ def download_audio_task(queue_id):
             return
 
         # Honor the owner's (and originating channel's) audio-quality setting (F1).
-        quality = _resolve_download_quality(queue_item)
+        conversion = _postprocessor_for_quality(_resolve_download_quality(queue_item))
 
         refuse_if_over_quota(queue_item.owner)
 
@@ -695,13 +708,14 @@ def download_audio_task(queue_id):
             def watch_progress(progress):
                 if claim_lost.is_set():
                     raise yt_dlp.utils.DownloadCancelled('Download was cancelled')
-                if (progress.get('downloaded_bytes') or 0) > settings.MAX_DOWNLOAD_BYTES:
+                # The budget is set from the metadata, before any byte is transferred.
+                if (progress.get('downloaded_bytes') or 0) > budget.source_bytes:
                     raise IngestionRefused(f'{DOWNLOAD_TOO_LARGE_MARKER} The download is larger than allowed.')
 
             # yt-dlp options for AUDIO ONLY (no video)
             ydl_opts = {
                 'format': 'bestaudio/best',  # Best available source; postprocessor sets the codec
-                'postprocessors': [{'key': 'FFmpegExtractAudio', **_postprocessor_for_quality(quality)}],
+                'postprocessors': [{'key': 'FFmpegExtractAudio', **conversion}],
                 'outtmpl': owner_download_template(queue_item.owner_id),
                 'quiet': True,
                 'no_warnings': True,
@@ -714,15 +728,16 @@ def download_audio_task(queue_id):
                 # Metadata first, so nothing is transferred for a source that would be refused.
                 source = ydl.extract_info(queue_item.url, download=False)
                 refuse_unsuitable_source(source)
-                if not reserve_download(
-                    queue_id, queue_item.owner_id, estimated_download_bytes(source), claim_token=claim_token,
-                ):
+                budget = download_budget(source, conversion.get('preferredcodec'), conversion.get('preferredquality'))
+                if not reserve_download(queue_id, queue_item.owner_id, budget.reserved_bytes, claim_token=claim_token):
                     logger.info("download_audio_task: claim on %s was lost before transfer", queue_id)
                     return
+                # Read when FFmpeg runs, so a limit known only after the metadata still applies.
+                ydl.params['postprocessor_args'] = _conversion_size_limit(budget.output_bytes)
                 info = ydl.process_ie_result(source, download=True)
 
         file_path = finished_download_path(info)
-        file_size = validated_file_size(file_path)
+        file_size = validated_file_size(file_path, budget.output_bytes)
 
         if not _publish_download(queue_id, claim_token, info, file_path, _stored_format(file_path), file_size):
             logger.info("download_audio_task: claim on %s was lost; not publishing", queue_id)
@@ -828,8 +843,13 @@ def _channel_file_counts(channel, window_ids):
     return downloaded, available
 
 
+def _waiting_for_room_note(count):
+    return f', {count} waiting for room in the download queue' if count else ''
+
+
 def _apply_channel_listing(subscription, snapshot):
     with transaction.atomic():
+        queue_room = lock_queue_room(subscription.owner)
         channel = _lock_channel_subscription(subscription)
         if channel is None:
             return f"Channel {subscription.pk} no longer exists or sync was superseded"
@@ -842,8 +862,11 @@ def _apply_channel_listing(subscription, snapshot):
         # Get list of permanently unavailable videos (copyright, private, etc.)
         unavailable_ids = get_permanently_unavailable_ids(channel.owner)
             
+        queued_urls = set(DownloadQueue.objects.filter(owner=channel.owner).order_by().values_list('url', flat=True))
+
         # Queue only NEW videos
-        new_videos = 0
+        new_queue_ids = []
+        waiting_for_room = 0
         skipped = 0
         skipped_unavailable = 0
             
@@ -860,10 +883,19 @@ def _apply_channel_listing(subscription, snapshot):
                 skipped_unavailable += 1
                 continue
                 
+            url = f"https://www.youtube.com/watch?v={video_id}"
+            if url in queued_urls:
+                continue
+
+            # The next sync reads the listing again, so what does not fit now is not lost.
+            if len(new_queue_ids) >= queue_room:
+                waiting_for_room += 1
+                continue
+
             # This is NEW content
             queue_item, created = DownloadQueue.objects.get_or_create(
                 owner=channel.owner,
-                url=f"https://www.youtube.com/watch?v={video_id}",
+                url=url,
                 defaults={
                     'youtube_id': video_id,
                     'title': title_of(entry),
@@ -876,8 +908,11 @@ def _apply_channel_listing(subscription, snapshot):
             )
             
             if created:
-                new_videos += 1
-                transaction.on_commit(lambda pk=queue_item.pk: download_audio_task.delay(pk))
+                new_queue_ids.append(queue_item.pk)
+
+        new_videos = len(new_queue_ids)
+        for queue_id in new_queue_ids[:download_message_room()]:
+            transaction.on_commit(lambda pk=queue_id: download_audio_task.delay(pk))
             
         # Private entries with IDs still occupy a slot. Only an archived
         # file makes one of those slots playable.
@@ -901,10 +936,12 @@ def _apply_channel_listing(subscription, snapshot):
             changed_fields.append('video_count')
         channel.save(update_fields=changed_fields)
 
+        room_note = _waiting_for_room_note(waiting_for_room)
         if channel.sync_status == 'stale':
-            return f"Channel '{channel.channel_name}' sync window unverified, {new_videos} new audio(s) queued"
+            msg = f"Channel '{channel.channel_name}' sync window unverified, {new_videos} new audio(s) queued"
+            return msg + room_note
 
-        if new_videos == 0:
+        if new_videos == 0 and not waiting_for_room:
             msg = f"Channel '{channel.channel_name}' up to date ({skipped} already downloaded"
             if skipped_unavailable > 0:
                 msg += f", {skipped_unavailable} unavailable skipped"
@@ -914,7 +951,7 @@ def _apply_channel_listing(subscription, snapshot):
         msg = f"Channel '{channel.channel_name}': {new_videos} new audio(s) queued, {skipped} already downloaded"
         if skipped_unavailable > 0:
             msg += f", {skipped_unavailable} unavailable skipped"
-        return msg
+        return msg + room_note
 
 
 @shared_task(bind=True, name="subscribe_to_playlist")
@@ -1191,6 +1228,10 @@ def _apply_playlist_listing(claimed, subscription, snapshot, info, force):
     from playlist.models import PlaylistItem
 
     with transaction.atomic():
+        unlocked = claimed.select_related('owner').first()
+        if unlocked is None:
+            return None
+        queue_room = lock_queue_room(unlocked.owner)
         playlist = claimed.select_for_update().first()
         if playlist is None:
             return None
@@ -1213,6 +1254,7 @@ def _apply_playlist_listing(claimed, subscription, snapshot, info, force):
 
         # Queue only NEW videos (not already downloaded)
         queue_ids = []
+        waiting_for_room = 0
         skipped = 0
         skipped_unavailable = 0
         skipped_deleted = 0
@@ -1312,6 +1354,10 @@ def _apply_playlist_listing(claimed, subscription, snapshot, info, force):
                     queue_item = existing_queue_item
                     created = True  # Treat as newly created for triggering download
                 else:
+                    # The next sync reads the listing again, so what does not fit now is not lost.
+                    if queue_room <= 0:
+                        waiting_for_room += 1
+                        continue
                     # Create new item
                     queue_item, created = DownloadQueue.objects.select_for_update().get_or_create(
                         owner=playlist.owner,
@@ -1327,6 +1373,8 @@ def _apply_playlist_listing(claimed, subscription, snapshot, info, force):
                     if not created:
                         # get_or_create found existing row by URL — treat it like existing_queue_item
                         existing_queue_item = queue_item
+                    else:
+                        queue_room -= 1
 
                 if created:
                     queue_ids.append(queue_item.pk)
@@ -1341,7 +1389,10 @@ def _apply_playlist_listing(claimed, subscription, snapshot, info, force):
 
                     if audio_exists and not file_needs_repair:
                         skipped += 1
+                    elif queue_room <= 0:
+                        waiting_for_room += 1
                     else:
+                        queue_room -= 1
                         # Queue shows completed but audio or its file doesn't exist - reset and redownload
                         existing_queue_item.status = 'pending'
                         existing_queue_item.error_message = 'Audio missing, re-downloading'
@@ -1352,9 +1403,15 @@ def _apply_playlist_listing(claimed, subscription, snapshot, info, force):
                             'status', 'error_message', 'auto_start', 'source_playlist_id', 'source_channel_id',
                         ])
                         queue_ids.append(existing_queue_item.pk)
-                elif existing_queue_item.status == 'pending':
-                    # Re-dispatch stuck pending items (task may have been lost)
+                elif existing_queue_item.status == 'pending' and not existing_queue_item.auto_start:
+                    # Queued without being started; this subscription wants it.
+                    existing_queue_item.auto_start = True
+                    existing_queue_item.save(update_fields=['auto_start'])
                     queue_ids.append(existing_queue_item.pk)
+                elif existing_queue_item.status == 'pending':
+                    # Already wanted. resume_pending_downloads sends it again if its message was
+                    # lost; doing so here added a whole backlog to the broker on every sync.
+                    skipped += 1
                 elif existing_queue_item.status == 'downloading':
                     # Already being downloaded — don't re-dispatch, just skip
                     skipped += 1
@@ -1387,7 +1444,7 @@ def _apply_playlist_listing(claimed, subscription, snapshot, info, force):
         new_videos = len(queue_ids)
         mode = 'Force recheck' if force else 'Sync'
 
-        if new_videos == 0:
+        if new_videos == 0 and not waiting_for_room:
             msg = f"{mode} '{playlist.title}' up to date ({skipped} already downloaded"
             if skipped_deleted > 0:
                 msg += f", {skipped_deleted} deleted/private skipped"
@@ -1399,6 +1456,7 @@ def _apply_playlist_listing(claimed, subscription, snapshot, info, force):
             return msg
 
         msg = f"{mode} '{playlist.title}': {new_videos} new audio(s) queued, {skipped} already downloaded"
+        msg += _waiting_for_room_note(waiting_for_room)
         if skipped_deleted > 0:
             msg += f", {skipped_deleted} deleted/private skipped"
         if skipped_unavailable > 0:
@@ -1419,7 +1477,7 @@ def _publish_playlist_on_commit(current, playlist, snapshot, queue_ids, previous
     # Publish the lookup before any download can finish. A lost broker notification
     # leaves durable pending work for resume_pending_downloads, not a failed scan.
     transaction.on_commit(publish_listing, robust=True)
-    for queue_id in queue_ids:
+    for queue_id in queue_ids[:download_message_room()]:
         def notify(queue_id=queue_id):
             pending = DownloadQueue.objects.filter(pk=queue_id, owner_id=playlist.owner_id, status='pending')
             if pending.filter(Exists(current)).exists():
@@ -1577,8 +1635,10 @@ def retry_failed_downloads():
 @shared_task
 def resume_pending_downloads():
     """
-    Resume any pending downloads that haven't been started or are stuck.
-    Runs periodically via Celery Beat to ensure downloads continue.
+    Start pending downloads: those no message was sent for yet, and those whose message was lost.
+    Runs periodically via Celery Beat, topping up the broker to its limit.
+
+    Accounts take turns, so one with a long backlog does not hold up the others.
     """
     stuck_threshold = timezone.now() - timedelta(minutes=10)
     pending_downloads = DownloadQueue.objects.filter(
@@ -1587,11 +1647,13 @@ def resume_pending_downloads():
     ).filter(
         # Never started, or started more than 10 minutes ago (stuck)
         Q(started_date__isnull=True) | Q(started_date__lt=stuck_threshold)
-    )
+    ).annotate(
+        turn=Window(RowNumber(), partition_by=F('owner'), order_by=[F('added_date').asc(), F('pk').asc()]),
+    ).order_by('turn', 'added_date', 'pk')
     
     count = 0
-    for download in pending_downloads[:50]:  # Limit batch size
-        download_audio_task.delay(download.id)
+    for queue_id in list(pending_downloads.values_list('pk', flat=True)[:download_message_room()]):
+        download_audio_task.delay(queue_id)
         count += 1
     
     return f"Resumed {count} pending downloads"

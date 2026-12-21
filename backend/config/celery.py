@@ -36,10 +36,10 @@ app.conf.beat_schedule = {
         'task': 'task.tasks.retry_failed_downloads',
         'schedule': crontab(minute='*/30'),  # Every 30 minutes
     },
-    # Resume pending downloads that may have been lost
+    # Send workers more of the pending downloads as the ones sent before are used up
     'resume-pending-downloads': {
         'task': 'task.tasks.resume_pending_downloads',
-        'schedule': crontab(minute='*/15'),  # Every 15 minutes
+        'schedule': crontab(minute='*/5'),
     },
     # Auto-fetch lyrics every hour
     'auto-fetch-lyrics': {

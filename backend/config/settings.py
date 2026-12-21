@@ -357,7 +357,8 @@ MAX_DOWNLOAD_BYTES = int(os.environ.get('MAX_DOWNLOAD_BYTES', 4 * 1024 ** 3))
 MAX_DOWNLOAD_DURATION_SECONDS = int(os.environ.get('MAX_DOWNLOAD_DURATION_SECONDS', 24 * 60 * 60))
 MIN_FREE_DISK_BYTES = int(os.environ.get('MIN_FREE_DISK_BYTES', 1024 ** 3))
 # Queue rows one account may hold that have not completed, counting waiting, running, failed and
-# dismissed ones. Only links the account adds itself are refused; subscriptions keep syncing.
+# dismissed ones. Links the account adds itself are refused past it; a subscription queues what
+# fits and leaves the rest for a later sync.
 MAX_UNFINISHED_DOWNLOADS_PER_USER = int(os.environ.get('MAX_UNFINISHED_DOWNLOADS_PER_USER', 10_000))
 # Downloading and converting one track. A small server converts a long mix at about 6x real time,
 # so a three-hour mix needs half an hour; the worker's ten-minute default applies to other tasks.

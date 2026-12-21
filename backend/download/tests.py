@@ -602,6 +602,7 @@ class FakeYoutubeDL:
 
     def __init__(self, options):
         self.options = options
+        self.params = options
 
     def __enter__(self):
         return self

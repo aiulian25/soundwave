@@ -13,7 +13,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.fields import CharField
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -780,10 +780,10 @@ class ArtworkProxyView(APIView):
 
     The image is fetched once, by a worker, from where the track's links point and kept on disk;
     after that it never depends on, or tells, the original host. This view only reads what is
-    kept, so a slow or unreachable host cannot hold a web thread. Authorization: a session, an API key, or a
-    short-lived path-bound media ticket (`?t=`) for clients that send no cookie (OS lock screen,
-    media controls, external widgets). The lookup is owner-scoped, so this endpoint cannot be
-    used to probe which tracks an instance holds.
+    kept, so a slow or unreachable host cannot hold a web thread. Authorization: a session, an API key
+    with the audio scope, or a short-lived path-bound media ticket (`?t=`) for clients that send no
+    cookie (OS lock screen, media controls, external widgets). The lookup is owner-scoped, so this
+    endpoint cannot be used to probe which tracks an instance holds.
     """
 
     authentication_classes = [APIKeyAuthentication, SessionAuthentication]
@@ -796,6 +796,11 @@ class ArtworkProxyView(APIView):
         )
         if ticket_user is not None:
             return ticket_user
+
+        # Before any lookup, so the answer says nothing about which tracks the owner has.
+        api_key = getattr(request, 'api_key', None)
+        if api_key is not None and not api_key.scope_audio:
+            raise PermissionDenied('API key does not have permission for audio')
 
         request_user = getattr(request, 'user', None)
         if request_user is not None and request_user.is_authenticated:

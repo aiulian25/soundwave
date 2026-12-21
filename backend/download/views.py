@@ -4,6 +4,7 @@ from django.db.models import Count
 from rest_framework import serializers, status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
+from download.broker_room import download_message_room
 from download.claims import QueueLimitReached, queue_requested_downloads, requeue_for_manual_retry
 from download.cookie_health import cookie_health
 from download.models import DownloadQueue
@@ -58,7 +59,7 @@ class DownloadListView(ApiBaseView):
             raise PermissionDenied(str(refusal)) from refusal
 
         from task.tasks import download_audio_task
-        for row in rows_to_start:
+        for row in rows_to_start[:download_message_room()]:
             download_audio_task.delay(row.id)
 
         response_serializer = DownloadQueueSerializer(rows, many=True)
@@ -110,12 +111,14 @@ class RetryFailedView(ApiBaseView):
                 status='failed'
             )
             
+            from task.tasks import download_audio_task
+
+            message_room = download_message_room()
             count = 0
             for download in failed:
                 requeue_for_manual_retry(download)
-
-                from task.tasks import download_audio_task
-                download_audio_task.delay(download.id)
+                if count < message_room:
+                    download_audio_task.delay(download.id)
                 count += 1
             
             return Response({

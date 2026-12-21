@@ -714,15 +714,19 @@ def _enqueue_downloads(user, plan):
 
 
 def _notify_downloads(owner_id, queue_ids, summary):
+    from download.broker_room import download_message_room
     from download.models import DownloadQueue
     from task.tasks import download_audio_task
 
     pending = DownloadQueue.objects.filter(pk__in=queue_ids, owner_id=owner_id, status='pending', auto_start=True)
     pending_ids = set(pending.values_list('pk', flat=True))
     summary['downloads_deferred'] = len(pending_ids)
+    message_room = download_message_room()
     for queue_id in queue_ids:
         if queue_id not in pending_ids:
             continue
+        if summary['downloads_dispatched'] >= message_room:
+            break
         try:
             download_audio_task.delay(queue_id)
         except (BrokerError, RedisError, OSError) as error:

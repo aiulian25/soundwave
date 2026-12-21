@@ -2025,6 +2025,13 @@
         "backToSetup": "Back to Setup",
         "verifyAndEnable": "Verify and Enable"
       },
+      "proofDialog": {
+        "passwordPrompt": "Enter your current password to set up two-factor authentication.",
+        "password": "Current password",
+        "codePrompt": "Enter the 6-digit code from your authenticator app. Your current backup codes will stop working.",
+        "code": "Verification code",
+        "continue": "Continue"
+      },
       "disableDialog": {
         "title": "Disable Two-Factor Authentication",
         "warning": "Disabling two-factor authentication will make your account less secure.",
@@ -2127,6 +2134,8 @@
       "audioCacheCleared": "Audio cache cleared successfully",
       "audioCacheClearFailed": "Failed to clear cache",
       "setup2faFailed": "Failed to setup 2FA",
+      "currentPasswordIncorrect": "Current password is incorrect",
+      "tooManyAttempts": "Too many failed attempts. Please try again later.",
       "twoFactorEnabled": "Two-factor authentication enabled successfully!",
       "invalidVerificationCode": "Invalid verification code",
       "twoFactorDisabled": "Two-factor authentication disabled",

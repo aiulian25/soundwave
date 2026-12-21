@@ -306,10 +306,10 @@ export const userAPI = {
   passkeyRemove: (passkeyId: number) => api.delete(`/user/passkeys/${passkeyId}/`),
   // Two-Factor Authentication
   twoFactorStatus: () => api.get('/user/2fa/status/'),
-  twoFactorSetup: () => api.post('/user/2fa/setup/'),
+  twoFactorSetup: (data: { password: string }) => api.post('/user/2fa/setup/', data),
   twoFactorVerify: (data: { code: string }) => api.post('/user/2fa/verify/', data),
   twoFactorDisable: (data: { code: string }) => api.post('/user/2fa/disable/', data),
-  twoFactorRegenerateCodes: () => api.post('/user/2fa/regenerate-codes/'),
+  twoFactorRegenerateCodes: (data: { code: string }) => api.post('/user/2fa/regenerate-codes/', data),
   twoFactorDownloadCodes: () => api.get('/user/2fa/download-codes/', { responseType: 'blob' }),
   // API Keys (for widget/external access)
   listApiKeys: () => api.get('/user/api-keys/'),

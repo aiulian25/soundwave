@@ -133,6 +133,7 @@ class Account(AbstractUser):
     def stored_bytes(self):
         """Bytes of finished media, from the rows themselves so no counter can drift."""
         from audio.models import Audio
+        from audio.models_artwork import Artwork
         from audio.models_local import LocalAudio, LocalAudioPlaylist
         from django.db.models import Sum
 
@@ -141,7 +142,11 @@ class Account(AbstractUser):
         playlist_cover_bytes = LocalAudioPlaylist.objects.filter(owner=self).aggregate(
             total=Sum('cover_image_size')
         )['total'] or 0
-        return audio_bytes + (local['files'] or 0) + (local['covers'] or 0) + playlist_cover_bytes
+        artwork_bytes = sum(
+            Artwork.objects.filter(**{f'{subject}__owner': self}).aggregate(total=Sum('file_size'))['total'] or 0
+            for subject in Artwork.SUBJECT_FIELDS
+        )
+        return audio_bytes + (local['files'] or 0) + (local['covers'] or 0) + playlist_cover_bytes + artwork_bytes
 
     def storage_used_bytes(self):
         """What counts against the quota: finished media plus downloads in progress."""

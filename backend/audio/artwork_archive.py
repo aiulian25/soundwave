@@ -10,14 +10,11 @@ something with nothing kept yet). A web request never waits on another host.
 
 import hashlib
 import logging
-import os
-from pathlib import Path
 
 import requests
-from django.conf import settings
 from django.core.cache import cache
 
-from audio.artwork_images import ARTWORK_SUBDIRECTORY, InvalidArtworkImage, MAX_ARTWORK_BYTES, decoded_mime_type
+from audio.artwork_images import InvalidArtworkImage, MAX_ARTWORK_BYTES, decoded_mime_type, write_artwork_file
 from audio.models_artwork import Artwork
 from common.safe_http import FetchRefused, REFUSED_UPSTREAM_STATUS, fetch_public_url
 
@@ -96,13 +93,7 @@ def _already_tried(owner_field, subject, link, artwork_type):
 
 def _write_image(owner_field, subject, artwork_type, source, image_data, mime_type):
     filename = f'{owner_field}_{subject.id}_{artwork_type}_{source}.{EXTENSION_BY_MIME_TYPE[mime_type]}'
-    directory = Path(settings.MEDIA_ROOT) / ARTWORK_SUBDIRECTORY
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / filename
-    partial = directory / f'.{filename}.partial'
-    partial.write_bytes(image_data)
-    os.replace(partial, target)
-    return str(target.relative_to(settings.MEDIA_ROOT))
+    return write_artwork_file(filename, image_data)
 
 
 def _keep(owner_field, subject, link, artwork_type, source, priority):

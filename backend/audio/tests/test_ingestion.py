@@ -6,6 +6,7 @@ yt-dlp reports after conversion is exactly what fakes cannot prove.
 Run: python manage.py test audio.tests.test_ingestion --settings=config.settings_test
 """
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -20,6 +21,7 @@ from types import SimpleNamespace
 from unittest import mock, skipUnless
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.conf import settings
 from django.core.management import call_command
 from django.db import connection, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
@@ -27,6 +29,7 @@ from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.test import APIClient, APIRequestFactory, force_authenticate
 
+from audio import storage_service
 from audio.models import Audio
 from audio.models_local import LocalAudio
 from audio.views_local import LocalAudioViewSet
@@ -47,7 +50,7 @@ from task.tasks import (
     _publish_download,
     download_audio_task, reset_stuck_downloads, retry_failed_downloads, subscribe_to_channel, subscribe_to_playlist,
 )
-from user.models import Account
+from user.models import Account, UserConfig
 
 GIGABYTE = 1024 ** 3
 MIB = 1024 ** 2
@@ -55,6 +58,26 @@ URL = 'https://www.youtube.com/watch?v=INGEST_YT_01'
 YOUTUBE_ID = 'INGEST_YT_01'
 DISK_USAGE = 'audio.storage_service.shutil.disk_usage'
 PLENTY_OF_DISK = mock.Mock(free=10 ** 13)
+# Where yt-dlp takes output options for the FFmpeg run of its audio conversion.
+CONVERSION_OUTPUT_OPTIONS = 'extractaudio+ffmpeg_o'
+FLAC_CONVERSION = {'preferredcodec': 'flac'}
+TEN_MINUTES = 600
+OPUS_SAMPLE_RATE = 48_000
+STEREO = 2
+# FFmpeg writes FLAC from decoded audio at 24 bits a sample.
+FLAC_BYTES_PER_SAMPLE = 3
+# The reservation before this change: 320 kbps, whatever the conversion.
+OLD_RESERVATION_BYTES_PER_SECOND = 40_000
+
+
+def uncompressed_bytes(seconds, channels=STEREO):
+    return seconds * OPUS_SAMPLE_RATE * channels * FLAC_BYTES_PER_SAMPLE
+
+
+def conversion_limit(options):
+    """The output size limit given to FFmpeg, or None when the conversion has none."""
+    output_options = (options.get('postprocessor_args') or {}).get(CONVERSION_OUTPUT_OPTIONS) or []
+    return int(output_options[output_options.index('-fs') + 1]) if '-fs' in output_options else None
 
 
 def wav_bytes(frames=1600):
@@ -101,6 +124,23 @@ class AccountingTests(TemporaryMediaTestCase):
                 DownloadQueue.objects.filter(pk=row.pk).update(status=status_value)
                 self.assertEqual(self.owner.storage_used_bytes(), 0)
                 row.delete()
+
+    def test_free_disk_counts_what_other_accounts_downloads_have_reserved(self):
+        stranger = Account.objects.create_user('ingest_s', 'ingest_s@test.local', 'Ingestpw_2026!')
+        theirs = DownloadQueue.objects.create(
+            owner=stranger, url=f'{URL}s', status='downloading', reserved_bytes=300 * MIB,
+        )
+        row = DownloadQueue.objects.create(owner=self.owner, url=URL)
+        token = claim_download(row.pk)
+        room_for_this_download_only = settings.MIN_FREE_DISK_BYTES + 200 * MIB
+
+        with mock.patch(DISK_USAGE, return_value=mock.Mock(free=room_for_this_download_only)):
+            with self.assertRaisesRegex(IngestionRefused, 'disk_full'):
+                reserve_download(row.pk, self.owner.pk, 100 * MIB, claim_token=token)
+            DownloadQueue.objects.filter(pk=theirs.pk).update(status='completed')
+            self.assertTrue(reserve_download(row.pk, self.owner.pk, 100 * MIB, claim_token=token))
+            # Its own earlier reservation is replaced, not counted twice.
+            self.assertTrue(reserve_download(row.pk, self.owner.pk, 200 * MIB, claim_token=token))
 
     @mock.patch(DISK_USAGE, return_value=PLENTY_OF_DISK)
     def test_replacing_an_estimate_keeps_other_claims_and_stored_bytes(self, _disk):
@@ -158,6 +198,7 @@ class FakeDownloader:
 
     def __init__(self, options):
         self.options = options
+        self.params = options
 
     def __enter__(self):
         return self
@@ -202,6 +243,13 @@ class WorkerTests(TemporaryMediaTestCase):
         path.write_bytes(wav_bytes())
         return {'requested_downloads': [{'filepath': str(path)}]}
 
+    def reserve_less_than_is_written(self, reserved_bytes=40):
+        """For tests of the check made when publishing, which must hold whatever was reserved."""
+        generous = SimpleNamespace(source_bytes=GIGABYTE, output_bytes=GIGABYTE, reserved_bytes=reserved_bytes)
+        budget = mock.patch('task.tasks.download_budget', return_value=generous)
+        budget.start()
+        self.addCleanup(budget.stop)
+
     def assert_refused_with(self, marker, transfers=0):
         download_audio_task(self.row.pk)
         self.row.refresh_from_db()
@@ -229,6 +277,7 @@ class WorkerTests(TemporaryMediaTestCase):
         self.assert_refused_with(QUOTA_EXCEEDED_MARKER)
 
     def test_actual_bytes_over_quota_are_refused_and_removed(self):
+        self.reserve_less_than_is_written()
         make_audio(self.owner, 'MOST', GIGABYTE - 1_000_000)
         Account.objects.filter(pk=self.owner.pk).update(storage_quota_gb=1)
         FakeDownloader.source = {**FakeDownloader.source, 'duration': 1}
@@ -243,6 +292,7 @@ class WorkerTests(TemporaryMediaTestCase):
         self.assertFalse(self.output_path().exists())
 
     def test_replacing_a_track_only_counts_the_difference(self):
+        self.reserve_less_than_is_written()
         existing = make_audio(self.owner, YOUTUBE_ID, GIGABYTE - 1_000)
         FakeDownloader.source = {**FakeDownloader.source, 'duration': 0.001}
         download_audio_task(self.row.pk)
@@ -306,6 +356,63 @@ class WorkerTests(TemporaryMediaTestCase):
         with override_settings(MAX_DOWNLOAD_BYTES=10):
             self.assert_refused_with(DOWNLOAD_TOO_LARGE_MARKER, transfers=1)
         self.assertEqual(kept_transferring, [], 'the hook must stop the transfer itself')
+
+    def convert_with(self, conversion):
+        patcher = mock.patch('task.tasks._postprocessor_for_quality', return_value=conversion)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_flac_conversion_reserves_its_source_and_its_uncompressed_size_before_transfer(self):
+        self.convert_with(FLAC_CONVERSION)
+        FakeDownloader.source = {
+            **FakeDownloader.source, 'duration': TEN_MINUTES, 'asr': OPUS_SAMPLE_RATE, 'audio_channels': STEREO,
+            'filesize': 10 * MIB,
+        }
+        at_transfer = {}
+
+        def record_what_was_set(options):
+            at_transfer['reserved'] = DownloadQueue.objects.get(pk=self.row.pk).reserved_bytes
+            at_transfer['output_limit'] = conversion_limit(options)
+            return self._write_real_audio(options)
+
+        FakeDownloader.result = staticmethod(record_what_was_set)
+        download_audio_task(self.row.pk)
+
+        self.assertIsNotNone(at_transfer['output_limit'], 'FFmpeg must be given a size limit')
+        self.assertGreaterEqual(at_transfer['output_limit'], uncompressed_bytes(TEN_MINUTES))
+        self.assertGreaterEqual(at_transfer['reserved'], 10 * MIB + at_transfer['output_limit'])
+
+    def test_a_conversion_cut_off_at_its_limit_is_refused_and_removed(self):
+        self.convert_with(FLAC_CONVERSION)
+        seconds = 10
+        FakeDownloader.source = {**FakeDownloader.source, 'duration': seconds, 'filesize': MIB}
+
+        def convert_like_ffmpeg(options):
+            result = self._write_real_audio(options)
+            # FFmpeg stops just past its limit; with none it writes the whole uncompressed track.
+            limit = conversion_limit(options)
+            written = limit + 1 if limit else uncompressed_bytes(seconds)
+            with self.output_path().open('r+b') as output:
+                output.truncate(written)
+            return result
+
+        FakeDownloader.result = staticmethod(convert_like_ffmpeg)
+        self.assert_refused_with(DOWNLOAD_TOO_LARGE_MARKER, transfers=1)
+        self.assertFalse(self.output_path().exists())
+        self.assertEqual(self.owner.storage_used_bytes(), 0)
+
+    def test_the_source_transfer_is_held_to_its_share_of_the_reservation(self):
+        FakeDownloader.source = {**FakeDownloader.source, 'filesize': MIB}
+        kept_transferring = []
+
+        def transfer_four_times_the_reported_size(options):
+            options['progress_hooks'][0]({'downloaded_bytes': 4 * MIB})
+            kept_transferring.append(True)
+            return self._write_real_audio(options)
+
+        FakeDownloader.result = staticmethod(transfer_four_times_the_reported_size)
+        self.assert_refused_with(DOWNLOAD_TOO_LARGE_MARKER, transfers=1)
+        self.assertEqual(kept_transferring, [])
 
     def test_outputs_that_are_not_finished_audio_never_appear_completed(self):
         def no_path(_options):
@@ -395,20 +502,21 @@ class WorkerTests(TemporaryMediaTestCase):
             self.assertEqual(self.owner.storage_used_bytes(), GIGABYTE)
             return self._write_real_audio(options)
 
-        FakeDownloader.source['duration'] = 0  # Unknown duration reserves 100 MiB.
+        # Unknown duration reserves 200 MiB: 100 MiB of source, and as much for the copy made of it.
+        FakeDownloader.source['duration'] = 0
         FakeDownloader.result = staticmethod(finish)
         download_audio_task(self.row.pk)
         self.row.refresh_from_db()
         self.assertEqual(self.row.status, 'completed', self.row.error_message)
-        self.assertEqual(self.owner.storage_used_bytes(), 924 * MIB + self.output_path().stat().st_size)
+        self.assertEqual(self.owner.storage_used_bytes(), 824 * MIB + self.output_path().stat().st_size)
 
     def test_manual_retry_at_limit_drops_a_legacy_estimate(self):
-        make_audio(self.owner, 'MOST', 924 * MIB)
+        make_audio(self.owner, 'MOST', 824 * MIB)
         DownloadQueue.objects.filter(pk=self.row.pk).update(status='failed', reserved_bytes=100 * MIB)
         self.assert_retry_at_limit(manual=True)
 
     def test_automatic_retry_at_limit_after_interrupted_transfer(self):
-        make_audio(self.owner, 'MOST', 924 * MIB)
+        make_audio(self.owner, 'MOST', 824 * MIB)
         FakeDownloader.source['duration'] = 0
         FakeDownloader.result = mock.Mock(side_effect=RuntimeError('interrupted'))
         with self.assertRaisesRegex(RuntimeError, 'interrupted'):
@@ -416,7 +524,7 @@ class WorkerTests(TemporaryMediaTestCase):
         self.assert_retry_at_limit()
 
     def test_expired_lease_retry_at_limit(self):
-        make_audio(self.owner, 'MOST', 924 * MIB)
+        make_audio(self.owner, 'MOST', 824 * MIB)
         claim_download(self.row.pk)
         DownloadQueue.objects.filter(pk=self.row.pk).update(
             reserved_bytes=100 * MIB, lease_expires_at=timezone.now() - timedelta(seconds=1),
@@ -449,8 +557,8 @@ class WorkerTests(TemporaryMediaTestCase):
         self.assertEqual(FakeDownloader.transfers, 0)
 
     def test_actual_1025_mib_is_refused_after_an_exact_fit_estimate(self):
+        self.reserve_less_than_is_written(reserved_bytes=100 * MIB)
         make_audio(self.owner, 'MOST', 924 * MIB)
-        FakeDownloader.source['duration'] = 0
 
         def larger_output(options):
             result = self._write_real_audio(options)
@@ -680,14 +788,36 @@ class ReconcileCommandTests(TemporaryMediaTestCase):
         self.assertEqual(audio.file_size, 77)
 
 
+NOISE_SECONDS = 10
+# FFmpeg writes one more packet once past its limit.
+PAST_THE_LIMIT_ALLOWANCE = 64 * 1024
+
+
+def stereo_noise_opus(folder):
+    """Independent white noise in each channel, as Opus: the worst case for FLAC to compress."""
+    target = Path(folder) / 'noise.opus'
+    noise_inputs = []
+    for seed in (1, 2):
+        noise_inputs += ['-f', 'lavfi', '-i', f'anoisesrc=d={NOISE_SECONDS}:c=white:r={OPUS_SAMPLE_RATE}:seed={seed}']
+    subprocess.run(
+        ['ffmpeg', '-v', 'error', '-y', *noise_inputs, '-filter_complex', 'amerge=inputs=2', '-c:a', 'libopus',
+         str(target)],
+        check=True,
+    )
+    return target.read_bytes()
+
+
 class _AudioHandler(BaseHTTPRequestHandler):
+    noise = b''
+
     def log_message(self, *args):
         pass
 
     def do_GET(self):
-        body = wav_bytes(frames=80_000) if self.path.endswith('.wav') else b'<html>no media here</html>'
+        bodies = {'.wav': (wav_bytes(frames=80_000), 'audio/wav'), '.opus': (_AudioHandler.noise, 'audio/ogg')}
+        body, content_type = bodies.get(Path(self.path).suffix, (b'<html>no media here</html>', 'text/html'))
         self.send_response(200)
-        self.send_header('Content-Type', 'audio/wav' if self.path.endswith('.wav') else 'text/html')
+        self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -700,6 +830,8 @@ class RealPipelineTests(TemporaryMediaTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        with tempfile.TemporaryDirectory() as folder:
+            _AudioHandler.noise = stereo_noise_opus(folder)
         cls.server = ThreadingHTTPServer(('127.0.0.1', 0), _AudioHandler)
         cls.server.daemon_threads = True
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
@@ -758,6 +890,44 @@ class RealPipelineTests(TemporaryMediaTestCase):
         row = self.download('page.html')
         self.assertEqual(row.status, 'failed')
         self.assertFalse(Audio.objects.exists())
+
+    def convert_to_flac(self):
+        UserConfig.objects.update_or_create(user=self.owner, defaults={'audio_quality': 'best'})
+
+    def test_real_flac_of_worst_case_audio_fits_the_budget_for_its_length(self):
+        self.convert_to_flac()
+
+        row = self.download('noise.opus')
+
+        self.assertEqual(row.status, 'completed', row.error_message)
+        flac = Audio.objects.get(owner=self.owner)
+        self.assertEqual(flac.audio_format, 'flac')
+        stereo_noise = {'duration': NOISE_SECONDS, 'asr': OPUS_SAMPLE_RATE, 'audio_channels': STEREO}
+        self.assertLessEqual(flac.file_size, storage_service.download_budget(stereo_noise, 'flac').output_bytes)
+        self.assertGreater(flac.file_size, NOISE_SECONDS * OLD_RESERVATION_BYTES_PER_SECOND)
+
+    def test_real_conversion_stops_at_its_limit_and_nothing_is_kept(self):
+        self.convert_to_flac()
+        output_limit = 200_000
+        sizes_written = []
+        check_the_size = storage_service.validated_file_size
+
+        def record_the_size(file_path, size_limit):
+            sizes_written.append((self.media_root / file_path).stat().st_size)
+            return check_the_size(file_path, size_limit)
+
+        small = storage_service.DownloadBudget(source_bytes=10 * MIB, output_bytes=output_limit)
+        with mock.patch('task.tasks.download_budget', return_value=small), \
+                mock.patch('task.tasks.validated_file_size', side_effect=record_the_size):
+            row = self.download('noise.opus')
+
+        self.assertEqual(row.status, 'failed')
+        self.assertIn(DOWNLOAD_TOO_LARGE_MARKER, row.error_message)
+        self.assertEqual(len(sizes_written), 1)
+        self.assertLess(sizes_written[0], output_limit + PAST_THE_LIMIT_ALLOWANCE)
+        self.assertGreater(uncompressed_bytes(NOISE_SECONDS), 10 * output_limit)
+        self.assertFalse(Audio.objects.exists())
+        self.assertEqual(list((self.media_root / 'users' / str(self.owner.pk)).iterdir()), [])
 
 
 @skipUnless(connection.vendor == 'postgresql', 'Row locking cannot be established on SQLite')
@@ -852,6 +1022,39 @@ class PostgresQuotaConcurrencyTests(TransactionTestCase):
             else:
                 self.assertIn(QUOTA_EXCEEDED_MARKER, row.error_message)
                 self.assertFalse(track.exists())
+
+    def test_two_accounts_reserving_at_once_cannot_both_spend_the_same_free_disk(self):
+        stranger = Account.objects.create_user('race_disk', 'race_disk@test.local', 'Racepw_2026!')
+        rows = [
+            DownloadQueue.objects.create(owner=owner, url=f'{URL}disk{index}')
+            for index, owner in enumerate((self.owner, stranger))
+        ]
+        tokens = [claim_download(row.pk) for row in rows]
+        reservation = 100 * MIB
+        room_for_one = mock.Mock(free=settings.MIN_FREE_DISK_BYTES + reservation + reservation // 2)
+        # Long enough for both to have read the free space if nothing makes them take turns.
+        both_read_the_free_space = threading.Barrier(2, timeout=2)
+
+        def free_space(_path):
+            try:
+                both_read_the_free_space.wait()
+            except threading.BrokenBarrierError:
+                pass
+            return room_for_one
+
+        def reserve(index):
+            try:
+                return reserve_download(rows[index].pk, rows[index].owner_id, reservation, claim_token=tokens[index])
+            except IngestionRefused as refusal:
+                return str(refusal)
+            finally:
+                connection.close()
+
+        with mock.patch(DISK_USAGE, side_effect=free_space), ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(reserve, range(2)))
+
+        self.assertEqual(outcomes.count(True), 1, outcomes)
+        self.assertEqual(len([outcome for outcome in outcomes if DISK_FULL_MARKER in str(outcome)]), 1, outcomes)
 
     def test_concurrent_publications_cannot_overspend(self):
         self.assert_concurrent_publications(70, ['completed', 'failed'], 970)

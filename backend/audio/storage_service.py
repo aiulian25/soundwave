@@ -8,10 +8,12 @@ import filecmp
 import logging
 import os
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
+from django.db.models import Sum
 from django.utils.text import get_valid_filename
 from mutagen import File as MutagenFile
 from mutagen import MutagenError
@@ -146,9 +148,26 @@ INVALID_OUTPUT_MARKER = '[invalid_output]'
 MULTI_ENTRY_TYPES = {'playlist', 'multi_video'}
 # First URL segments under /api/audio/; a track with one of these IDs could not be reached.
 RESERVED_AUDIO_IDS = {'api', 'list', 'local-audio', 'local-playlists', 'lyrics', 'lyrics-cache'}
-# 320 kbps: what the highest lossy quality settles at. Actual bytes are settled on publish.
-ESTIMATED_BYTES_PER_SECOND = 40_000
+# yt-dlp's codec for keeping the source audio as it is, only moved into its own container.
+KEEP_SOURCE_CODEC = 'best'
+# A source with no reported size is taken to be 320 kbps, above what YouTube's audio formats use.
+ESTIMATED_SOURCE_BYTES_PER_SECOND = 40_000
 ESTIMATE_FOR_UNKNOWN_DURATION_BYTES = 100 * 1024 * 1024
+# Room above a reported size, and above a lossy encoder's target bitrate, which it can overshoot.
+ESTIMATE_MARGIN = 1.5
+BYTES_PER_KILOBIT = 1000 / 8
+# yt-dlp reads a preferred quality up to this as a variable-bitrate level, not as kbps.
+HIGHEST_QUALITY_LEVEL = 10
+# Lossless output at its largest holds every decoded sample uncompressed. FFmpeg's FLAC encoder
+# stores at most 24 bits a sample, and YouTube's audio decodes at up to 48 kHz. Frame headers
+# add to that: 0.12% for white noise, measured with FFmpeg 7.1.
+LOSSLESS_BYTES_PER_SAMPLE = 3
+ASSUMED_SAMPLE_RATE = 48_000
+ASSUMED_CHANNELS = 2
+LOSSLESS_FRAME_OVERHEAD = 1.01
+LOSSLESS_HEADER_ALLOWANCE_BYTES = 64 * 1024
+# PostgreSQL advisory lock taken while a reservation reads the free space; any fixed number will do.
+DISK_RESERVATION_LOCK_KEY = 0x5357_4449_534B
 
 
 def refuse_unsuitable_source(info):
@@ -163,11 +182,59 @@ def refuse_unsuitable_source(info):
         raise IngestionRefused(f'{DOWNLOAD_TOO_LARGE_MARKER} This track is longer than the allowed duration.')
 
 
-def estimated_download_bytes(info):
+@dataclass(frozen=True)
+class DownloadBudget:
+    """What one download may hold on disk at once.
+
+    The converter writes its output beside the source and removes the source only once it has
+    finished, so both count. Each part is also the limit its writer is held to.
+    """
+    source_bytes: int
+    output_bytes: int
+
+    @property
+    def reserved_bytes(self):
+        return self.source_bytes + self.output_bytes
+
+
+def _source_bytes(info):
+    reported = info.get('filesize') or info.get('filesize_approx')
+    if reported:
+        return int(reported * ESTIMATE_MARGIN)
     duration = info.get('duration')
     if not duration:
         return ESTIMATE_FOR_UNKNOWN_DURATION_BYTES
-    return int(duration * ESTIMATED_BYTES_PER_SECOND)
+    return int(duration * ESTIMATED_SOURCE_BYTES_PER_SECOND * ESTIMATE_MARGIN)
+
+
+def _target_kbps(preferred_quality):
+    kbps = float(preferred_quality or 0)
+    return kbps if kbps > HIGHEST_QUALITY_LEVEL else None
+
+
+def _output_bytes(info, source_bytes, preferred_codec, preferred_quality):
+    if preferred_codec == KEEP_SOURCE_CODEC:
+        return source_bytes
+    duration = info.get('duration')
+    if not duration:
+        return ESTIMATE_FOR_UNKNOWN_DURATION_BYTES
+    kbps = _target_kbps(preferred_quality)
+    if kbps:
+        return int(duration * kbps * BYTES_PER_KILOBIT * ESTIMATE_MARGIN)
+    # No bitrate to go by, as for FLAC: the largest the samples can be.
+    sample_rate = info.get('asr') or ASSUMED_SAMPLE_RATE
+    channels = info.get('audio_channels') or ASSUMED_CHANNELS
+    uncompressed_bytes = duration * sample_rate * channels * LOSSLESS_BYTES_PER_SAMPLE
+    return int(uncompressed_bytes * LOSSLESS_FRAME_OVERHEAD) + LOSSLESS_HEADER_ALLOWANCE_BYTES
+
+
+def download_budget(info, preferred_codec=None, preferred_quality=None):
+    """The budget for downloading `info` and converting it as yt-dlp's audio extraction would."""
+    largest_file = settings.MAX_DOWNLOAD_BYTES
+    source_bytes = min(_source_bytes(info), largest_file)
+    codec = preferred_codec or KEEP_SOURCE_CODEC
+    output_bytes = min(_output_bytes(info, source_bytes, codec, preferred_quality), largest_file)
+    return DownloadBudget(source_bytes, output_bytes)
 
 
 def _quota_refusal(account):
@@ -186,6 +253,26 @@ def lock_storage_owner(owner_id):
 
     # Allow a takeover to check its owner foreign key at commit while we wait for its row.
     return Account.objects.select_for_update(no_key=True).filter(pk=owner_id).first()
+
+
+def _take_disk_reservation_lock():
+    """Reservations for different owners read the same free space, so they take turns.
+
+    SQLite has no such lock. It is not what production runs on, and there two owners'
+    reservations at the same moment can still both count the same free space.
+    """
+    if connection.vendor != 'postgresql':
+        return
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_advisory_xact_lock(%s)', [DISK_RESERVATION_LOCK_KEY])
+
+
+def _reserved_by_other_downloads(queue_id):
+    """Counted in full, also the part already written: free space has fallen by that part too."""
+    from download.models import DownloadQueue
+
+    others = DownloadQueue.objects.filter(status='downloading').exclude(pk=queue_id)
+    return others.aggregate(total=Sum('reserved_bytes'))['total'] or 0
 
 
 def reserve_download(queue_id, owner_id, reserved_bytes, *, claim_token):
@@ -208,7 +295,9 @@ def reserve_download(queue_id, owner_id, reserved_bytes, *, claim_token):
         if held is None:
             return False
 
-        if shutil.disk_usage(settings.MEDIA_ROOT).free - reserved_bytes < settings.MIN_FREE_DISK_BYTES:
+        _take_disk_reservation_lock()
+        free_bytes = shutil.disk_usage(settings.MEDIA_ROOT).free - _reserved_by_other_downloads(queue_id)
+        if free_bytes - reserved_bytes < settings.MIN_FREE_DISK_BYTES:
             raise IngestionRefused(f'{DISK_FULL_MARKER} Not enough free disk space for this download.')
 
         projected_usage = account.storage_used_bytes() - held + reserved_bytes
@@ -224,6 +313,14 @@ def refuse_if_settling_exceeds_quota(account, queue_item, replaced_bytes, file_s
         raise _quota_refusal(account)
 
 
+def refuse_if_added_bytes_exceed_quota(account, added_bytes):
+    """Check bytes about to be written while the caller holds the owner's lock."""
+    if added_bytes <= 0 or account.has_unlimited_storage:
+        return
+    if account.storage_used_bytes() + added_bytes > account.storage_quota_bytes:
+        raise _quota_refusal(account)
+
+
 def finished_download_path(info):
     """The relative path of the file yt-dlp reports having finished, not one inferred from a name."""
     requested = info.get('requested_downloads') or []
@@ -236,14 +333,17 @@ def finished_download_path(info):
         raise IngestionRefused(f'{INVALID_OUTPUT_MARKER} The download finished outside the media folder.') from error
 
 
-def validated_file_size(file_path):
-    """The file's real size, once it is proven to be finished audio within the limits."""
+def validated_file_size(file_path, size_limit):
+    """The file's real size, once it is proven to be finished audio within the limits.
+
+    `size_limit` is where the converter stops writing. A file that reached it was cut short.
+    """
     path = contained_media_path(file_path)
     if path is None or not path.is_file():
         raise IngestionRefused(f'{INVALID_OUTPUT_MARKER} The downloaded file is missing.')
 
     file_size = path.stat().st_size
-    if file_size > settings.MAX_DOWNLOAD_BYTES:
+    if file_size >= size_limit:
         raise IngestionRefused(f'{DOWNLOAD_TOO_LARGE_MARKER} The downloaded file is larger than allowed.')
 
     try:

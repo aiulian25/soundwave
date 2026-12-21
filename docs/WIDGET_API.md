@@ -135,7 +135,7 @@ When creating an API key, you can configure the following scopes:
 | Scope | Description |
 |-------|-------------|
 | `scope_stats` | Access to widget/stats API (default: enabled) |
-| `scope_audio` | Access to audio files API |
+| `scope_audio` | Access to audio files API, including track artwork |
 | `scope_channels` | Access to channels API |
 | `scope_playlists` | Access to playlists API |
 | `scope_downloads` | Access to downloads API |

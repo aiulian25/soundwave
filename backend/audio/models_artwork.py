@@ -33,7 +33,8 @@ class Artwork(models.Model):
         ('cover_link', 'Cover art link'),
     ]
     
-    # Related objects
+    # Related objects. An image belongs to one of them, and through it to an account.
+    SUBJECT_FIELDS = ('audio', 'channel', 'playlist')
     audio = models.ForeignKey(
         Audio,
         on_delete=models.CASCADE,
@@ -84,6 +85,11 @@ class Artwork(models.Model):
             models.Index(fields=['is_primary']),
         ]
     
+    @property
+    def owner_id(self):
+        subject = self.audio or self.channel or self.playlist
+        return subject.owner_id if subject else None
+
     @classmethod
     def embeddable_in(cls, audio):
         """Artwork of this track, or of its owner's subscription to the track's channel."""

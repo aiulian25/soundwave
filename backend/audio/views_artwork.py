@@ -1,4 +1,6 @@
 """Views for artwork and metadata management"""
+from functools import partial
+
 from rest_framework import mixins, viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -10,6 +12,8 @@ from audio.models import Audio
 from channel.models import Channel
 from audio.models_artwork import Artwork, MusicMetadata, ArtistInfo
 from audio.artwork_images import InvalidArtworkImage, load_artwork_image
+from common.permissions import WithinQuotaLimits
+from common.rate_limiter import ArtworkJobRateThrottle
 from audio.serializers_artwork import (
     ArtworkSerializer,
     MusicMetadataSerializer,
@@ -21,10 +25,15 @@ from audio.tasks_artwork import (
     fetch_artwork_for_audio,
     fetch_artist_info,
     fetch_artist_artwork,
-    download_artwork,
+    request_artwork_download,
     embed_artwork_in_audio,
     update_id3_tags_from_metadata,
 )
+
+DOWNLOAD_PENDING_MESSAGE = 'Another artwork download is in progress. Please wait for it to finish.'
+
+# For every action here that hands work to the shared workers.
+queues_a_job = partial(action, detail=True, methods=['post'], throttle_classes=[ArtworkJobRateThrottle])
 
 
 class FetchedRecordViewSet(
@@ -75,11 +84,12 @@ class ArtworkViewSet(viewsets.ModelViewSet):
         # ordering by a non-existent field raised FieldError and 500'd this endpoint.
         return queryset.order_by('-priority', '-fetched_date')
     
-    @action(detail=True, methods=['post'])
+    @queues_a_job(permission_classes=[IsAuthenticated, WithinQuotaLimits])
     def download(self, request, pk=None):
         """Download artwork from URL"""
         artwork = self.get_object()
-        download_artwork.delay(artwork.id)
+        if request_artwork_download(artwork.id, request.user.id) != artwork.id:
+            return Response({'error': DOWNLOAD_PENDING_MESSAGE}, status=status.HTTP_429_TOO_MANY_REQUESTS)
         return Response({
             'message': 'Artwork download queued',
             'artwork_id': artwork.id
@@ -129,7 +139,7 @@ class MusicMetadataViewSet(FetchedRecordViewSet):
 
         return queryset
     
-    @action(detail=True, methods=['post'])
+    @queues_a_job()
     def fetch_from_lastfm(self, request, pk=None):
         """Fetch metadata from Last.fm"""
         metadata = self.get_object()
@@ -139,7 +149,7 @@ class MusicMetadataViewSet(FetchedRecordViewSet):
             'audio_id': metadata.audio.id
         })
     
-    @action(detail=True, methods=['post'])
+    @queues_a_job()
     def update_id3_tags(self, request, pk=None):
         """Update ID3 tags in audio file"""
         metadata = self.get_object()
@@ -168,7 +178,7 @@ class ArtistInfoViewSet(FetchedRecordViewSet):
 
         return queryset
     
-    @action(detail=True, methods=['post'])
+    @queues_a_job()
     def fetch_from_lastfm(self, request, pk=None):
         """Fetch artist info from Last.fm"""
         artist_info = self.get_object()
@@ -204,7 +214,7 @@ class AudioArtworkViewSet(viewsets.ViewSet):
         
         return Response(data)
     
-    @action(detail=True, methods=['post'])
+    @queues_a_job()
     def fetch_artwork(self, request, pk=None):
         """Fetch artwork for audio"""
         audio = get_object_or_404(Audio, pk=pk, owner=request.user)
@@ -214,7 +224,7 @@ class AudioArtworkViewSet(viewsets.ViewSet):
             'audio_id': audio.id
         })
     
-    @action(detail=True, methods=['post'])
+    @queues_a_job()
     def fetch_metadata(self, request, pk=None):
         """Fetch metadata for audio"""
         audio = get_object_or_404(Audio, pk=pk, owner=request.user)
@@ -224,7 +234,7 @@ class AudioArtworkViewSet(viewsets.ViewSet):
             'audio_id': audio.id
         })
     
-    @action(detail=True, methods=['post'])
+    @queues_a_job()
     def embed_artwork(self, request, pk=None):
         """Embed artwork in audio file"""
         audio = get_object_or_404(Audio, pk=pk, owner=request.user)
@@ -280,7 +290,7 @@ class ChannelArtworkViewSet(viewsets.ViewSet):
         
         return Response(data)
     
-    @action(detail=True, methods=['post'])
+    @queues_a_job()
     def fetch_artwork(self, request, pk=None):
         """Fetch artwork for channel"""
         channel = get_object_or_404(Channel, pk=pk, owner=request.user)
@@ -290,7 +300,7 @@ class ChannelArtworkViewSet(viewsets.ViewSet):
             'channel_id': channel.id
         })
     
-    @action(detail=True, methods=['post'])
+    @queues_a_job()
     def fetch_info(self, request, pk=None):
         """Fetch artist info for channel"""
         channel = get_object_or_404(Channel, pk=pk, owner=request.user)
