@@ -20,7 +20,7 @@ export default function AdminRoute({ children }: AdminRouteProps) {
       try {
         const response = await api.get('/user/account/');
         const user = response.data;
-        setIsAdmin(user.is_admin || user.is_superuser || user.is_staff);
+        setIsAdmin(user.is_admin || user.is_superuser);
       } catch (error) {
         console.error('Error checking admin status:', error);
         setIsAdmin(false);

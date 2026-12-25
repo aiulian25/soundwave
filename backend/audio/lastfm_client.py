@@ -268,29 +268,3 @@ class LastFMClient:
             })
         
         return images
-    
-    def download_image(self, url: str, output_path: str) -> bool:
-        """
-        Download image from URL
-        
-        Args:
-            url: Image URL
-            output_path: Local path to save image
-            
-        Returns:
-            True if successful, False otherwise
-        """
-        try:
-            response = requests.get(url, timeout=30, stream=True)
-            response.raise_for_status()
-            
-            with open(output_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
-            
-            logger.info(f"Downloaded image to {output_path}")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error downloading image from {url}: {e}")
-            return False

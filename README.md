@@ -305,6 +305,7 @@ Cookies expire, and YouTube can invalidate them at any time. When a failed downl
 | `SECURE_COOKIES` | Cookie security: `auto`, `true`, or `false` | `auto` |
 | `SSL_REDIRECT` | Redirect HTTP→HTTPS (set behind an HTTPS proxy) | `False` |
 | `NUM_PROXIES` | Number of reverse proxies in front of the app, usually `1`. Unset, `X-Forwarded-For` is ignored and all clients behind a proxy share one address for login lockout and rate limiting | — (no proxy) |
+| `SW_BIND_ADDRESS` | Host address port 8889 is published on. Set `127.0.0.1` when a reverse proxy on the same host is the only way in, so no client can reach the application directly and send its own `X-Forwarded-For` | `0.0.0.0` (every interface) |
 | `TOKEN_EXPIRY_HOURS` | API token lifetime in hours | `168` (7 days) |
 | `EMAIL_HOST` | SMTP host for email change confirmations | — (off) |
 | `EMAIL_PORT` | SMTP port | `587` |

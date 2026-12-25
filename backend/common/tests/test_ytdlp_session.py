@@ -1,15 +1,18 @@
 """The cookie and extractor rules every yt-dlp session gets. Synthetic cookies, loopback only."""
 import http.server
 import os
+import shutil
 import socket
 import stat
 import tempfile
 import threading
-from unittest import mock
+from unittest import mock, skipUnless
 
 import yt_dlp
 from django.test import SimpleTestCase
 from yt_dlp.cookies import YoutubeDLCookieJar
+from yt_dlp.downloader import get_suitable_downloader
+from yt_dlp.downloader.external import FFmpegFD
 from yt_dlp.networking.exceptions import RequestError
 
 from common import ytdlp_session
@@ -319,3 +322,69 @@ class PublicPeerTests(SimpleTestCase):
             other_thread.join()
 
         self.assertEqual(elsewhere, ['allowed'])
+
+
+HLS_MANIFEST = b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n'
+
+
+class _RecordingHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.requested_paths.append(self.path)
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/vnd.apple.mpegurl')
+        self.send_header('Content-Length', str(len(HLS_MANIFEST)))
+        self.end_headers()
+        self.wfile.write(HLS_MANIFEST)
+
+    def log_message(self, *args):
+        pass
+
+
+@skipUnless(shutil.which('ffmpeg'), 'needs FFmpeg, which yt-dlp would start')
+class FfmpegDownloaderTests(SimpleTestCase):
+    """A stream on an internal address is never fetched, whichever program would do the fetching.
+
+    The loopback server stands in for an internal host: a request reaching it is the failure.
+    """
+
+    def setUp(self):
+        self.internal_host = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _RecordingHandler)
+        self.internal_host.requested_paths = []
+        threading.Thread(target=self.internal_host.serve_forever, daemon=True).start()
+        self.addCleanup(self.internal_host.server_close)
+        self.addCleanup(self.internal_host.shutdown)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.output_path = os.path.join(folder.name, 'stream.mp4')
+
+    def stream(self, protocol):
+        port = self.internal_host.server_address[1]
+        return {
+            'id': 'stream', 'title': 'stream', 'ext': 'mp4', 'protocol': protocol,
+            'url': f'http://127.0.0.1:{port}/manifest.m3u8', 'http_headers': {},
+        }
+
+    def attempt_download(self, stream, downloader_class=None):
+        with youtube_session(QUIET) as client:
+            chosen = downloader_class or get_suitable_downloader(stream, client.params)
+            try:
+                chosen(client, client.params).download(self.output_path, stream)
+            except (yt_dlp.utils.YoutubeDLError, OSError):
+                pass
+        return self.internal_host.requested_paths
+
+    def test_an_hls_stream_ffmpeg_would_fetch_by_default_is_not_fetched(self):
+        self.assertEqual(self.attempt_download(self.stream('m3u8')), [])
+
+    def test_a_natively_downloaded_hls_stream_is_not_fetched(self):
+        self.assertEqual(self.attempt_download(self.stream('m3u8_native')), [])
+
+    def test_ffmpeg_started_as_the_downloader_anyway_connects_to_nothing(self):
+        self.assertEqual(self.attempt_download(self.stream('m3u8'), FFmpegFD), [])
+
+    def test_an_hls_stream_on_an_allowed_address_still_downloads(self):
+        with mock.patch('common.ytdlp_session.is_public_ip', return_value=True):
+            requested = self.attempt_download(self.stream('m3u8'))
+
+        self.assertEqual(requested, ['/manifest.m3u8', '/segment.ts'])
+        self.assertEqual(open(self.output_path, 'rb').read(), HLS_MANIFEST)

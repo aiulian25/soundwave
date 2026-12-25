@@ -6,15 +6,20 @@ import io
 import base64
 import hashlib
 import secrets
+import time
 from cryptography.fernet import Fernet, InvalidToken
 from django.conf import settings
+from django.core.cache import cache
 from django.contrib.auth.hashers import make_password, check_password
-from reportlab.lib.pagesizes import letter
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.units import inch
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-from reportlab.lib import colors
-from datetime import datetime
+from datetime import datetime, timezone
+
+TIME_STEP_SECONDS = 30
+# A code is accepted one step either side of now, for clocks that disagree.
+ACCEPTED_STEP_DRIFTS = (-1, 0, 1)
+# The oldest step still accepted is this many before the newest one.
+OLDER_STEPS_STILL_ACCEPTED = len(ACCEPTED_STEP_DRIFTS) - 1
+# Longer than any step stays acceptable, so a used code is remembered for as long as it matters.
+USED_STEP_LIFETIME_SECONDS = TIME_STEP_SECONDS * (len(ACCEPTED_STEP_DRIFTS) + 1)
 
 
 def _fernet():
@@ -110,10 +115,39 @@ def generate_qr_code(uri):
     return f"data:image/png;base64,{img_base64}"
 
 
-def verify_totp(secret, token):
-    """Verify a TOTP token"""
-    totp = pyotp.TOTP(secret)
-    return totp.verify(token, valid_window=1)
+def _matching_time_step(totp, code):
+    """The time step whose code this is, among those accepted now, or None."""
+    now = time.time()
+    current_step = totp.timecode(datetime.fromtimestamp(now, timezone.utc))
+    for drift in ACCEPTED_STEP_DRIFTS:
+        if pyotp.utils.strings_equal(str(code), totp.at(now, counter_offset=drift)):
+            return current_step + drift
+    return None
+
+
+def _used_step_key(account_id, time_step):
+    return f'two_factor_used_step:{account_id}:{time_step}'
+
+
+def verify_account_totp(user, code):
+    """Whether this is a current authenticator code for the account that it has not used before.
+
+    An accepted code, and every older one still within the clock tolerance, is refused from
+    then on, so a code that was seen being used is of no further use to whoever saw it.
+    """
+    if not user.two_factor_secret or not code:
+        return False
+    time_step = _matching_time_step(pyotp.TOTP(decrypt_secret(user.two_factor_secret)), code)
+    if time_step is None:
+        return False
+    # add() stores only if absent, so of two requests sending one code only one is accepted.
+    if not cache.add(_used_step_key(user.pk, time_step), True, USED_STEP_LIFETIME_SECONDS):
+        return False
+    cache.set_many(
+        {_used_step_key(user.pk, time_step - age): True for age in range(1, OLDER_STEPS_STILL_ACCEPTED + 1)},
+        USED_STEP_LIFETIME_SECONDS,
+    )
+    return True
 
 
 def generate_backup_codes(count=10):
@@ -127,96 +161,3 @@ def generate_backup_codes(count=10):
         ])
         codes.append(code)
     return codes
-
-
-def generate_backup_codes_pdf(username, codes):
-    """Generate PDF with backup codes"""
-    buffer = io.BytesIO()
-    
-    # Create PDF
-    doc = SimpleDocTemplate(buffer, pagesize=letter)
-    story = []
-    styles = getSampleStyleSheet()
-    
-    # Custom styles
-    title_style = ParagraphStyle(
-        'CustomTitle',
-        parent=styles['Heading1'],
-        fontSize=24,
-        textColor=colors.HexColor('#1D3557'),
-        spaceAfter=30,
-    )
-    
-    subtitle_style = ParagraphStyle(
-        'CustomSubtitle',
-        parent=styles['Normal'],
-        fontSize=12,
-        textColor=colors.HexColor('#718096'),
-        spaceAfter=20,
-    )
-    
-    # Title
-    story.append(Paragraph('SoundWave Backup Codes', title_style))
-    story.append(Paragraph(f'User: {username}', subtitle_style))
-    story.append(Paragraph(f'Generated: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}', subtitle_style))
-    story.append(Spacer(1, 0.3 * inch))
-    
-    # Warning
-    warning_style = ParagraphStyle(
-        'Warning',
-        parent=styles['Normal'],
-        fontSize=10,
-        textColor=colors.HexColor('#E53E3E'),
-        spaceAfter=20,
-        leftIndent=20,
-        rightIndent=20,
-    )
-    story.append(Paragraph(
-        '<b>⚠️ IMPORTANT:</b> Store these codes securely. Each code can only be used once. '
-        'If you lose access to your 2FA device, you can use these codes to log in.',
-        warning_style
-    ))
-    story.append(Spacer(1, 0.3 * inch))
-    
-    # Codes table
-    data = [['#', 'Backup Code']]
-    for i, code in enumerate(codes, 1):
-        data.append([str(i), code])
-    
-    table = Table(data, colWidths=[0.5 * inch, 3 * inch])
-    table.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#4ECDC4')),
-        ('TEXTCOLOR', (0, 0), (-1, 0), colors.HexColor('#1D3557')),
-        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE', (0, 0), (-1, 0), 12),
-        ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
-        ('BACKGROUND', (0, 1), (-1, -1), colors.white),
-        ('TEXTCOLOR', (0, 1), (-1, -1), colors.HexColor('#2D3748')),
-        ('FONTNAME', (0, 1), (-1, -1), 'Courier'),
-        ('FONTSIZE', (0, 1), (-1, -1), 11),
-        ('GRID', (0, 0), (-1, -1), 1, colors.HexColor('#E2E8F0')),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('LEFTPADDING', (0, 0), (-1, -1), 10),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 10),
-        ('TOPPADDING', (0, 1), (-1, -1), 8),
-        ('BOTTOMPADDING', (0, 1), (-1, -1), 8),
-    ]))
-    story.append(table)
-    
-    # Footer
-    story.append(Spacer(1, 0.5 * inch))
-    footer_style = ParagraphStyle(
-        'Footer',
-        parent=styles['Normal'],
-        fontSize=9,
-        textColor=colors.HexColor('#A0AEC0'),
-        alignment=1,  # Center
-    )
-    story.append(Paragraph('Keep this document in a safe place', footer_style))
-    
-    # Build PDF
-    doc.build(story)
-    buffer.seek(0)
-    
-    return buffer

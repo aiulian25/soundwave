@@ -8,6 +8,10 @@ The generic extractor stays out: it fetches any page and follows redirects to wh
 which the public-address check on the first URL cannot see. Some site extractors accept a URL on
 any host too, so every connection a session opens is also held to public addresses, at the
 moment it connects: a redirect or a changed DNS answer cannot get past that.
+
+That check sees only connections this process opens. FFmpeg is a separate program, and yt-dlp
+by default hands it some streams to fetch by itself, so a session downloads with yt-dlp's own
+code, and an FFmpeg started as a downloader anyway is allowed no network protocol at all.
 """
 
 import fcntl
@@ -29,6 +33,15 @@ COOKIES_LOCK_FILE = os.path.join(tempfile.gettempdir(), 'soundwave-cookies.lock'
 PRIVATE_COOKIES_PREFIX = 'soundwave-cookies-'
 MINIMUM_COOKIE_FILE_BYTES = 100
 ALLOWED_EXTRACTORS = ['default', '-generic']
+# yt-dlp's built-in downloaders for every protocol that has one, HLS included.
+OWN_DOWNLOADERS_ONLY = {'default': 'native'}
+# What FFmpeg may open when yt-dlp still starts it to download: local data only, so it stops
+# with an error where it would have connected to whatever a manifest names.
+FFMPEG_DOWNLOADER_INPUT_ARGUMENTS = {'ffmpeg_i': ['-protocol_whitelist', 'file,crypto,data']}
+DOWNLOADER_RULES = {
+    'external_downloader': OWN_DOWNLOADERS_ONLY,
+    'external_downloader_args': FFMPEG_DOWNLOADER_INPUT_ARGUMENTS,
+}
 SOCKET_CONNECT_EVENT = 'socket.connect'
 # What a refused connection says. It travels inside yt-dlp's own error text, which is how the
 # download task recognises it.
@@ -149,9 +162,9 @@ def _private_cookie_options():
 
 @contextmanager
 def youtube_session(options):
-    """A YoutubeDL client on these options, with the cookie, extractor and address rules applied."""
+    """A YoutubeDL client on these options, with the cookie, extractor, downloader and address rules applied."""
     with _private_cookie_options() as cookie_options:
-        session_options = {**options, 'allowed_extractors': ALLOWED_EXTRACTORS, **cookie_options}
+        session_options = {**options, 'allowed_extractors': ALLOWED_EXTRACTORS, **DOWNLOADER_RULES, **cookie_options}
         with yt_dlp.YoutubeDL(session_options) as client:
             _hold_requests_to_public_peers(client)
             yield client

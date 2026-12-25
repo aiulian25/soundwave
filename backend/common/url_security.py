@@ -42,6 +42,9 @@ def _ip_is_blocked(ip: ipaddress._BaseAddress) -> bool:
         or ip.is_reserved
         or ip.is_multicast
         or ip.is_unspecified  # 0.0.0.0, ::
+        # Whatever else is not routable on the public internet, such as 100.64.0.0/10:
+        # carrier NAT, overlay networks and one cloud provider's metadata address.
+        or not ip.is_global
     )
 
 

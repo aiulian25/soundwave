@@ -4,12 +4,13 @@ from urllib.parse import urlparse
 from django.conf import settings
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.authentication import SessionAuthentication
 
 from common.authentication import CsrfExemptTokenAuthentication
+from common.permissions import CanManageUsers
 from common.readiness import readiness_report
 
 
@@ -21,7 +22,7 @@ def ping(request):
 
 class ReadinessView(APIView):
     """Whether the whole system works. /api/ping/ only says the web process answers."""
-    permission_classes = [IsAdminUser]
+    permission_classes = [CanManageUsers]
 
     def get(self, request):
         report = readiness_report()
@@ -143,9 +144,8 @@ class ApiBaseView(APIView):
         return queryset.filter(**{field: user})
 
 
-class AdminOnly(IsAdminUser):
-    """Admin only permission"""
-    pass
+class AdminOnly(CanManageUsers):
+    """The same accounts that manage users. `is_staff` only opens the optional Django admin site."""
 
 
 class AuthenticatedOwnerAccess(IsAuthenticated):

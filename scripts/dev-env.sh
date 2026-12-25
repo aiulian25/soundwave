@@ -4,6 +4,7 @@ DATA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/data/standalone"
 export DATA_DIR
 export MEDIA_ROOT="$DATA_DIR/audio"
 export EXPORT_SCRATCH_DIR="$DATA_DIR/export-scratch"
+export UPLOAD_TEMP_DIR="$DATA_DIR/upload-tmp"
 export YT_COOKIES_FILE="$DATA_DIR/cookies.txt"
 export SW_HOST=http://127.0.0.1:3000
 export CORS_ALLOWED_ORIGINS="$SW_HOST"

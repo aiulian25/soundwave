@@ -1,6 +1,6 @@
 """Serializers for admin user management"""
 from rest_framework import serializers
-from user.models import Account, UserYouTubeAccount
+from user.models import Account
 from channel.models import Channel
 from playlist.models import Playlist
 
@@ -152,44 +152,3 @@ class UserUpdateSerializer(serializers.ModelSerializer):
             'max_playlists',
             'user_notes',
         ]
-
-
-class UserYouTubeAccountSerializer(serializers.ModelSerializer):
-    """YouTube account serializer"""
-    
-    class Meta:
-        model = UserYouTubeAccount
-        fields = [
-            'id',
-            'account_name',
-            'youtube_channel_id',
-            'youtube_channel_name',
-            'is_active',
-            'auto_download',
-            'download_quality',
-            'created_date',
-            'last_verified',
-        ]
-        read_only_fields = ['id', 'created_date', 'last_verified']
-
-
-class UserYouTubeAccountCreateSerializer(serializers.ModelSerializer):
-    """Create YouTube account"""
-    
-    class Meta:
-        model = UserYouTubeAccount
-        fields = [
-            'account_name',
-            'youtube_channel_id',
-            'youtube_channel_name',
-            'cookies_file',
-            'auto_download',
-            'download_quality',
-        ]
-    
-    def create(self, validated_data):
-        """Set user from request context"""
-        request = self.context.get('request')
-        if request and request.user.is_authenticated:
-            validated_data['user'] = request.user
-        return super().create(validated_data)

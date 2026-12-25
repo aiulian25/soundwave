@@ -31,7 +31,7 @@ from webauthn.helpers.structs import (
 )
 
 from user.models import Passkey
-from user.two_factor import decrypt_secret, verify_and_consume_backup_code, verify_totp
+from user.two_factor import verify_account_totp, verify_and_consume_backup_code
 
 RELYING_PARTY_NAME = 'SoundWave'
 SECURE_SCHEME = 'https'
@@ -108,7 +108,7 @@ def confirm_identity(user, password, two_factor_code=''):
         return False
     if not user.two_factor_enabled:
         return True
-    if user.two_factor_secret and verify_totp(decrypt_secret(user.two_factor_secret), two_factor_code):
+    if verify_account_totp(user, two_factor_code):
         return True
     if not verify_and_consume_backup_code(user, two_factor_code):
         return False

@@ -3,6 +3,7 @@
 import logging
 import os
 import mimetypes
+import re
 import secrets
 from copy import copy
 from pathlib import Path
@@ -40,10 +41,9 @@ from user.two_factor import (
     generate_totp_secret,
     get_totp_uri,
     generate_qr_code,
-    verify_totp,
+    verify_account_totp,
     generate_backup_codes,
     encrypt_secret,
-    decrypt_secret,
     hash_backup_codes,
     verify_and_consume_backup_code,
 )
@@ -59,6 +59,11 @@ AVATAR_NAME_RANDOM_BYTES = 8
 # Also counts wrong passwords given to set up 2FA, so neither offers extra guesses at the password.
 CHANGE_PASSWORD_ACTION = 'change_password'
 
+USERNAME_MIN_LENGTH = 3
+USERNAME_MAX_LENGTH = Account._meta.get_field('username').max_length
+# The profile form's own rule. ASCII only: str.isalnum() also accepts other scripts' letters.
+USERNAME_CHARACTERS = re.compile(r'[A-Za-z0-9_]+')
+
 audit_log = logging.getLogger('security.audit')
 logger = logging.getLogger(__name__)
 
@@ -68,6 +73,17 @@ def custom_avatar_file(avatar_value, avatar_dir):
     if not avatar_value or avatar_value.startswith(PRESET_AVATAR_PREFIX):
         return None
     return avatar_dir / avatar_value.split('/')[-1]
+
+
+def username_refusal(username):
+    """Why a newly chosen username is not acceptable, or None when it is."""
+    if len(username) < USERNAME_MIN_LENGTH:
+        return f'Username must be at least {USERNAME_MIN_LENGTH} characters long'
+    if len(username) > USERNAME_MAX_LENGTH:
+        return f'Username must be at most {USERNAME_MAX_LENGTH} characters long'
+    if not USERNAME_CHARACTERS.fullmatch(username):
+        return 'Username can only contain letters, numbers, and underscores'
+    return None
 
 
 def remove_avatar_file(path):
@@ -209,17 +225,12 @@ class UserProfileView(ApiBaseView):
         
         # Validate username
         if username:
-            username = username.strip()
-            if len(username) < 3:
-                return Response(
-                    {'error': 'Username must be at least 3 characters long'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-            if not username.isalnum() and '_' not in username:
-                return Response(
-                    {'error': 'Username can only contain letters, numbers, and underscores'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
+            username = str(username).strip()
+            # The current name sent back unchanged is not a new choice: names from before
+            # this rule stay usable.
+            refusal = None if username == user.username else username_refusal(username)
+            if refusal:
+                return Response({'error': refusal}, status=status.HTTP_400_BAD_REQUEST)
             # Check if username is already taken
             if Account.objects.exclude(id=user.id).filter(username=username).exists():
                 return Response(
@@ -499,6 +510,7 @@ class LoginView(APIView):
             record_failed_attempt, 
             clear_login_attempts,
             get_remaining_attempts,
+            remember_successful_login,
             MAX_LOGIN_ATTEMPTS
         )
         
@@ -573,7 +585,7 @@ class LoginView(APIView):
                 }, status=status.HTTP_200_OK)
             
             # Verify TOTP code (secret is encrypted at rest — decrypt to verify)
-            if user.two_factor_secret and verify_totp(decrypt_secret(user.two_factor_secret), two_factor_code):
+            if verify_account_totp(user, two_factor_code):
                 pass  # Code is valid, continue login
             # Check backup codes (stored hashed; consumed on use)
             elif verify_and_consume_backup_code(user, two_factor_code):
@@ -600,6 +612,7 @@ class LoginView(APIView):
 
         # Successful login - clear any failed attempts
         clear_login_attempts(request, username)
+        remember_successful_login(request, username)
         audit_log.info(
             "Successful login user=%s ip=%s 2fa=%s",
             username, get_client_ip(request), user.two_factor_enabled
@@ -834,7 +847,7 @@ class TwoFactorVerifyView(ApiBaseView):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        if verify_totp(decrypt_secret(user.two_factor_secret), code):
+        if verify_account_totp(user, code):
             clear_sensitive_action_attempts(user.id, action_type)
             user.two_factor_enabled = True
             user.save()
@@ -905,7 +918,7 @@ class TwoFactorDisableView(ApiBaseView):
             )
         
         # Verify code before disabling (TOTP secret encrypted; backup codes hashed)
-        if verify_totp(decrypt_secret(user.two_factor_secret), code) or verify_and_consume_backup_code(user, code):
+        if verify_account_totp(user, code) or verify_and_consume_backup_code(user, code):
             clear_sensitive_action_attempts(user.id, action_type)
             user.two_factor_enabled = False
             user.two_factor_secret = None
@@ -981,7 +994,7 @@ class TwoFactorRegenerateCodesView(ApiBaseView):
             )
         
         # Verify the 2FA code (but NOT a backup code - we're regenerating those!)
-        if not verify_totp(decrypt_secret(user.two_factor_secret), code):
+        if not verify_account_totp(user, code):
             attempts, is_now_locked, lockout_duration = record_sensitive_action_failure(user.id, action_type)
             
             if is_now_locked:
@@ -1252,27 +1265,9 @@ class APIKeyDetailView(ApiBaseView):
                 status=status.HTTP_404_NOT_FOUND
             )
         
-        # Update allowed fields
-        if 'name' in request.data:
-            api_key.name = request.data['name']
-        if 'is_active' in request.data:
-            api_key.is_active = request.data['is_active']
-        if 'permission' in request.data:
-            api_key.permission = request.data['permission']
-        if 'scope_stats' in request.data:
-            api_key.scope_stats = request.data['scope_stats']
-        if 'scope_audio' in request.data:
-            api_key.scope_audio = request.data['scope_audio']
-        if 'scope_channels' in request.data:
-            api_key.scope_channels = request.data['scope_channels']
-        if 'scope_playlists' in request.data:
-            api_key.scope_playlists = request.data['scope_playlists']
-        if 'scope_downloads' in request.data:
-            api_key.scope_downloads = request.data['scope_downloads']
-        
-        api_key.save()
-        
-        serializer = APIKeySerializer(api_key)
+        serializer = APIKeySerializer(api_key, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
         return Response(serializer.data)
     
     def delete(self, request, key_id):

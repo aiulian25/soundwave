@@ -23,10 +23,6 @@ class ChannelListView(ApiBaseView):
 
     def get(self, request):
         """Get channel list"""
-        import logging
-        logger = logging.getLogger(__name__)
-        logger.info(f"GET channel list - User: {request.user}, Auth: {request.user.is_authenticated}")
-        
         channels = self.filter_owned(Channel.objects.filter(subscribed=True)).order_by('channel_name', 'pk')
         channels = matching(channels, search_term(request), CHANNEL_SEARCH_FIELDS)
         return paginated_response(request, channels, ChannelSerializer)

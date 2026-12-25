@@ -95,7 +95,7 @@ chmod 600 .env 2>/dev/null || true
 
 echo "==> Recreating containers to pick up the new secrets"
 # Postgres ignores the *_PASSWORD env on an existing volume and keeps the
-# value we just set above; Redis reads --requirepass fresh; the app reconnects.
+# value we just set above; Redis takes its password from the environment at start; the app reconnects.
 run_compose "Could not recreate containers after updating .env" up -d
 
 echo "Done. Old passwords are now rejected. Backup: .env.bak.* (delete once verified)."

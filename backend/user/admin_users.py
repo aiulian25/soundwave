@@ -220,7 +220,6 @@ class UserYouTubeAccountAdmin(admin.ModelAdmin):
         }),
         ('Authentication', {
             'fields': (
-                'cookies_file',
                 'is_active',
                 'last_verified',
             )

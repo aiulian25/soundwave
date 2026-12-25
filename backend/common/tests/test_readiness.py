@@ -226,7 +226,7 @@ class EndpointTests(ReadinessTestCase):
     def setUp(self):
         super().setUp()
         self.admin = Account.objects.create_user('ready_a', 'ready_a@test.local', 'Readypw_2026!')
-        self.admin.is_staff = True
+        self.admin.is_admin = True
         self.admin.save()
         self.user = Account.objects.create_user('ready_u', 'ready_u@test.local', 'Readypw_2026!')
 

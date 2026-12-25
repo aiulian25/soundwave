@@ -12,6 +12,15 @@ import hashlib
 # Login attempt settings
 MAX_LOGIN_ATTEMPTS = getattr(settings, 'MAX_LOGIN_ATTEMPTS', 3)
 LOGIN_LOCKOUT_DURATION = getattr(settings, 'LOGIN_LOCKOUT_DURATION', 60 * 60)  # 60 minutes in seconds
+# Failed sign-ins to one account from every address together. The lockout above is per
+# address, and an address can be a caller's own claim (a forged X-Forwarded-For sent straight
+# to the application port), so this is what bounds guessing whatever address is presented.
+# Well above MAX_LOGIN_ATTEMPTS: reaching it must take an attack, not a forgetful owner.
+ACCOUNT_MAX_LOGIN_FAILURES = getattr(settings, 'ACCOUNT_MAX_LOGIN_FAILURES', 20)
+# An address the account signed in from is not held to the account-wide limit, so an attack
+# from elsewhere does not lock the owner out of a place they already use.
+KNOWN_ADDRESS_LIFETIME = 30 * 24 * 60 * 60
+FIRST_FAILURE = 1
 
 
 def get_client_ip(request):
@@ -59,25 +68,81 @@ def get_lockout_key(ip_address, username=None):
     return f"login_lockout:{key_hash}"
 
 
+def _account_cache_key(prefix, username, ip_address=''):
+    return f"{prefix}:{hashlib.sha256(f'{username}:{ip_address}'.encode()).hexdigest()}"
+
+
+def _account_failures_key(username):
+    return _account_cache_key('login_account_failures', username)
+
+
+def _account_lockout_key(username):
+    return _account_cache_key('login_account_lockout', username)
+
+
+def _known_address_key(username, ip_address):
+    return _account_cache_key('login_known_address', username, ip_address)
+
+
+def _seconds_until(lockout_key):
+    """Seconds left on a lockout, or 0 when there is none; an expired one is removed."""
+    lockout_until = cache.get(lockout_key)
+    if not lockout_until:
+        return 0
+    remaining = (lockout_until - datetime.now()).total_seconds()
+    if remaining <= 0:
+        cache.delete(lockout_key)
+        return 0
+    return int(remaining)
+
+
+def _count_failure(key, window_seconds):
+    """Count one more failure under this key and return the total within its window.
+
+    The cache does the adding, so failures recorded at the same moment are each counted.
+    Reading the count and writing it back let parallel guesses share one count.
+    """
+    cache.add(key, 0, window_seconds)
+    try:
+        failures = cache.incr(key)
+    except ValueError:
+        # The window ended between the two calls: this failure starts the next one.
+        cache.set(key, FIRST_FAILURE, window_seconds)
+        return FIRST_FAILURE
+    # Every failure restarts the window, as it always has.
+    cache.touch(key, window_seconds)
+    return failures
+
+
+def _record_account_failure(username):
+    """Count one more failure for the account, from any address, and lock it at the limit."""
+    failures_key = _account_failures_key(username)
+    failures = _count_failure(failures_key, LOGIN_LOCKOUT_DURATION)
+    if failures < ACCOUNT_MAX_LOGIN_FAILURES:
+        return
+    lockout_until = datetime.now() + timedelta(seconds=LOGIN_LOCKOUT_DURATION)
+    cache.set(_account_lockout_key(username), lockout_until, LOGIN_LOCKOUT_DURATION)
+    cache.delete(failures_key)
+
+
+def remember_successful_login(request, username):
+    """Note the address of a completed sign-in, which the account-wide limit then leaves alone."""
+    cache.set(_known_address_key(username, get_client_ip(request)), True, KNOWN_ADDRESS_LIFETIME)
+
+
 def is_locked_out(request, username=None):
     """
-    Check if the IP/username combination is locked out.
+    Check if the IP/username combination is locked out, or the account is for this address.
     Returns (is_locked, remaining_seconds).
     """
     ip_address = get_client_ip(request)
-    lockout_key = get_lockout_key(ip_address, username)
-    
-    lockout_until = cache.get(lockout_key)
-    if lockout_until:
-        now = datetime.now()
-        if now < lockout_until:
-            remaining = (lockout_until - now).total_seconds()
-            return True, int(remaining)
-        else:
-            # Lockout expired, clear it
-            cache.delete(lockout_key)
-    
-    return False, 0
+    address_seconds = _seconds_until(get_lockout_key(ip_address, username))
+    if address_seconds:
+        return True, address_seconds
+    if not username or cache.get(_known_address_key(username, ip_address)):
+        return False, 0
+    account_seconds = _seconds_until(_account_lockout_key(username))
+    return bool(account_seconds), account_seconds
 
 
 def record_failed_attempt(request, username=None):
@@ -88,12 +153,10 @@ def record_failed_attempt(request, username=None):
     ip_address = get_client_ip(request)
     attempt_key = get_login_attempt_key(ip_address, username)
     lockout_key = get_lockout_key(ip_address, username)
-    
-    # Get current attempt count
-    attempts = cache.get(attempt_key, 0) + 1
-    
-    # Store attempt count with expiry (reset after lockout duration even if no lockout)
-    cache.set(attempt_key, attempts, LOGIN_LOCKOUT_DURATION)
+    if username:
+        _record_account_failure(username)
+
+    attempts = _count_failure(attempt_key, LOGIN_LOCKOUT_DURATION)
     
     # Check if we should lock out
     if attempts >= MAX_LOGIN_ATTEMPTS:
@@ -197,8 +260,7 @@ def record_sensitive_action_failure(user_id, action_type):
     attempt_key = get_sensitive_action_key(user_id, action_type)
     lockout_key = get_sensitive_action_lockout_key(user_id, action_type)
     
-    attempts = cache.get(attempt_key, 0) + 1
-    cache.set(attempt_key, attempts, SENSITIVE_ACTION_LOCKOUT_DURATION)
+    attempts = _count_failure(attempt_key, SENSITIVE_ACTION_LOCKOUT_DURATION)
     
     if attempts >= SENSITIVE_ACTION_MAX_ATTEMPTS:
         lockout_until = datetime.now() + timedelta(seconds=SENSITIVE_ACTION_LOCKOUT_DURATION)

@@ -27,6 +27,10 @@ for dir in /app/data /app/audio /app/cache; do
     fi
 done
 
+# An upload cut off by a restart leaves its partly written file behind. Nothing is uploading
+# yet, so whatever is here is such a leftover.
+find "${UPLOAD_TEMP_DIR:-/app/cache/upload-tmp}" -type f -delete 2>/dev/null
+
 # Build Redis URL with optional password
 REDIS_URL="redis://${REDIS_HOST}:6379"
 if [ -n "${REDIS_PASSWORD}" ]; then

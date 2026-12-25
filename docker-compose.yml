@@ -16,7 +16,9 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "8889:8888"
+      # All interfaces by default. Behind a reverse proxy on this host, set
+      # SW_BIND_ADDRESS=127.0.0.1 so nothing reaches the application except through the proxy.
+      - "${SW_BIND_ADDRESS:-0.0.0.0}:8889:8888"
     volumes:
       - ./audio:/app/audio
       - ./cache:/app/cache
@@ -44,7 +46,7 @@ services:
       - TZ=UTC
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-${SW_HOST:-http://localhost:8889}}
       - SECURE_COOKIES=${SECURE_COOKIES:-False}
-      - DJANGO_ALLOWED_HOSTS=${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,192.168.1.80}
+      - DJANGO_ALLOWED_HOSTS=${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
       - DJANGO_SECRET_KEY=${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY must be set in environment}
       - DJANGO_DEBUG=${DJANGO_DEBUG:-False}
       # Optional: email, HTTPS proxy, limits. Unset means the application's own default.
@@ -107,13 +109,22 @@ services:
     restart: unless-stopped
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
-    command: redis-server --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    # The password reaches the server on standard input, never as an argument: arguments
+    # show in the host's process list and in the container's recorded command. The image's
+    # entrypoint still drops to the unprivileged redis user before the server starts.
+    command:
+      - sh
+      - -c
+      - |
+        exec docker-entrypoint.sh redis-server - <<EOF
+        requirepass "$$REDIS_PASSWORD"
+        EOF
     expose:
       - "6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a $${REDIS_PASSWORD} ping | grep PONG"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep PONG"]
       interval: 10s
       timeout: 5s
       retries: 3

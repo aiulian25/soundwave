@@ -175,9 +175,6 @@ class UserYouTubeAccount(models.Model):
     youtube_channel_id = models.CharField(max_length=50, blank=True)
     youtube_channel_name = models.CharField(max_length=200, blank=True)
     
-    # Cookie-based authentication (current method)
-    cookies_file = models.TextField(blank=True, help_text="YouTube cookies for authenticated downloads")
-    
     # Account status
     is_active = models.BooleanField(default=True)
     last_verified = models.DateTimeField(null=True, blank=True)
@@ -197,6 +194,19 @@ class UserYouTubeAccount(models.Model):
     
     def __str__(self):
         return f"{self.user.username} - {self.account_name}"
+
+
+# The interface keeps small preferences here and the display order of playlists and channels,
+# which for a very large library is tens of kilobytes. The limit leaves that ample room and
+# stops the field being used as free storage, which is not counted against any quota.
+EXTRA_SETTINGS_MAX_BYTES = 512 * 1024
+
+
+def extra_settings_fit(extra_settings):
+    """Whether these extra settings are an object small enough to keep."""
+    if not isinstance(extra_settings, dict):
+        return False
+    return len(json.dumps(extra_settings).encode()) <= EXTRA_SETTINGS_MAX_BYTES
 
 
 class UserConfig(models.Model):

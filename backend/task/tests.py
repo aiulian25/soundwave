@@ -1210,7 +1210,7 @@ class DormantTaskApiTests(TestCase):
 
     def setUp(self):
         admin = Account.objects.create_user('task_a', 'task_a@test.local', 'Taskpw_2026!')
-        admin.is_staff = True
+        admin.is_admin = True
         admin.save()
         self.client = APIClient()
         self.client.force_authenticate(admin)

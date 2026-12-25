@@ -511,9 +511,10 @@ def _apply(request, audio_list, playlist_list, smart_list, channel_list, user_co
 
 
 def _config_values(config):
+    from user.models import extra_settings_fit
     return {
         key: value for key, value in config.items()
-        if (key == 'extra_settings' and isinstance(value, dict))
+        if (key == 'extra_settings' and extra_settings_fit(value))
         or (key in _USER_CONFIG_INT_FIELDS and type(value) is int)
         or (key in _USER_CONFIG_BOOL_FIELDS and isinstance(value, bool))
         or (key in _USER_CONFIG_STR_FIELDS and isinstance(value, str))

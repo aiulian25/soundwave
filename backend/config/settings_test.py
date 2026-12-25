@@ -13,6 +13,7 @@ os.environ.setdefault('DJANGO_SECRET_KEY', 'test-only-secret-key-not-for-product
 os.environ.setdefault('DATA_DIR', '/tmp/sw_test_data')
 os.environ.setdefault('MEDIA_ROOT', '/tmp/sw_test_media')
 os.environ.setdefault('EXPORT_SCRATCH_DIR', '/tmp/sw_test_exports')
+os.environ.setdefault('UPLOAD_TEMP_DIR', '/tmp/sw_test_uploads')
 
 from config.settings import *  # noqa: F401,F403,E402
 

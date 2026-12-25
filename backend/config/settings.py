@@ -278,6 +278,9 @@ STATICFILES_DIRS = [
 WHITENOISE_USE_FINDERS = True
 WHITENOISE_AUTOREFRESH = True
 WHITENOISE_INDEX_FILE = False  # Don't serve index.html for directories
+# Static files are for this application's own pages. WhiteNoise would otherwise add
+# `Access-Control-Allow-Origin: *` to every one of them.
+WHITENOISE_ALLOW_ALL_ORIGINS = False
 WHITENOISE_MIMETYPES = {
     '.js': 'application/javascript',
     '.css': 'text/css',
@@ -289,6 +292,16 @@ MEDIA_URL = '/media/'
 MEDIA_ROOT = os.environ.get('MEDIA_ROOT', '/app/audio')
 if not os.path.exists(MEDIA_ROOT):
     os.makedirs(MEDIA_ROOT, exist_ok=True)
+
+# Uploads too large to hold in memory are written to disk while they arrive. The system temp
+# directory is a small tmpfs in production, shared with other work, so they go to the cache
+# volume, as export scratch files do.
+FILE_UPLOAD_TEMP_DIR = os.environ.get('UPLOAD_TEMP_DIR', '/app/cache/upload-tmp')
+try:
+    os.makedirs(FILE_UPLOAD_TEMP_DIR, exist_ok=True)
+except OSError:
+    # Django's own startup check then names the directory it could not use.
+    pass
 
 # Default primary key field type
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
@@ -320,6 +333,9 @@ CACHES = {
 # Login security settings
 MAX_LOGIN_ATTEMPTS = 3  # Number of failed attempts before lockout
 LOGIN_LOCKOUT_DURATION = 60 * 60  # 60 minutes in seconds
+# Failed sign-ins to one account from all addresses together before its password sign-in is
+# refused for LOGIN_LOCKOUT_DURATION. Addresses the account has signed in from are exempt.
+ACCOUNT_MAX_LOGIN_FAILURES = 20
 
 # Number of trusted reverse proxies in front of the app (APP-08). Controls how the
 # client IP is derived from X-Forwarded-For for BOTH the custom login lockout and

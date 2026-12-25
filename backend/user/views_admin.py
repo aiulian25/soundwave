@@ -1,8 +1,9 @@
 """Admin views for user management"""
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated
+from django.db import transaction
 from django.db.models import Count, Sum, Q
 from django.contrib.auth import get_user_model
 from django.conf import settings
@@ -22,8 +23,6 @@ from user.serializers_admin import (
     UserCreateSerializer,
     UserUpdateSerializer,
     UserStatsSerializer,
-    UserYouTubeAccountSerializer,
-    UserYouTubeAccountCreateSerializer,
 )
 from channel.models import Channel
 from playlist.models import Playlist
@@ -35,17 +34,27 @@ User = get_user_model()
 logger = logging.getLogger(__name__)
 
 
-class IsAdminOrSelf(IsAuthenticated):
-    """Permission: Admin can access all, users can access only their own data"""
-    
-    def has_object_permission(self, request, view, obj):
-        if request.user.is_admin or request.user.is_superuser:
-            return True
-        if hasattr(obj, 'owner'):
-            return obj.owner == request.user
-        if hasattr(obj, 'user'):
-            return obj.user == request.user
-        return obj == request.user
+LAST_ADMIN_MESSAGE = 'Cannot demote or deactivate the last active admin'
+
+
+def active_admins():
+    return User.objects.filter(Q(is_admin=True) | Q(is_superuser=True), is_active=True)
+
+
+def is_active_admin(user):
+    return user.is_active and (user.is_admin or user.is_superuser)
+
+
+def refuse_if_no_admin_would_remain(user):
+    """Call with the change applied to `user` but not saved, inside a transaction.
+
+    The lock makes two admins demoting each other take turns, so one of them is refused.
+    """
+    if is_active_admin(user):
+        return
+    locked_admin_ids = list(active_admins().select_for_update().values_list('pk', flat=True))
+    if all(admin_id == user.pk for admin_id in locked_admin_ids):
+        raise ValidationError({'detail': LAST_ADMIN_MESSAGE})
 
 
 class UserManagementViewSet(viewsets.ModelViewSet):
@@ -128,11 +137,24 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         """
         user = self.get_object()
         user.is_active = not user.is_active
-        user.save()
+        with transaction.atomic():
+            refuse_if_no_admin_would_remain(user)
+            user.save()
         return Response({
             'message': f'User {"activated" if user.is_active else "deactivated"}',
             'is_active': user.is_active
         })
+
+    def perform_update(self, serializer):
+        """Apply an edit unless it would leave nobody able to manage the instance."""
+        account = serializer.instance
+        was_active_admin = is_active_admin(account)
+        for field, value in serializer.validated_data.items():
+            setattr(account, field, value)
+        with transaction.atomic():
+            if was_active_admin:
+                refuse_if_no_admin_would_remain(account)
+            serializer.save()
 
     def destroy(self, request, *args, **kwargs):
         """Route the default DELETE through delete_user so on-disk file cleanup
@@ -153,11 +175,7 @@ class UserManagementViewSet(viewsets.ModelViewSet):
 
         # Prevent deleting the last admin
         if user.is_admin or user.is_superuser:
-            admin_count = User.objects.filter(
-                Q(is_admin=True) | Q(is_superuser=True),
-                is_active=True
-            ).count()
-            if admin_count <= 1:
+            if active_admins().count() <= 1:
                 return Response(
                     {'detail': 'Cannot delete the last admin user'},
                     status=status.HTTP_400_BAD_REQUEST
@@ -271,55 +289,4 @@ class UserManagementViewSet(viewsets.ModelViewSet):
                 'used_gb': total_storage['used'] or 0,
                 'quota_gb': total_storage['quota'] or 0,
             }
-        })
-
-
-class UserYouTubeAccountViewSet(viewsets.ModelViewSet):
-    """ViewSet for managing user YouTube accounts"""
-    authentication_classes = [CsrfExemptTokenAuthentication, SessionAuthentication]
-    permission_classes = [IsAdminOrSelf]
-    
-    def get_serializer_class(self):
-        if self.action == 'create':
-            return UserYouTubeAccountCreateSerializer
-        return UserYouTubeAccountSerializer
-    
-    def get_queryset(self):
-        """Filter by user"""
-        queryset = UserYouTubeAccount.objects.all()
-        
-        # Regular users see only their accounts
-        if not (self.request.user.is_admin or self.request.user.is_superuser):
-            queryset = queryset.filter(user=self.request.user)
-        
-        # Filter by user_id if provided
-        user_id = self.request.query_params.get('user_id')
-        if user_id:
-            queryset = queryset.filter(user_id=user_id)
-        
-        return queryset.order_by('-created_date')
-    
-    def perform_create(self, serializer):
-        """Set user from request"""
-        serializer.save(user=self.request.user)
-    
-    @action(detail=True, methods=['post'])
-    def verify(self, request, pk=None):
-        """Verify YouTube account credentials"""
-        account = self.get_object()
-        # TODO: Implement actual verification logic
-        from django.utils import timezone
-        account.last_verified = timezone.now()
-        account.save()
-        return Response({'message': 'Account verified successfully'})
-    
-    @action(detail=True, methods=['post'])
-    def toggle_active(self, request, pk=None):
-        """Toggle account active status"""
-        account = self.get_object()
-        account.is_active = not account.is_active
-        account.save()
-        return Response({
-            'message': f'Account {"activated" if account.is_active else "deactivated"}',
-            'is_active': account.is_active
         })

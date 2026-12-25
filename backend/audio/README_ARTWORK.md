@@ -338,8 +338,6 @@ print(artist_info)
 # Get album info
 album_info = client.get_album_info('Artist Name', 'Album Name')
 
-# Download image
-client.download_image('https://...', '/path/to/save.jpg')
 ```
 
 ### Fanart.tv Client

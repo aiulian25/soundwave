@@ -1,7 +1,7 @@
 """User serializers"""
 
 from rest_framework import serializers
-from user.models import Account, UserConfig, APIKey, Passkey
+from user.models import EXTRA_SETTINGS_MAX_BYTES, Account, UserConfig, APIKey, Passkey, extra_settings_fit
 
 
 class AccountSerializer(serializers.ModelSerializer):
@@ -66,6 +66,13 @@ class UserConfigSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['updated_at']
 
+    def validate_extra_settings(self, value):
+        if not extra_settings_fit(value):
+            raise serializers.ValidationError(
+                f'Extra settings must be an object of at most {EXTRA_SETTINGS_MAX_BYTES // 1024} KB.'
+            )
+        return value
+
 
 class TwoFactorSetupSerializer(serializers.Serializer):
     """2FA setup response"""
@@ -96,7 +103,7 @@ class TwoFactorStatusSerializer(serializers.Serializer):
 
 
 class APIKeySerializer(serializers.ModelSerializer):
-    """API Key serializer (for listing keys)"""
+    """An API key as its owner sees it, and the checks on what the owner may change"""
     
     class Meta:
         model = APIKey
@@ -106,8 +113,9 @@ class APIKeySerializer(serializers.ModelSerializer):
             'scope_playlists', 'scope_downloads',
             'is_active', 'created_at', 'last_used', 'expires_at'
         ]
+        # expires_at is set once, when the key is created.
         read_only_fields = [
-            'id', 'key_prefix', 'created_at', 'last_used'
+            'id', 'key_prefix', 'created_at', 'last_used', 'expires_at'
         ]
 
 
