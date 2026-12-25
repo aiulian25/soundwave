@@ -1,5 +1,8 @@
 # Patch and minor PRs auto-merge once CI is green; majors open and wait for review
 # (.github/workflows/dependabot-auto-merge.yml).
+# Every entry waits a week after a version is published before proposing it (`cooldown`), so a
+# release that turns out to be malicious or broken is usually withdrawn before it is merged
+# here. Security updates are not held back.
 version: 2
 updates:
   # Python deps (yt-dlp, librosa, django, ...). Weekly PR; CI (security-scan +
@@ -8,11 +11,23 @@ updates:
     directory: /backend
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     ignore:
       # yt-dlp is bumped by the dedicated daily .github/workflows/yt-dlp-update.yml on a
       # faster cadence — don't let Dependabot also open PRs for it.
       - dependency-name: "yt-dlp"
+
+  # Frontend deps (react, mui, axios, vite, vitest, ...). Without this entry the lock fell
+  # behind published fixes: Trivy leaves development dependencies out, so nothing flagged it.
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
 
   # GitHub Actions (codeql, checkout, build-push, ...). Catches action deprecations
   # (e.g. codeql-action v3 -> v4) automatically.
@@ -20,6 +35,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
 
   # Deno — the JavaScript runtime yt-dlp's YouTube challenge solver runs in (Dockerfile:
   # `FROM denoland/deno:bin-<version> AS deno`). It executes YouTube-supplied code, and
@@ -30,5 +47,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     allow:
       - dependency-name: "denoland/deno"
