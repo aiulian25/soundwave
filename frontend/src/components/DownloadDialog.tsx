@@ -31,7 +31,7 @@ import HighQualityIcon from '@mui/icons-material/HighQuality';
 import { useTranslation } from 'react-i18next';
 import api from '../api/client';
 import { exportErrorMessage } from '../utils/exportErrors';
-import { exportFilename } from '../utils/exportFilename';
+import { ORIGINAL_FORMAT, exportTrackToDevice, type ExportFormat, type ExportQuality } from '../utils/trackExport';
 
 interface ArtworkSource {
   type: string;
@@ -76,8 +76,8 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
   const [options, setOptions] = useState<ExportOptions | null>(null);
   
   // Export settings
-  const [format, setFormat] = useState<'mp3' | 'flac'>('mp3');
-  const [quality, setQuality] = useState<'high' | 'medium' | 'low' | 'original'>('high');
+  const [format, setFormat] = useState<ExportFormat>('mp3');
+  const [quality, setQuality] = useState<ExportQuality>('high');
   const [exportWarnings, setExportWarnings] = useState<string[]>([]);
   const [embedLyrics, setEmbedLyrics] = useState(true);
   const [embedArtwork, setEmbedArtwork] = useState(true);
@@ -111,45 +111,27 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
     }
   };
 
+  const isOriginal = format === ORIGINAL_FORMAT;
+  const trackTitle = options?.title || t('downloadDialog.fallback.audioFilename');
+  const formatLabel = (isOriginal ? options?.current_format || '' : format).toUpperCase();
+
   const handleExport = async () => {
     try {
       setExporting(true);
       setError('');
       setExportWarnings([]);
-      
-      const response = await api.post(
-        `/audio/${youtubeId}/export/`,
+
+      const warnings = await exportTrackToDevice(
+        { youtube_id: youtubeId, title: trackTitle, audio_format: options?.current_format ?? '' },
         {
           format,
           quality: canKeepOriginal || quality !== 'original' ? quality : 'high',
-          embed_lyrics: embedLyrics,
-          embed_artwork: embedArtwork,
-          artwork_url: embedArtwork ? selectedArtwork : '',
+          embedLyrics,
+          embedArtwork,
+          artworkUrl: selectedArtwork,
         },
-        {
-          responseType: 'blob',
-        }
       );
-      
-      const filename = exportFilename(
-        response.headers['content-disposition'], options?.title || t('downloadDialog.fallback.audioFilename'), format,
-      );
-      
-      // Create download link
-      const blob = new Blob([response.data], { 
-        type: format === 'mp3' ? 'audio/mpeg' : 'audio/flac' 
-      });
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(url);
-      
       // The file is delivered either way; stay open so anything missing from it gets read.
-      const warnings = (response.headers['x-export-warnings'] ?? '').split(',').filter(Boolean);
       if (warnings.length > 0) {
         setExportWarnings(warnings);
         return;
@@ -228,7 +210,7 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
               </FormLabel>
               <RadioGroup
                 value={format}
-                onChange={(e) => setFormat(e.target.value as 'mp3' | 'flac')}
+                onChange={(e) => setFormat(e.target.value as ExportFormat)}
               >
                 <FormControlLabel
                   value="mp3"
@@ -254,6 +236,20 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
                     </Box>
                   }
                 />
+                <FormControlLabel
+                  value={ORIGINAL_FORMAT}
+                  control={<Radio />}
+                  label={
+                    <Box>
+                      <Typography variant="body2">
+                        {t('downloadDialog.format.original', { format: (options.current_format || '').toUpperCase() })}
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary">
+                        {t('downloadDialog.format.originalDescription')}
+                      </Typography>
+                    </Box>
+                  }
+                />
               </RadioGroup>
             </FormControl>
 
@@ -268,7 +264,7 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
                 </InputLabel>
                 <Select
                   value={quality}
-                  onChange={(e) => setQuality(e.target.value as 'high' | 'medium' | 'low' | 'original')}
+                  onChange={(e) => setQuality(e.target.value as ExportQuality)}
                   label={t('downloadDialog.sections.quality')}
                 >
                   <MenuItem value="high">{getQualityLabel('high')}</MenuItem>
@@ -278,14 +274,16 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
                 </Select>
               </FormControl>
             )}
-            <Typography variant="caption" color="text.secondary">
-              {t(format === 'mp3' ? 'downloadDialog.qualityHelp.mp3' : 'downloadDialog.qualityHelp.flac')}
-            </Typography>
+            {!isOriginal && (
+              <Typography variant="caption" color="text.secondary">
+                {t(format === 'mp3' ? 'downloadDialog.qualityHelp.mp3' : 'downloadDialog.qualityHelp.flac')}
+              </Typography>
+            )}
 
-            <Divider />
+            {!isOriginal && <Divider />}
 
             {/* Embed Options */}
-            <Box>
+            {!isOriginal && <Box>
               <Typography variant="subtitle2" gutterBottom sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                 <LyricsIcon fontSize="small" />
                 {t('downloadDialog.sections.lyrics')}
@@ -328,9 +326,9 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
                   </Box>
                 }
               />
-            </Box>
+            </Box>}
 
-            <Box>
+            {!isOriginal && <Box>
               <Typography variant="subtitle2" gutterBottom sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                 <ImageIcon fontSize="small" />
                 {t('downloadDialog.sections.artwork')}
@@ -369,7 +367,7 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
                   </Select>
                 </FormControl>
               )}
-            </Box>
+            </Box>}
 
             {error && (
               <Alert severity="error" sx={{ mt: 1 }}>
@@ -396,7 +394,7 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
           disabled={loading || exporting || !options}
           startIcon={exporting ? <CircularProgress size={20} /> : <DownloadIcon />}
         >
-          {exporting ? t('downloadDialog.actions.exporting') : t('downloadDialog.actions.exportAs', { format: format.toUpperCase() })}
+          {exporting ? t('downloadDialog.actions.exporting') : t('downloadDialog.actions.exportAs', { format: formatLabel })}
         </Button>
       </DialogActions>
     </Dialog>

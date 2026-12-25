@@ -58,7 +58,8 @@ async function openSearch(browser: import('@playwright/test').Browser) {
   page.on('requestfailed', (request) => aborted.push(request.url()));
   const stubs = await stubApi(page);
   await page.goto('/search');
-  const searchBox = page.getByRole('textbox').first();
+  // By its own placeholder: until the sign-in check answers, the first text box on the page is the login form's.
+  const searchBox = page.getByPlaceholder(/Search for songs/);
   await expect(searchBox).toBeVisible({ timeout: 20_000 });
   return { context, page, stubs, aborted, searchBox };
 }

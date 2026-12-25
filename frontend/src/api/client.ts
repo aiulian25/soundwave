@@ -184,6 +184,11 @@ export const exportJobAPI = {
   downloadUrl: (jobId: string) => `/api/export-jobs/${jobId}/download/`,
 };
 
+export const artistAPI = {
+  search: (term: string, config?: { signal?: AbortSignal }) => api.get('/audio/artists/', { params: { q: term }, ...config }),
+  tracks: (name: string) => api.get('/audio/artists/tracks/', { params: { name } }),
+};
+
 // Smart Playlist API
 export const smartPlaylistAPI = {
   // List all smart playlists

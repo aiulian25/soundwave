@@ -37,8 +37,10 @@ import HistoryIcon from '@mui/icons-material/History';
 import TrendingUpIcon from '@mui/icons-material/TrendingUp';
 import ClearIcon from '@mui/icons-material/Clear';
 import PersonIcon from '@mui/icons-material/Person';
+import DownloadIcon from '@mui/icons-material/Download';
 import { useTranslation } from 'react-i18next';
-import { audioAPI, playlistAPI, channelAPI } from '../api/client';
+import { audioAPI, playlistAPI, channelAPI, artistAPI } from '../api/client';
+import ArtistExportPicker from '../components/ArtistExportPicker';
 import ScrollToTop from '../components/ScrollToTop';
 import TrackActionsMenu from '../components/TrackActionsMenu';
 import { NowPlayingBadge } from '../components/NowPlayingIndicator';
@@ -66,6 +68,11 @@ interface Channel {
   channel_name: string;
   thumbnail_url: string;
   subscribed: boolean;
+}
+
+interface ArtistResult {
+  name: string;
+  track_count: number;
 }
 
 interface QuickSuggestion {
@@ -98,6 +105,8 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
   const [audioResults, setAudioResults] = useState<Audio[]>([]);
   const [playlistResults, setPlaylistResults] = useState<Playlist[]>([]);
   const [channelResults, setChannelResults] = useState<Channel[]>([]);
+  const [artistResults, setArtistResults] = useState<ArtistResult[]>([]);
+  const [pickedArtist, setPickedArtist] = useState<string | null>(null);
   const [audioTotal, setAudioTotal] = useState(0);
   const [channelTotal, setChannelTotal] = useState(0);
   const [nextAudioPage, setNextAudioPage] = useState<number | null>(null);
@@ -249,7 +258,9 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
   
   // Debounce search
   useEffect(() => {
+    setPickedArtist(null);
     if (!query.trim()) {
+      setArtistResults([]);
       setAudioResults([]);
       setPlaylistResults([]);
       setChannelResults([]);
@@ -284,10 +295,11 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
     setSearchFailed(false);
     const term = searchQuery.trim();
     try {
-      const [audio, playlists, channels] = await Promise.all([
+      const [audio, playlists, channels, artists] = await Promise.all([
         audioAPI.list({ q: term, page: 1 }, { signal }),
         playlistAPI.list({ q: term }, { signal }),
         channelAPI.list({ q: term, page: 1 }, { signal }),
+        artistAPI.search(term, { signal }),
       ]);
 
       searchedTerm.current = term;
@@ -297,6 +309,7 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
       setPlaylistResults(playlists.data.data);
       setChannelResults(channels.data.data);
       setChannelTotal(channels.data.count);
+      setArtistResults(artists.data.data);
     } catch (err) {
       if (signal.aborted) return;
       console.error('Search failed:', err);
@@ -579,8 +592,48 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
         </Box>
       </ClickAwayListener>
 
+      {pickedArtist && <ArtistExportPicker artistName={pickedArtist} onBack={() => setPickedArtist(null)} />}
+
+      {/* Artists whose tracks can be exported together */}
+      {query && !pickedArtist && !loading && artistResults.length > 0 && (
+        <Box sx={{ mb: 3 }}>
+          <Typography variant="subtitle2" color="text.secondary" sx={{ mb: 1 }}>
+            {t('bulkExport.artists.heading')}
+          </Typography>
+          <Paper variant="outlined">
+            <List dense disablePadding>
+              {artistResults.map((artist) => (
+                <ListItem
+                  key={artist.name}
+                  data-testid="artist-result"
+                  secondaryAction={
+                    <Button
+                      size="small"
+                      variant="contained"
+                      startIcon={<DownloadIcon />}
+                      onClick={() => setPickedArtist(artist.name)}
+                    >
+                      {t('bulkExport.artists.export')}
+                    </Button>
+                  }
+                >
+                  <ListItemAvatar>
+                    <Avatar><PersonIcon /></Avatar>
+                  </ListItemAvatar>
+                  <ListItemText
+                    primary={artist.name}
+                    secondary={t('bulkExport.artists.trackCount', { count: artist.track_count })}
+                    primaryTypographyProps={{ noWrap: true }}
+                  />
+                </ListItem>
+              ))}
+            </List>
+          </Paper>
+        </Box>
+      )}
+
       {/* Results Tabs */}
-      {query && (
+      {query && !pickedArtist && (
         <>
           <Box sx={{ borderBottom: 1, borderColor: 'divider', mb: 3 }}>
             <Tabs value={activeTab} onChange={(_, val) => setActiveTab(val)}>

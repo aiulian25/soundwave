@@ -147,7 +147,7 @@ INVALID_OUTPUT_MARKER = '[invalid_output]'
 
 MULTI_ENTRY_TYPES = {'playlist', 'multi_video'}
 # First URL segments under /api/audio/; a track with one of these IDs could not be reached.
-RESERVED_AUDIO_IDS = {'api', 'list', 'local-audio', 'local-playlists', 'lyrics', 'lyrics-cache'}
+RESERVED_AUDIO_IDS = {'api', 'artists', 'list', 'local-audio', 'local-playlists', 'lyrics', 'lyrics-cache'}
 # yt-dlp's codec for keeping the source audio as it is, only moved into its own container.
 KEEP_SOURCE_CODEC = 'best'
 # A source with no reported size is taken to be 320 kbps, above what YouTube's audio formats use.

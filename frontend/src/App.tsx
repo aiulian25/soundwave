@@ -40,6 +40,7 @@ import { useSettings } from './context/SettingsContext';
 import { RadioProvider, useRadioController } from './context/RadioContext';
 import { NowPlayingProvider, getTrackKey } from './context/NowPlayingContext';
 import { AddMusicProvider, SharedLinkRoute } from './context/AddMusicContext';
+import { BulkExportProvider } from './context/BulkExportContext';
 import { checkPlaybackSession, deviceId, loadResumedQueue, usePlaybackSyncWriter, useRemotePlayback, type PlaybackSession } from './hooks/usePlaybackSync';
 import RemotePlaybackBanner from './components/RemotePlaybackBanner';
 import StatsTabs from './components/StatsTabs';
@@ -553,6 +554,7 @@ function App() {
   return (
     <RadioProvider value={radio}>
     <AddMusicProvider>
+    <BulkExportProvider>
     <Box sx={{ display: 'flex', height: '100vh', backgroundColor: 'background.default' }}>
       {/* Sidebar - Desktop Permanent, Mobile Drawer */}
       <Sidebar mobileOpen={mobileDrawerOpen} onMobileClose={() => setMobileDrawerOpen(false)} />
@@ -908,6 +910,7 @@ function App() {
       {/* PWA Prompts */}
       <PWAPrompts />
     </Box>
+    </BulkExportProvider>
     </AddMusicProvider>
     </RadioProvider>
   );

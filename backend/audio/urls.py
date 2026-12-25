@@ -14,6 +14,7 @@ from audio.views import (
     MetadataAutoFetchView,
     ArtworkProxyView,
 )
+from audio.views_artists import ArtistListView, ArtistTracksView
 from audio.views_lyrics import LyricsViewSet, LyricsCacheViewSet, LyricsDownloadView, LyricsUploadView
 from audio.views_recommendations import AudioRecommendationsView, AudioSimilarTracksView
 from audio.views_segments import AudioSplitView, AudioSegmentsView
@@ -35,6 +36,8 @@ urlpatterns = [
     path('', include(router.urls)),
     # YouTube audio endpoints (specific paths first)
     path('list/', AudioListView.as_view(), name='audio-list'),
+    path('artists/', ArtistListView.as_view(), name='audio-artists'),
+    path('artists/tracks/', ArtistTracksView.as_view(), name='audio-artist-tracks'),
     path('<str:youtube_id>/player/', AudioPlayerView.as_view(), name='audio-player'),
     path('<str:youtube_id>/progress/', AudioProgressView.as_view(), name='audio-progress'),
     path('<str:youtube_id>/download/', AudioDownloadView.as_view(), name='audio-download'),

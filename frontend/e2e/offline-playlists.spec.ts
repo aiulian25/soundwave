@@ -143,14 +143,19 @@ test('Download to device delivers the file and only Make Available Offline keeps
   const audio = Buffer.from('0123456789');
   await page.context().route('**/api/audio/*/download/', route =>
     route.fulfill({ contentType: 'audio/mpeg', body: audio }));
+  await page.context().route('**/api/audio/*/export/', route =>
+    route.fulfill({ json: { title: 'Track', artist: 'Artist', current_format: 'mp3', artwork_sources: [] } }));
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'onLine', { get: () => true });
   });
   await page.goto(`/playlists/${PARTIAL_PLAYLIST_ID}`);
   await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+  await page.getByRole('button', { name: 'Download to device' }).first().click();
+  const exportDialog = page.getByRole('dialog');
+  await exportDialog.getByRole('radio', { name: /Original/ }).check();
   const [download] = await Promise.all([
     page.waitForEvent('download', { timeout: 15_000 }),
-    page.getByRole('button', { name: 'Download to device' }).first().click(),
+    exportDialog.getByRole('button', { name: 'Export as MP3' }).click(),
   ]);
   expect(await download.failure()).toBeNull();
   expect(await readFile(await download.path())).toEqual(audio);

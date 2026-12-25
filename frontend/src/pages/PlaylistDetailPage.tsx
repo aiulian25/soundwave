@@ -32,6 +32,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { playlistAPI, audioAPI } from '../api/client';
 import { fetchPlaylistItems } from '../utils/fetchAll';
 import PlaylistExportDialog from '../components/PlaylistExportDialog';
+import DownloadDialog from '../components/DownloadDialog';
 import { usePWA, CacheProgress } from '../context/PWAContext';
 import { offlineStorage } from '../utils/offlineStorage';
 import { offlineAudioUrl, removeOfflinePlaylist, saveOfflinePlaylist, verifiedOfflinePlaylist, withPlaylistSave } from '../utils/offlineLibrary';
@@ -92,6 +93,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState('');
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [exportTrackId, setExportTrackId] = useState<string | null>(null);
   const [isOfflineAvailable, setIsOfflineAvailable] = useState(false);
   const [isDownloadingOffline, setIsDownloadingOffline] = useState(false);
   const [offlineProgress, setOfflineProgress] = useState<CacheProgress | null>(null);
@@ -384,28 +386,6 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
     }
   };
   
-  const handleDownloadTrackToDevice = async (youtubeId: string, title: string) => {
-    try {
-      setSnackbarMessage(t('playlistDetail.messages.downloadingTrack', { title }));
-      setSnackbarOpen(true);
-      
-      const blob = await audioAPI.downloadFile(youtubeId);
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = title || 'audio';
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(url);
-    } catch (err) {
-      console.error('Download failed:', err);
-      setSnackbarMessage(t('playlistDetail.errors.downloadFailed'));
-      setSnackbarOpen(true);
-    }
-  };
-
   const handlePlayAll = () => {
     if (!playlist?.items) return;
     const downloadedTracks = playlist.items
@@ -664,6 +644,10 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
         </Button>
       </Box>
 
+      {exportTrackId && (
+        <DownloadDialog youtubeId={exportTrackId} open onClose={() => setExportTrackId(null)} />
+      )}
+
       <PlaylistExportDialog
         open={exportDialogOpen}
         onClose={() => setExportDialogOpen(false)}
@@ -883,7 +867,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
                 size="small"
                 aria-label={t('playlistDetail.actions.downloadToDevice')}
                 title={t('playlistDetail.actions.downloadToDevice')}
-                onClick={() => handleDownloadTrackToDevice(item.audio.youtube_id!, item.audio.title)}
+                onClick={() => setExportTrackId(item.audio.youtube_id!)}
                 sx={{ color: 'primary.main' }}
               >
                 <DownloadIcon />

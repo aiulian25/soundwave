@@ -32,6 +32,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { channelAPI, audioAPI } from '../api/client';
 import TrackActionsMenu from '../components/TrackActionsMenu';
 import TrackTable from '../components/TrackTable';
+import DownloadDialog from '../components/DownloadDialog';
 import type { Audio } from '../types';
 
 interface ChannelDetail {
@@ -103,6 +104,7 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
   const [pageFailed, setPageFailed] = useState(false);
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState('');
+  const [exportTrackId, setExportTrackId] = useState<string | null>(null);
 
   const refresh = () => setRevision(value => value + 1);
 
@@ -468,20 +470,7 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
                 <IconButton
                   size="small"
                   aria-label={t('channelDetail.actions.download')}
-                  onClick={async event => {
-                    event.stopPropagation();
-                    try {
-                      const blob = await audioAPI.downloadFile(audio.youtube_id!);
-                      const url = window.URL.createObjectURL(blob);
-                      const link = document.createElement('a');
-                      link.href = url;
-                      link.download = audio.title || t('channelDetail.fallback.audioFilename');
-                      link.click();
-                      window.URL.revokeObjectURL(url);
-                    } catch (err) {
-                      console.error('Download failed:', err);
-                    }
-                  }}
+                  onClick={() => setExportTrackId(audio.youtube_id!)}
                 >
                   <DownloadIcon fontSize="small" />
                 </IconButton>
@@ -509,6 +498,10 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
           </Button>
         </Box>
       )}
+      {exportTrackId && (
+        <DownloadDialog youtubeId={exportTrackId} open onClose={() => setExportTrackId(null)} />
+      )}
+
       <Snackbar open={pageFailed} onClose={() => setPageFailed(false)}>
         <Alert severity="error" action={<Button onClick={refresh}>{t('common.refresh')}</Button>}>
           {t('channelDetail.errors.loadFailed')}

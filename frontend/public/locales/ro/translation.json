@@ -454,7 +454,6 @@
       "starting": "Se pornește...",
       "cachePartial": "✅ {{cached}} melodii în cache, {{failed}} au eșuat",
       "offlineDataRemoved": "Datele offline au fost eliminate",
-      "downloadingTrack": "Se descarcă \"{{title}}\" pe dispozitiv",
       "playingTracks_one": "Se redă {{count}} melodie",
       "playingTracks_few": "Se redau {{count}} melodii",
       "playingTracks_other": "Se redau {{count}} de melodii",
@@ -479,7 +478,6 @@
       "cacheFailed": "Punerea playlistului în cache a eșuat",
       "offlineCachingFailed": "Punerea în cache offline a eșuat",
       "removeOfflineFailed": "Eliminarea datelor offline a eșuat",
-      "downloadFailed": "Descărcarea a eșuat",
       "noDownloadedTracksToPlay": "Nu există melodii descărcate de redat",
       "noDownloadedTracksToShuffle": "Nu există melodii descărcate de amestecat"
     },
@@ -903,7 +901,9 @@
       "mp3": "MP3 (comprimat, fișier mai mic)",
       "flac": "FLAC (fără pierderi, fișier mai mare)",
       "mp3Description": "Comprimat, compatibilitate universală, versuri sincronizate integrate (SYLT)",
-      "flacDescription": "Calitate fără pierderi, fișier mai mare, LRC integrat în metadate"
+      "flacDescription": "Calitate fără pierderi, fișier mai mare, LRC integrat în metadate",
+      "original": "Original ({{format}})",
+      "originalDescription": "Fișierul așa cum este stocat, fără conversie și fără date încorporate"
     },
     "quality": {
       "high": "Ridicată (320 kbps)",
@@ -2436,5 +2436,45 @@
     "stars_one": "{{count}} stea",
     "stars_few": "{{count}} stele",
     "stars_other": "{{count}} de stele"
+  },
+  "bulkExport": {
+    "artists": {
+      "heading": "Artiști",
+      "export": "Exportă melodiile",
+      "trackCount": "Melodii în biblioteca ta: {{count}}"
+    },
+    "picker": {
+      "filter": "Filtrează titlurile",
+      "selectAll": "Selectează tot ({{count}})",
+      "selected": "Selectate: {{count}} · aproximativ {{megabytes}} MB în bibliotecă",
+      "export": "Exportă ({{count}})",
+      "busy": "Un alt export este încă în desfășurare.",
+      "loadFailed": "Melodiile acestui artist nu au putut fi încărcate. Încearcă din nou."
+    },
+    "options": {
+      "title": "Exportă melodii ({{count}})",
+      "original": "Original",
+      "embedLyrics": "Încorporează versurile, sincronizate unde există",
+      "metadataNote": "Titlul, artistul, albumul și anul sunt scrise întotdeauna.",
+      "start": "Pornește exportul"
+    },
+    "progress": "Se exportă {{done}} din {{total}}",
+    "finished": "Export încheiat: {{done}} din {{total}} salvate",
+    "failedCount": "Eșuate: {{count}}",
+    "failedHelp": "Fiecare dintre acestea a fost încercată de {{attempts}} ori. Nimic altceva nu a fost omis.",
+    "status": {
+      "saving": "Se salvează…",
+      "retrying": "Reîncercarea {{retry}} din {{retries}}"
+    },
+    "reasons": {
+      "unknown": "Exportul a eșuat dintr-un motiv necunoscut.",
+      "stopped": "Oprit înainte ca această melodie să fie exportată."
+    },
+    "actions": {
+      "stop": "Oprește",
+      "hide": "Ascunde",
+      "show": "Arată progresul exportului",
+      "retryFailed": "Reîncearcă cele eșuate ({{count}})"
+    }
   }
 }

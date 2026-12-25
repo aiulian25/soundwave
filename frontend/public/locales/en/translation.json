@@ -440,7 +440,6 @@
       "starting": "Starting...",
       "cachePartial": "✅ {{cached}} tracks cached, {{failed}} failed",
       "offlineDataRemoved": "Offline data removed",
-      "downloadingTrack": "Downloading \"{{title}}\" to your device",
       "playingTracks_one": "Playing {{count}} track",
       "playingTracks_other": "Playing {{count}} tracks",
       "shuffledTracks_one": "Shuffled {{count}} track",
@@ -461,7 +460,6 @@
       "cacheFailed": "Failed to cache playlist",
       "offlineCachingFailed": "Offline caching failed",
       "removeOfflineFailed": "Failed to remove offline data",
-      "downloadFailed": "Download failed",
       "noDownloadedTracksToPlay": "No downloaded tracks to play",
       "noDownloadedTracksToShuffle": "No downloaded tracks to shuffle"
     },
@@ -865,7 +863,9 @@
       "mp3": "MP3 (Compressed, smaller file)",
       "flac": "FLAC (Lossless, larger file)",
       "mp3Description": "Compressed, universal compatibility, embedded synced lyrics (SYLT)",
-      "flacDescription": "Lossless quality, larger file, embedded LRC in metadata"
+      "flacDescription": "Lossless quality, larger file, embedded LRC in metadata",
+      "original": "Original ({{format}})",
+      "originalDescription": "The file as stored, with no conversion and nothing embedded"
     },
     "quality": {
       "high": "High (320 kbps)",
@@ -2364,5 +2364,45 @@
     "label": "Rating",
     "stars_one": "{{count}} star",
     "stars_other": "{{count}} stars"
+  },
+  "bulkExport": {
+    "artists": {
+      "heading": "Artists",
+      "export": "Export tracks",
+      "trackCount": "Tracks in your library: {{count}}"
+    },
+    "picker": {
+      "filter": "Filter titles",
+      "selectAll": "Select all ({{count}})",
+      "selected": "Selected: {{count}} · about {{megabytes}} MB in the library",
+      "export": "Export ({{count}})",
+      "busy": "Another export is still running.",
+      "loadFailed": "Could not load this artist's tracks. Please try again."
+    },
+    "options": {
+      "title": "Export tracks ({{count}})",
+      "original": "Original",
+      "embedLyrics": "Embed lyrics, synced where available",
+      "metadataNote": "Title, artist, album and year are always written.",
+      "start": "Start export"
+    },
+    "progress": "Exporting {{done}} of {{total}}",
+    "finished": "Export finished: {{done}} of {{total}} saved",
+    "failedCount": "Failed: {{count}}",
+    "failedHelp": "Each of these was tried {{attempts}} times. Nothing else was skipped.",
+    "status": {
+      "saving": "Saving…",
+      "retrying": "Retry {{retry}} of {{retries}}"
+    },
+    "reasons": {
+      "unknown": "The export failed for an unknown reason.",
+      "stopped": "Stopped before this track was exported."
+    },
+    "actions": {
+      "stop": "Stop",
+      "hide": "Hide",
+      "show": "Show export progress",
+      "retryFailed": "Retry failed ({{count}})"
+    }
   }
 }

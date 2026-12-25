@@ -52,6 +52,7 @@ import PlaylistRemoveIcon from '@mui/icons-material/PlaylistRemove';
 import StartRadioMenu from './StartRadioMenu';
 import AddToPlaylistDialog from './AddToPlaylistDialog';
 import ConfirmDialog from './ConfirmDialog';
+import DownloadDialog from './DownloadDialog';
 import TrackRating from './TrackRating';
 import { HIGHEST_RATING, UNRATED, useTrackRating } from '../hooks/useTrackRating';
 import { audioAPI, playlistAPI } from '../api/client';
@@ -71,7 +72,6 @@ interface ContainingPlaylist {
 interface TrackActionsMenuProps {
   track: Audio;
   onTrackUpdate?: (updatedTrack: Audio) => void;
-  onDownload?: () => void;
   onPlayNext?: () => void;
   onAddToQueue?: () => void;
   size?: 'small' | 'medium';
@@ -86,7 +86,6 @@ interface TrackActionsMenuProps {
 export default function TrackActionsMenu({
   track,
   onTrackUpdate,
-  onDownload,
   onPlayNext,
   onAddToQueue,
   size = 'small',
@@ -106,6 +105,7 @@ export default function TrackActionsMenu({
   const [isFavorite, setIsFavorite] = useState(track.is_favorite);
   const { rating, rate } = useTrackRating(track.youtube_id, track.rating, (stars) => onTrackUpdate?.({ ...track, rating: stars }));
   const [splitting, setSplitting] = useState(false);
+  const [showExportDialog, setShowExportDialog] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [snackbar, setSnackbar] = useState<{ open: boolean; message: string; severity: 'success' | 'info' | 'error' }>(
@@ -216,9 +216,7 @@ export default function TrackActionsMenu({
   
   const handleDownload = (event: React.MouseEvent) => {
     event.stopPropagation();
-    if (onDownload) {
-      onDownload();
-    }
+    setShowExportDialog(true);
     handleCloseMenu();
   };
 
@@ -389,7 +387,7 @@ export default function TrackActionsMenu({
         )}
 
         {/* Download */}
-        {onDownload && (
+        {track.file_path && track.youtube_id && (
           <MenuItem onClick={handleDownload}>
             <ListItemIcon>
               <DownloadIcon fontSize="small" />
@@ -459,6 +457,14 @@ export default function TrackActionsMenu({
         onClose={handleCloseRadioMenu}
         track={track}
       />
+
+      {showExportDialog && track.youtube_id && (
+        <DownloadDialog
+          youtubeId={track.youtube_id}
+          open={showExportDialog}
+          onClose={() => setShowExportDialog(false)}
+        />
+      )}
 
       {/* Add to Playlist Dialog */}
       <AddToPlaylistDialog
