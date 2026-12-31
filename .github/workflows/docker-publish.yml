@@ -128,10 +128,18 @@ jobs:
       - name: Types
         run: npx tsc --noEmit -p .
 
+      # The icon generator test runs Python; the runner's own interpreter may refuse installs.
+      - name: Setup Python for the icon generator
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version-file: backend/.python-version
+
       - name: Install icon generator dependency
         run: |
-          awk '/^pillow==/ { found=1 } found && !/^pillow==|^    --hash=/ { exit } found { print }' ../backend/requirements.txt |
-            python3 -m pip install --require-hashes -r -
+          # pip cannot read requirements from standard input, so the pinned block goes through a file.
+          awk '/^pillow==/ { found=1 } found && !/^pillow==|^    --hash=/ { exit } found { print }' ../backend/requirements.txt > "$RUNNER_TEMP/icon-generator-requirements.txt"
+          test -s "$RUNNER_TEMP/icon-generator-requirements.txt"
+          python3 -m pip install --require-hashes -r "$RUNNER_TEMP/icon-generator-requirements.txt"
 
       - name: Unit tests
         run: npm test

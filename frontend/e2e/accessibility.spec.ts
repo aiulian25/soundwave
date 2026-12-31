@@ -415,6 +415,8 @@ for (const [language, title, preset, failure] of [
   });
 }
 
+const DIALOG_CLOSE_WAIT_MS = 1_000;
+
 test('avatar highlight survives a refused upload and clears after deletion and reopen', async ({ browser }) => {
   const { context, page } = await openLibrary(browser, { language: 'en', viewport: MOBILE });
   await page.route('**/api/user/avatar/preset/', route => route.fulfill({ json: {} }));
@@ -424,7 +426,12 @@ test('avatar highlight survives a refused upload and clears after deletion and r
   const trigger = page.getByRole('button', { name: 'Choose Your Avatar' });
   const selected = page.getByRole('button', { name: 'Preset avatar 3' });
   const reopen = async () => {
-    await page.keyboard.press('Escape');
+    // A control that was just clicked can leave the dialog, and focus with it, for a moment;
+    // Escape pressed in that moment closes nothing, so it is repeated until the dialog is gone.
+    await expect(async () => {
+      await page.keyboard.press('Escape');
+      await expect(page.getByRole('dialog')).toBeHidden({ timeout: DIALOG_CLOSE_WAIT_MS });
+    }).toPass();
     await trigger.click();
     await expect(selected).toBeVisible();
   };
