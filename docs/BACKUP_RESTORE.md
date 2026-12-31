@@ -8,15 +8,16 @@ There are two kinds of backup, and they protect against different things.
 | Audio files | No: tracks are downloaded again from their video IDs | Yes |
 | Deleted or private videos | **Lost**: they cannot be downloaded again | Kept |
 | Lyrics you supplied | No | Yes |
-| Listening history, stats and achievements | No | Yes |
+| Per-track play count and last-played time | Yes, applied to new tracks only | Yes |
+| Individual listening events and achievements | No | Yes |
 | Accounts, passwords and two-factor | No | Yes |
 | Use it for | Moving a library to another account | Disaster recovery and upgrades |
 
-Files imported in the browser ("Local Files") live only in that browser and are in neither backup.
+Files imported in the browser ("Local Files") live only in that browser and are in neither backup. Files sent to the server's upload API (`/api/audio/local-audio/`) are stored in the media folder, so the instance backup includes them and the JSON backup does not.
 
 ## Moving one account with Settings > Backup
 
-**Create backup** saves one UTF-8 JSON file. Keep it private. It contains the track definitions, favorites and ratings, ordered playlist memberships, custom smart playlists and their rules, channels and preferences. The destination manages its own built-in smart playlists. See the table above for the other exclusions.
+**Create backup** saves one UTF-8 JSON file. Keep it private. It contains the track definitions, favorites and ratings, ordered playlist memberships, custom smart playlists and their rules, channels and preferences. The destination manages its own built-in smart playlists. It also includes each track’s play count and last-played time. Restore applies these to new tracks and keeps the destination’s values for existing tracks. Individual listening events and achievements stay behind.
 
 | Inclusive limit | Standard v1 | Multipart v2 or v1 recovery |
 |---|---:|---:|
@@ -29,6 +30,26 @@ Files imported in the browser ("Local Files") live only in that browser and are 
 | Channels | 1,000 | 2,000 |
 
 SoundWave switches to v2 automatically when a v1 limit is exceeded. A v2 file holds up to 32 numbered parts, each at most 5 MiB including its JSON wrapper. A playlist and its items or rules stay together. The writer refuses a record that cannot fit or a rule that would change during restore. The reader checks the file's SHA-256 checksum, part sequence, identifiers and references before importing. Keep the parts in the original file.
+
+### Destination account limits
+
+The table above describes what a file can hold. For both formats, the destination account also needs room for each new channel and regular playlist. Paused channels and custom playlists count toward their respective limits. Smart playlists are separate. Matching channel and playlist IDs use no extra slots. If an administrator lowered a limit below the current count, you can still reimport existing IDs. SoundWave keeps those records and refuses additions that would increase the excess.
+
+A new download job or a completed job that needs restarting uses one additional queue slot. Retrying an existing failed job needs no additional space. Dismissed entries stay dismissed and still count toward the limit. The administrator exemption applies only to the download queue.
+
+Preview reports the limiting resource and how many slots are needed and available. It reserves no space. Apply checks again before writing. A refusal leaves the library, preferences and jobs unchanged. Ask an administrator to review the channel or playlist limit, or wait for existing downloads to finish if the queue is full. Preview again when there is room. If a restore succeeds but notifications are delayed, the jobs are already saved and the scheduler can start them.
+
+### Paused channels
+
+New v1 and v2 exports record whether SoundWave paused each channel and why. On an updated destination, a restored pause stays visible in **Channels** and uses one slot. Restore leaves channel sync and automatic downloads off. **Resume channel** starts one sync and enables automatic updates. **Remove channel** frees the slot. Tracks listed separately in the backup still follow the usual download rules. A matching channel already on the destination keeps its current settings, even if you resumed it after the first import.
+
+Older files can show an unsubscribed channel without saying whether SoundWave paused it. Preview warns about this. New copies of these channels stay off and unlisted, still using a slot. If the original installation still shows a pause, make a fresh export there after updating and use that file instead.
+
+For a hidden channel already on the destination, reimporting alone will keep the existing row. To review it without starting a sync, use the destination account and the authenticated API.
+
+1. Create a fresh destination backup. Find the channel name and `channel_id` in `channels` (v1) or in the records of a `channels:N` part (v2). Keep the file private.
+2. Check `GET /api/channel/<channel_id>/?page=1`. Verify the channel and confirm that both `subscribed` and `auto_disabled` are false. These flags alone cannot establish why the channel is off.
+3. Leave the row alone unless you want to remove it. `DELETE /api/channel/<channel_id>/` frees the slot, keeps saved tracks and cancels unfinished work from that channel. To recover a known pause, preview and apply a fresh export from the original installation after removal. If no such export is available, add the channel again only when you want syncing to start.
 
 ### Recovering an older account file
 
@@ -59,15 +80,46 @@ Secrets are only copied if you pass `--include-secrets`, and then the backup is 
 - `POSTGRES_PASSWORD` and `REDIS_PASSWORD`. A restored instance can have new ones.
 - `cookies.txt`. A fresh export works too.
 
+### Rotating service passwords
+
+Schedule a short interruption while the containers restart. Use the running installation's directory, Docker context, Compose project and file. Keep the images available locally and pause other configuration changes, backups and upgrades. Keep `scripts/rotate_secrets.py` beside the launcher. It uses Python 3 on a Unix host, local file locking, atomic renames and Docker Compose with `up --wait`.
+
+Use a private, writable regular `.env` with one literal line each for `POSTGRES_PASSWORD` and `REDIS_PASSWORD`. Remove shell overrides for these variables. Use `-f docker-compose.yml` instead if that is your installation's filename.
+
+```bash
+scripts/rotate-secrets.sh -f docker-compose.prod.yml --dry-run
+scripts/rotate-secrets.sh -f docker-compose.prod.yml
+```
+
+The preview only describes the steps. On confirmation the script checks the effective Compose settings and PostgreSQL authentication. Before changing PostgreSQL it saves the original file as `.env.bak.<timestamp>` and the replacement as `.env.rotation/next.env`. The private directory also contains `target.json`, which identifies the backup, Compose target, role and database. Treat all copies as secrets. The script replaces `.env` atomically and keeps the recovery directory until PostgreSQL, Redis and SoundWave readiness checks pass. After success, retire the old backup according to your secret retention policy.
+
+**If interrupted, never restore just the old `.env`.** PostgreSQL may have committed even when the client reported an error.
+
+1. Keep `.env`, the entire `.env.rotation` directory and its matching backup together. Keep the directory at mode 700 and the files at 600. Do not print their contents or start a new rotation.
+2. Fix the reported service or storage issue. If PostgreSQL stopped during recreation, confirm the original database volume is attached and start just that service with `docker compose -f docker-compose.prod.yml start soundwave-pg`. If the container was removed, verify the original volume and project before recreating only that service. Never initialize an empty database to recover a rotation.
+3. Once PostgreSQL is running, use the same account, project and file with `scripts/rotate-secrets.sh -f docker-compose.prod.yml --resume`. It checks both saved passwords over the service network. If only the original works it applies the saved replacement. If only the replacement works it continues without changing the database password again. It retries publication and service verification using that same pair.
+4. If both or neither work, or the files or target disagree, stop and preserve the records. Check the original project, volume, database authentication and any external edits with the database administrator before retrying. If no recovery directory was published, check the reported stage and service access before starting again. A private `.env.rotation-*` temporary directory left by a hard stop is separate from the active record.
+
 ## Making a backup
 
 ```bash
 scripts/backup-instance.sh -f docker-compose.prod.yml --output /path/to/safe/place
 ```
 
-Keep `scripts/instance_files.py` alongside both scripts. Use a backup directory outside the mounted folders. SoundWave stops while the backup runs and starts again afterwards even if the backup fails. Keep other writers off the database and mounts. A complete backup includes `ARCHIVES.sha256`. Copy it all off the machine and keep it private.
+Keep `scripts/instance_files.py` alongside both scripts. Use a backup directory outside the mounted folders. SoundWave stops while the backup runs. Keep other writers off the database and mounts. A complete backup includes `ARCHIVES.sha256`. Copy the entire backup off the machine and keep it private.
 
 The scripts support regular files and directories. New backups store each hard-linked name as a separate file. Move symlinks and special files out of the source trees before backup. Restore refuses archives with link entries, including older tar hard links.
+
+### If a backup or restart fails
+
+Once the script attempts to stop SoundWave, it tries to start it again even on a backup error. Exit zero means the archive finished and Compose reported the source container running. Treat any nonzero exit as an alert and check both outcomes in the job log.
+
+- **Archive complete and retained** means the restart could not be confirmed. Keep the reported directory. Verify its checksums with `sha256sum -c ARCHIVES.sha256` inside that directory. A restart failure alone does not require another backup.
+- **Backup failed** means the new directory is incomplete. Keep the last good backup and rerun after correcting the error. If restart also failed, the script reports both errors and returns the backup error code.
+
+On a restart error, check the **source** with `docker compose -f docker-compose.prod.yml ps -a soundwave`. If stopped, correct the cause and run `docker compose -f docker-compose.prod.yml start soundwave`. Use the same project and Compose file as the backup.
+
+The backup script checks container state only. After startup, run `scripts/check-readiness.sh -f docker-compose.prod.yml` to verify the database, Redis, workers and scheduler. If the scheduler is waiting for its first heartbeat, check again after a minute.
 
 ## Restoring
 

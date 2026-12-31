@@ -43,7 +43,7 @@
 - **Audio-Only Downloads** - Extract high-quality audio from YouTube using yt-dlp
 - **Original Quality, No Conversion** - Downloads keep the audio exactly as YouTube supplies it (usually Opus), so they finish quickly and lose nothing. Converting to AAC, Opus 96 kbps or FLAC is a setting; it takes longer and cannot improve the sound. Opus plays in Chrome, Edge, Firefox and Safari 18.4 or newer
 - **Smart Organization** - Index audio files with full metadata (title, artist, duration, etc.)
-- **Fast Search** - Find tracks, playlists and channels by title, artist or channel, one page at a time
+- **Fast Search** - Find tracks, playlists and channels by title, artist or channel. Tracks and channels load one page at a time; a playlist search shows the first 50 matches, so narrow the search if yours is missing
 - **Built-in Player** - Stream your collection directly in the browser
 - **Auto-Play / Continuous Playback** - Automatically plays next track in queue
 - **Repeat Modes** - Repeat one track, repeat all, or normal playback
@@ -56,7 +56,7 @@
 - **Multi-Language UI** - Full English and Romanian translations across all pages
 
 ### Analytics & Achievements
-- **Achievements System** - 37 unlockable achievements across 6 categories (Tracks, Hours, Streaks, Artists, Channels, Special)
+- **Achievements System** - 36 unlockable achievements across 6 categories (Tracks, Hours, Streaks, Artists, Channels, Special)
 - **Listening Streaks** - Track daily listening streaks with visual weekly activity grid
 - **Yearly Wrapped** - Spotify-style year-in-review with top artists, tracks, and personalized insights
 - **Achievement Notifications** - Real-time celebration popup with confetti when unlocking achievements
@@ -69,7 +69,18 @@
 - **Lyrics Search** - Search and apply lyrics from LRCLIB database
 - **Persistent Lyrics** - Uploaded lyrics are saved permanently with the track
 
+Manual lyrics edits at `/api/audio/{id}/lyrics/` and `/api/audio/lyrics/{id}/` accept text fields up to 1,048,576 characters each, an instrumental flag and a language of up to 10 characters. PATCH preserves omitted values. The server records the source and upload filename. Empty suggestions require an explicit instrumental selection. LRC uploads need at least one timestamp with text. Invalid replacements return HTTP 400 and leave saved lyrics intact.
+
+Clearing listening history removes the selected plays and recalculates daily totals. Lifetime play counts and existing awards remain. To recognize lost replies, the server retains only the account and event UUID as a receipt until the account is deleted. Retrying an already cleared play returns HTTP 200 with `{"cleared": true}` when the track exists. A genuinely unsent offline play still counts on first delivery, even if it predates a clear. Clients without an event UUID count on each submission.
+
+Before applying stats migration 0006, pause listening writes and history or track deletion until all processes use the new version. It copies existing event identities. Previously deleted identities cannot be reconstructed. Keep the additive table on code rollback, since reversing the schema discards receipts.
+
 ### Export & Download
+
+Track exports preview stored pictures from this server. Select a picture with its track-specific `artwork_id` or omit the ID for the best available copy. Legacy `artwork_url` requests reuse matching local images before trying a permitted remote URL.
+
+Queued playlist exports use the downloaded tracks and order present when the worker starts. Changes made while waiting can change the contents and progress total. The worker checks ownership, the 50-track limit, estimated size and available space again, including room for the largest temporary conversion. If the playlist no longer fits, reduce it or free space and request a new export.
+
 - **Export Dialog** - Export tracks as MP3 or FLAC with embedded metadata
 - **Embedded Lyrics** - Export with synced lyrics (SYLT for MP3, LRC for FLAC)
 - **Embedded Artwork** - Include album art in exported files
@@ -85,7 +96,7 @@
 
 ### Visual & UI
 - **Dark Theme** - Beautiful Material Design dark UI
-- **Audio Visualizer** - Multiple visualization themes (Classic, Neon, Minimal, etc.)
+- **Audio Visualizer** - Choose from 16 themes including Radial Metallic (default), Bars Classic, Flower and Oscilloscope. Previews illustrate the palette and shape. Live canvas glow is disabled on small screens, and reduced motion stops animation.
 - **Responsive Grid** - 2-column layout on mobile, scales to 4 columns on desktop
 - **Offline Fallbacks** - Album art fallback icons when offline
 
@@ -96,7 +107,8 @@
 - **Persistent Storage** - Data survives container rebuilds
 - **Smart Error Handling** - Automatically skips permanently unavailable videos (copyright blocked, private, removed)
 - **Deleted Video Detection** - Detects `[Deleted video]` / `[Private video]` entries from YouTube, skips download attempts, and preserves locally-kept copies
-- **Admin User Management** - Full user deletion with cascade cleanup of audio files, kept artwork, channels, playlists, and avatars
+- **Admin User Management** - Account deletion preserves shared files and warns about incomplete [file cleanup](backend/user/README_MULTI_TENANT.md#reconcile-incomplete-cleanup)
+- **Last login** - After user migration 0019, only sign-ins set this date. Earlier values could reflect ordinary edits and are archived for rollback. Reversing restores the archived date for existing accounts and uses the recorded login or creation date for accounts added since the upgrade.
 
 ## Architecture
 
@@ -144,11 +156,11 @@ mkdir -p ./audio ./cache ./data
 touch ./cookies.txt
 
 # Set permissions for container user (1000:1000); cookies.txt must stay private and writable
-sudo chown -R 1000:1000 ./audio ./cache ./data ./cookies.txt
+sudo chown 1000:1000 ./audio ./cache ./data ./cookies.txt
 sudo chmod 600 ./cookies.txt
 ```
 
-Or use the setup script:
+For new or existing installations, the setup script checks the mount types and verifies permissions. It adjusts only the mount roots and the cookie file. Review existing nested files separately if their ownership differs. Stop if setup reports any error.
 ```bash
 wget https://raw.githubusercontent.com/aiulian25/soundwave/main/setup-dirs.sh
 chmod +x setup-dirs.sh
@@ -157,38 +169,53 @@ chmod +x setup-dirs.sh
 
 ### Step 3: Create Environment File
 
-```bash
-# Generate all secrets
-SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(50))")
-SW_PASS=$(python3 -c "import secrets; print(secrets.token_urlsafe(16))")
-REDIS_PASS=$(python3 -c "import secrets; print(secrets.token_urlsafe(24))")
-PG_PASS=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+Run this as the account that manages SoundWave, in a directory only trusted users can modify. It creates a private `.env` for a new installation. On an existing installation it sets owner-only permissions without changing any values. Stop if the check fails.
 
-cat > .env << EOF
-# Change SW_HOST to your server's IP/hostname if accessing from other machines
-SW_HOST=http://localhost:8889
+```bash
+python3 -I - <<'PY'
+import os
+import stat
+from secrets import token_urlsafe
+
+try:
+    fd = os.open(".env", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    created = True
+except FileExistsError:
+    if not stat.S_ISREG(os.lstat(".env").st_mode):
+        raise SystemExit("Refusing a link or special file at .env")
+    fd = os.open(".env", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    created = False
+
+with os.fdopen(fd, "w" if created else "r") as env:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        raise SystemExit(".env must be a regular file you own with no other links")
+    os.fchmod(fd, 0o600)
+    if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+        raise SystemExit("Could not verify private permissions on .env")
+    if created:
+        env.write(f"""SW_HOST=http://localhost:8889
 SW_USERNAME=admin
-SW_PASSWORD=$SW_PASS
+SW_PASSWORD={token_urlsafe(16)}
 REDIS_HOST=soundwave-redis
-REDIS_PASSWORD=$REDIS_PASS
-# Change to your local timezone (e.g. Europe/London, America/New_York, Europe/Bucharest)
+REDIS_PASSWORD={token_urlsafe(24)}
 TZ=UTC
-DJANGO_SECRET_KEY=$SECRET_KEY
-# PostgreSQL
+DJANGO_SECRET_KEY={token_urlsafe(50)}
 POSTGRES_DB=soundwave
 POSTGRES_USER=soundwave
-POSTGRES_PASSWORD=$PG_PASS
-# Optional: uncomment and set to your server hostname/IP if getting 400 Bad Request errors
-# DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1,192.168.1.100
-# Optional: API keys for lyrics and artwork enrichment
-# LASTFM_API_KEY=
-# LASTFM_API_SECRET=
-# FANART_API_KEY=
-EOF
-
-# Show your generated admin password — save this somewhere safe!
-echo "Admin password: $SW_PASS"
+POSTGRES_PASSWORD={token_urlsafe(32)}
+""")
+print("Created .env (600)" if created else "Existing .env values preserved (600)")
+PY
 ```
+
+Review the file privately before starting. Set `SW_HOST` to the address you use to reach the server and adjust `TZ` as needed. See [Environment Variables](#environment-variables) for `DJANGO_ALLOWED_HOSTS` and optional integration keys. If an existing file is incomplete, recover the missing values from your private records.
+
+**Already installed with earlier instructions?** Rerun Step 3 to restrict the existing `.env` to its owner (mode `600`). If someone else could read the file or a terminal transcript, rotate the affected credentials.
+
+- Change an exposed admin password in Settings. Editing `SW_PASSWORD` does not change an existing account.
+- For PostgreSQL and Redis, keep [rotate-secrets.sh](scripts/rotate-secrets.sh) and [rotate_secrets.py](scripts/rotate_secrets.py) together in the installation's `scripts/` directory. Follow [Rotating service passwords](docs/BACKUP_RESTORE.md#rotating-service-passwords) with `-f docker-compose.yml`. Editing `.env` alone cannot change an existing database password.
+- Plan recovery for two-factor accounts before replacing `DJANGO_SECRET_KEY` or `TOTP_ENC_KEY`. A key change can make their secrets unreadable.
 
 ### Step 4: Start SoundWave
 
@@ -202,12 +229,7 @@ Docker will automatically create the `pg_data` volume for PostgreSQL data. No ma
 
 - **URL:** http://localhost:8889
 - **Username:** `admin`
-- **Password:** the value of `SW_PASSWORD` from your `.env` (generated in Step 3)
-
-```bash
-# Retrieve your admin password
-grep SW_PASSWORD .env
-```
+- **Initial password:** open `.env` privately in a local editor and use `SW_PASSWORD` for the first login. Keep it out of terminal output, logs and screenshots.
 
 > **First login:** You'll be **required to set a new admin password** before you can use the app — the initial `SW_PASSWORD` cannot remain in use. Choose something strong and memorable.
 
@@ -221,31 +243,72 @@ Settings > Backup exports one account's library definition and downloads the aud
 
 Restore saves download jobs together with the library. If Settings reports a delay, the scheduler retries pending work every 15 minutes in batches of up to 50. You can leave the page without importing again.
 
-For an older interrupted restore, replace `USERNAME` below with the destination username. Preview the count first. Applying the command queues tracks with an empty file path and no matching job for the scheduler. It skips known private and deleted titles, ignored tracks and existing files. Older entries do not record why a job is missing, so review the account before applying. Omitting `--owner` checks all accounts.
+Restore preview checks how many new channels, playlists and download jobs will fit in the destination account. Matching channel and playlist IDs use no extra slots. Apply checks again before saving anything. If the import would exceed a limit, SoundWave refuses the whole transfer. Ask an administrator to review the channel or playlist limit, or wait for downloads to finish if the queue is full, then preview again.
+
+For an older interrupted restore, replace `USERNAME` below with the destination username. Preview the count first. Applying the command queues tracks with an empty file path and no matching job for the scheduler. It skips known private and deleted titles, ignored tracks and existing files. It queues only what fits and reports how many jobs were deferred by the account limit. Run it again after space becomes available. Older entries do not record why a job is missing, so review the account before applying. Omitting `--owner` checks all accounts.
 
 ```bash
 docker exec soundwave python manage.py reconcile_restore_downloads --owner USERNAME
 docker exec soundwave python manage.py reconcile_restore_downloads --owner USERNAME --apply
 ```
 
-If an older restore shows the wrong number of downloaded tracks, preview a recount and then apply it. This checks files on disk in batches of 100 playlists. It preserves YouTube scan totals and starts no downloads. Omit `--owner` to check every account.
+If an older restore shows the wrong number of downloaded tracks, preview a recount first. The command reports links between a playlist and a track from different accounts before checking files. Each warning gives the database IDs of the link, playlist, track and both owners. `--owner` selects the playlist owner. Omit it to check every account.
 
 ```bash
 docker exec soundwave python manage.py rebuild_playlist_counts --owner USERNAME
 docker exec soundwave python manage.py rebuild_playlist_counts --owner USERNAME --apply
 ```
 
+Review any warnings before applying the recount. `--apply` updates local counts and file availability for matching tracks in batches of 100 playlists. It preserves YouTube scan totals, leaves mismatched links and audio files untouched and starts no downloads. Browsing and playlist exports skip mismatched links. Settings backup still refuses them until an administrator reviews and corrects the links. Django admin requires the same owner for both sides and keeps the owner read-only while a playlist or track has memberships.
+
+## Administrator API reference
+
+Sign in as an administrator and open `/api/docs/` or `/api/v1/docs/`. Both load Swagger UI from the local frontend build and use the matching `schema/` endpoint. Only documented operations appear. Rebuild the frontend when updating the pinned Swagger package. No external validator is used.
+
+The track recommendations API returns target percentages in `algorithm_weights`. For ten slots, SoundWave selects five same-channel tracks, three title matches, one duration match and one contextual favorite. Title wins the rounding tie. The last three categories use other channels, with the favorite reserved first. Unfilled slots draw from the remaining library without repeats.
+
 ## Building Your Own Image
 
 Secrets, cookies and your library are runtime inputs, passed as environment variables and mounts, and never go into an image. `.dockerignore` keeps `.env` files, `cookies.txt`, the `audio`, `data` and `cache` folders, database dumps and backups out of the build context, including for a remote builder. `scripts/check-build-context.sh` proves it with harmless stand-in files and also fails if a source file is left out.
 
+### Local release checks
+
+Run `make security-scan ARGS="--image soundwave:dev"` with your build tag. The runner inspects the image locally and tries a pull if absent. Without a tag it uses `ghcr.io/aiulian25/soundwave:main`. Gitleaks, Trivy filesystem and Trivy image must all finish cleanly. Use `--no-image` explicitly for a source-only check. Trivy gates on fixable HIGH and CRITICAL issues by default. Add `--strict` to include unfixed issues.
+
+For automation invoke `bash scripts/security-scan.sh` directly. Exit 0 means clean, 1 means findings, and 2 now includes any missing or errored required check, even alongside findings. Invalid arguments and setup failures also return 2. With `--report-only`, scan outcomes always return 0 and the summary gives no verdict. Never use that mode as a release gate.
+
+Install tools separately. Hadolint, Trivy config, extra report exports, pip-audit, Syft and Grype are advisory. Check the current run's output before using files under `security-reports/`, which can include older results. Hosted publication checks run separately.
+
 ## Health, Logs and Stopping
+
+Before upgrading from Boolean export locks to owner-specific leases, pause export requests and drain active web downloads and export workers. Stop old processes before starting the new version. Existing reservations expire normally. Do not clear the shared cache.
 
 - `GET /api/ping/` only says the web server answers, and Docker's health check uses it.
 - Run `scripts/check-readiness.sh` or, as an admin, call `GET /api/ready/` to check the database, Redis, the background workers, the scheduler and the email verification configuration. The endpoint returns 503 with details when a check fails. It also shows how many tasks are queued and whether Redis is near its memory limit.
 - The worker, the scheduler and the web server run together in one container. If any of them stops, the container restarts as a whole. Run one copy of it, because each copy brings its own scheduler.
+- Scheduled jobs are defined in code (`backend/config/celery.py`) and cannot be changed from the database. The `django-celery-beat` tables exist, but the scheduler does not read them, so the optional Django admin does not offer a schedule editor.
 - All three log to `docker compose logs soundwave`, and Docker rotates those logs.
-- `docker compose stop` gives running tasks up to 60 seconds. A download cut off by that is picked up again after the next start.
+- `docker compose stop` gives running tasks up to 60 seconds. After restart, once the worker lease expires, interrupted automatic downloads return to the pending queue if they have retries left. Each interruption uses one of the three automatic retries, even for older queue entries. Parked downloads stay parked.
+
+### Maintenance commands
+
+These run inside the container and are for the operator. None of them is needed in normal use. Add `--help` to see every option.
+
+```bash
+docker exec soundwave python manage.py sync_diagnostics                         # read-only report on subscriptions and the download queue
+docker exec soundwave python manage.py channel_failure_report --only-disabled   # channels the sync has paused, and why
+docker exec soundwave python manage.py backfill_chapters --limit 100            # chapter markers for tracks downloaded before chapters existed (asks YouTube)
+docker exec soundwave python manage.py backfill_loudness --limit 100            # loudness for tracks downloaded before volume normalization
+docker exec soundwave python manage.py backfill_features --limit 500            # sonic features for radio; manual retry even after the hourly job’s three attempts per track
+```
+
+`sync_diagnostics` only reports unless you pass `--fix-stuck` or `--clear-redis`. The report separates active worker tasks, Redis message counts for `celery` and `downloads`, and durable database rows. `--fix-stuck` resets expired leases. Only legacy downloads without a lease use the 30-minute cutoff from their start time.
+
+Use `--clear-redis` only when instructed. It reports the purge count for the command’s Celery consumer queues (only `celery` in a fresh default invocation). It leaves the separate `downloads` queue, running jobs and database rows alone. Pending rows can dispatch again. A purge exception now exits nonzero.
+
+Periodic subscription sync reports attempted, accepted and failed sends per subscription type. Acceptance means the dispatch call returned successfully. Workers may still fail later. Individual send failures do not interrupt other sends. A failure of the cycle itself now fails the Celery task.
+
+Earlier releases had a `fix_audio_extensions` command that assumed every track was an M4A file. It is gone: tracks are kept in the format YouTube supplies, and mixed formats are correct as they are.
 
 ## YouTube Cookies (Required for Downloads)
 
@@ -300,9 +363,9 @@ Cookies expire, and YouTube can invalidate them at any time. When a failed downl
 | `POSTGRES_USER` | PostgreSQL username | `soundwave` |
 | `POSTGRES_PASSWORD` | PostgreSQL password (**required** in production) | — |
 | `DATABASE_URL` | Optional full PostgreSQL URL, used in place of the `POSTGRES_*` values when set. Percent-encode reserved characters in its user name and password (`/` as `%2F`, `@` as `%40`). The Compose files do not set it | — |
-| `DJANGO_DEBUG` | Enable Django debug mode | `False` |
-| `ALLOW_LOCAL_NETWORK` | Allow access from 192.168.x.x local network IPs | `false` |
-| `SECURE_COOKIES` | Cookie security: `auto`, `true`, or `false` | `auto` |
+| `DJANGO_DEBUG` | Use debug mode and the development server only with `true` or `1`. Unset, empty, `false` and `0` select production. Words ignore case. Before upgrading replace other spellings, which now stop startup. Previously `0` could start the development server and lowercase `true` left Django debug off. | `False` |
+| `ALLOW_LOCAL_NETWORK` | Include host.docker.internal and explicitly listed LOCAL_NETWORK_IPS in allowed hosts | `false` |
+| `SECURE_COOKIES` | [Session and CSRF cookies](#https-and-cookies) · `auto`, `true` or `false` | `auto` in production Compose and Django, `False` in source Compose |
 | `SSL_REDIRECT` | Redirect HTTP→HTTPS (set behind an HTTPS proxy) | `False` |
 | `NUM_PROXIES` | Number of reverse proxies in front of the app, usually `1`. Unset, `X-Forwarded-For` is ignored and all clients behind a proxy share one address for login lockout and rate limiting | — (no proxy) |
 | `SW_BIND_ADDRESS` | Host address port 8889 is published on. Set `127.0.0.1` when a reverse proxy on the same host is the only way in, so no client can reach the application directly and send its own `X-Forwarded-For` | `0.0.0.0` (every interface) |
@@ -317,10 +380,26 @@ Cookies expire, and YouTube can invalidate them at any time. When a failed downl
 | `LASTFM_API_KEY` | Last.fm API key for artist/track metadata | — |
 | `LASTFM_API_SECRET` | Last.fm API secret | — |
 | `FANART_API_KEY` | Fanart.tv API key for high-res artwork | — |
+| `MAX_DOWNLOAD_DURATION_SECONDS` | Longest track a download accepts, in seconds | `86400` |
+| `MAX_UNFINISHED_DOWNLOADS_PER_USER` | Queue rows one account may hold that have not completed | `10000` |
+| `EXPORT_MAX_SYNC` | Exports that may run at once inside web requests | `2` |
+| `EXPORT_SCRATCH_DIR` | Dedicated, writable export directory inside the container. Use a subdirectory of the cache volume. | `/app/cache/export-scratch` |
 
 Email changes always require the current password. With `EMAIL_VERIFICATION_REQUIRED` omitted, blank or set to `auto`, a configured `EMAIL_HOST` keeps the old address active until the new address is confirmed. Without a host, changes apply immediately. Explicit `false` keeps immediate changes even with SMTP configured.
 
 Setting `true` without `EMAIL_HOST` fails readiness. In production, email changes then return `email_send_failed` and leave the address unchanged. Readiness checks the configuration only. Verify delivery separately after configuring SMTP.
+
+### HTTPS and cookies
+
+Both Compose files use `CORS_ALLOWED_ORIGINS` first, then `CORS_ORIGINS` when empty or absent. Without either, source Compose uses `SW_HOST` and production uses `http://localhost:8889`. Standalone Django reads `CORS_ORIGINS` first. Set just one spelling and retain every trusted address when upgrading. These origins also affect CSRF and passkeys.
+
+Source Compose fixes both database name and user at `soundwave` and timezone at UTC. Production accepts overrides. Keep existing database identities. Set `LOCAL_NETWORK_IPS` to a comma-separated list of hosts when opting into LAN support. Both Compose variants retain the default rate limits and CSRF protection.
+
+Set `SW_HOST` to the URL users open. In `auto` mode, `https://` enables Secure session and CSRF cookies even with the default localhost CORS list. An explicit `http://` keeps HTTP development sign-in working. Without either scheme, Django falls back to the configured origins. Explicit `true` or `false` overrides detection. For an HTTPS deployment using the source `docker-compose.yml`, set `SECURE_COOKIES=auto` or `true`.
+
+**Before upgrading an HTTPS site**, make sure users can reach it over HTTPS and switch any plain HTTP LAN bookmarks to the HTTPS URL. Secure cookies require HTTPS for normal network sign-in. SoundWave also sends a one-year HSTS policy covering subdomains on secure responses. Check that those subdomains support HTTPS too. Browsers can remember this policy after a rollback.
+
+Have the trusted reverse proxy preserve the public Host and overwrite `X-Forwarded-Proto` with the actual client scheme. Restrict direct access to the backend. Verify that HTTPS sign-in returns `Secure` on both `sw_session` and `csrftoken` and includes `Strict-Transport-Security`. HTTP redirection is separate. Configure it at the proxy or set `SSL_REDIRECT=True` after confirming forwarding works.
 
 ### Data Directories
 
@@ -333,6 +412,16 @@ Setting `true` without `EMAIL_HOST` fails readiness. In production, email change
 | `pg_data` (Docker volume) | PostgreSQL database — created automatically by Docker Compose |
 | `redis_data` (Docker volume) | Redis persistence — created automatically by Docker Compose |
 
+### Temporary exports and uploads
+
+Reserve separate directories for this installation. The supplied Compose files use `/app/cache/export-scratch` for exports and `/app/cache/upload-tmp` for large uploads. A direct container launch can override the latter with `UPLOAD_TEMP_DIR`. Use absolute paths without symlinks or `..`. Startup rejects overlapping scratch paths, media paths, the data root and shared roots such as `/app/cache` or `/tmp`. Standalone development uses two separate folders under `data/standalone/`.
+
+Each export and each container boot gets a private, marked directory. Cleanup checks the installation's signature and directory identity. The export sweeper only collects unclaimed work after six hours. The single-replica container checks for interrupted uploads before starting the web server.
+
+**Release tags.** Full versions are immutable. A rebuild with a different digest needs a new version. Major and major.minor tags follow the highest stable release in each line. A backport can advance its minor line without moving the major tag backward. Prereleases never move these aliases. For an explicit rollback, pin the previous full version or digest in your deployment and follow the data compatibility steps below. Leave shared tags unchanged.
+
+**Upgrading or rolling back.** Stop old workers before switching versions. Let running exports finish and keep the old paths mounted until ready downloads expire. If you used a shared root, drain those jobs before switching to dedicated paths. Older versions may clear everything under a configured root, so use dedicated paths for rollback too. Unmarked files and directories, including legacy uploads and exports, and markers that can no longer be verified after a key change are left for manual review. Check ownership and outstanding jobs before reclaiming that space.
+
 ## Passkeys
 
 Add a passkey under **Settings → Passkeys** to sign in with your fingerprint, face or device PIN. Adding one asks for your current password (and two-factor code, when enabled); signing in with one replaces both, because the authenticator has already verified you.
@@ -342,18 +431,38 @@ Browsers only allow passkeys on a secure address with a name, so the app must be
 - an `https://` address with a domain name, listed in `SW_HOST` or `CORS_ALLOWED_ORIGINS`, or
 - `http://localhost`.
 
-They do not work over plain HTTP on a LAN or from an IP address; Settings says so when that is the case. A passkey belongs to the exact hostname it was made on, so changing your domain means adding new ones. Administrators can clear a user's passkeys with **Reset 2FA**.
+Passkeys do not work over plain HTTP on a LAN or from an IP address. If Settings cannot check whether you can add a passkey, select **Check again**. You can still manage existing passkeys while the check runs. A passkey belongs to the exact hostname it was made on, so changing your domain means adding new ones.
+
+In the user editor, **Reset 2FA and remove passkeys** asks administrators to confirm the account first. Confirming immediately disables authenticator app sign-in, invalidates all backup codes and removes every registered passkey, even if 2FA is off. Cancelling profile edits cannot undo a confirmed reset.
 
 ## Media Storage
 
-New downloads are stored per owner as `users/<owner id>/<video id>.<ext>` under the media folder, so one owner's delete or tag edit never affects another's copy. Older installs may have files shared between owners of the same video. They keep working, and an owner gets a private copy the first time their tags change. To separate them all at once:
+Each download attempt writes to a new directory under `users/<owner id>/`. Only a successful database commit makes its file the track's current copy. Failed retries cannot overwrite the previous file. Existing flat paths and shared tracks keep working without migration. An owner gets a private copy the first time their tags change. To separate all shared files at once, run the dry run first.
 
 ```bash
 docker exec soundwave python manage.py migrate_media_paths          # dry run: counts and space needed
-docker exec soundwave python manage.py migrate_media_paths --apply  # add --limit N to work in batches
+docker exec soundwave python manage.py migrate_media_paths --apply  # use the same positive --limit N for preview and apply
 ```
 
+Each batch needs space for its planned copies plus 1 GiB. Insufficient space or a failed copy returns a nonzero exit status. Successful copies stay journaled. Resolve the error and rerun to continue.
+
 Safe to stop and re-run. No file is moved or deleted; the last owner of each shared file keeps the original.
+
+After a hard stop, check for unfinished download directories that remain on disk outside the stored track totals. Let the scheduler recover interrupted jobs first. Run the following report and review each listed path and size.
+
+```bash
+docker exec soundwave python manage.py review_download_orphans
+```
+
+To remove one confirmed leftover, replace `PATH` with its exact relative directory from the report.
+
+```bash
+docker exec soundwave python manage.py review_download_orphans --remove PATH
+```
+
+The command checks the installation's ownership marker, the current queue and media references again before removal. It skips active jobs, links, unmarked directories and recent writes. The waiting period is at least 24 hours and at least one hour longer than the configured download time limit. Legacy files and attempts whose markers no longer verify after a restore or key rotation require manual review. The command never removes them.
+
+Metadata edits save the catalog first. A successful apply or automatic match includes `tag_status` with `written`, `no_file` or `failed`. File updates use a private copy, check quota and record the resulting size. If the editor warns that only the catalog changed, check space and quota, refresh the track and save again. Exports use the edited catalog, including cleared text and numeric fields. Reconcile historical file sizes separately.
 
 Storage quotas count downloads and uploads from their stored sizes. Older downloads may have recorded a size of 0, so correct them once after upgrading:
 
@@ -363,6 +472,19 @@ docker exec soundwave python manage.py reconcile_media_sizes --apply  # update s
 ```
 
 Artwork kept on the server counts too. Artwork downloaded through the API by an older version has no recorded size; add `--artwork` to the same commands to fill it in.
+
+Saving an image and embedding it in a track each use space. SoundWave checks the additional bytes of each operation separately, including space reserved for downloads. An image may fit while the embedded copy does not. In that case the image remains available and the audio stays unchanged. Successful embedding publishes a new file path, so refresh the track to obtain its current playback URL.
+
+After upgrading, also check covers on server uploads and local playlists. Preview both passes before applying them.
+
+```bash
+docker exec soundwave python manage.py reconcile_media_sizes --local-covers tracks
+docker exec soundwave python manage.py reconcile_media_sizes --local-covers playlists
+docker exec soundwave python manage.py reconcile_media_sizes --local-covers tracks --apply
+docker exec soundwave python manage.py reconcile_media_sizes --local-covers playlists --apply
+```
+
+Keep a separate `last_pk` for each pass. The applied total `local_stored_bytes` includes all accounts’ server uploads and both kinds of covers. Missing files retain their recorded sizes. Repeat the pass for covers that changed during the scan. Correcting usage may put an account over quota and prevent further uploads. Existing media stays in place.
 
 For a large library, preview one batch at a time. If the first batch prints `last_pk=812`, resume after that key.
 
@@ -375,7 +497,9 @@ Repeat the second command with the latest `last_pk` until it prints `last_pk=non
 
 To apply the corrections, start again without `--start-after` and add `--apply` to every batch. If interrupted, resume from the last completed batch of that pass.
 
-Deleting a track, playlist, channel or user removes the artwork kept for it. Images left behind by deletions made before that was so can be cleared once:
+The optional Django admin removes media after track or account deletion commits. A file shared with another track or upload stays until its last reference is gone. Review older leftovers separately. Deleting new selections does not sweep existing files.
+
+Deleting a track, playlist, channel or user removes the artwork kept for it. Pause artwork writers before repairing old orphans, especially during an upgrade. Older workers do not participate in the publication lock. Preview first, then apply while writers are still paused. Resume them after the command exits.
 
 ```bash
 docker exec soundwave python manage.py remove_orphan_artwork          # dry run: how many files, how much space
@@ -384,7 +508,33 @@ docker exec soundwave python manage.py remove_orphan_artwork --apply
 
 One download is limited by `MAX_DOWNLOAD_BYTES` (4 GiB), `MAX_DOWNLOAD_DURATION_SECONDS` (24 hours) and `MIN_FREE_DISK_BYTES` (1 GiB must stay free); all three can be set in the environment. While it runs, a download reserves the most it can hold on disk at once, against both the account's quota and the free space left after other downloads' reservations: the source, plus the converted file written beside it. Converting to FLAC (Best quality) reserves the track's uncompressed size, several times what the finished file takes, so a long FLAC download needs that much room until it finishes; its quota is then settled at the real size. Downloading and converting one track may take up to `DOWNLOAD_TASK_SOFT_LIMIT_SECONDS` (4 hours): converting a long mix is slow on a small server, about 30 minutes for three hours of audio; the default Original quality does not convert. Downloads run in their own worker, `DOWNLOAD_WORKER_CONCURRENCY` (2) at a time, so lyrics, artwork and syncs never wait behind them. An account can hold up to `MAX_UNFINISHED_DOWNLOADS_PER_USER` (10,000) queued downloads that have not completed; past that, links it adds itself are refused until the queue is cleared or drains, and its subscriptions queue only what fits, picking up the rest on later syncs. Admin accounts are not limited. However long the queue is, only about 100 downloads at a time are handed to the workers; every five minutes more follow, with accounts taking turns.
 
+Each pending, running, failed or dismissed download uses one slot. A completed download uses a slot again when restarted for missing audio. Lowering the limit leaves existing rows intact. You can still retry a failed row or start a parked one. A track request preserves a dismissal. Submit the link again to request it explicitly. Deleting a track can require a slot to record the dismissal that prevents automatic downloads. If that record cannot fit, the track stays intact.
+
+Finished downloads stay in the queue's history; nothing removes them after a set time. The history is what the cookie check, the download counts and the "already downloaded" decisions read. An account can clear its own history through the API: `DELETE /api/download/?filter=completed` (or `failed`, `pending`, `all`); the app itself has no button for it.
+
+Use `POST /api/download/retry/` to retry failed downloads or `POST /api/download/ignore/` to dismiss them. Dismissal keeps an ignored record so routine syncs skip the item. Send `{"id": 42}` for one failed download. Send `{}` or an empty body only when you intend to act on **all your failed downloads**.
+
+The API now requires a positive integer in the JSON body when selecting one download. A single decimal form field named `id` is also accepted. Null, zero, negative numbers, booleans, JSON strings, fractions, repeated form IDs, unexpected body fields and an `id` in the query string return HTTP 400 without changing the queue. A valid ID that is missing, belongs to another account or is no longer failed returns HTTP 404. Bulk counts include only rows that changed.
+
 Artwork requests made through the API share the general worker with everything else, so an account can have one artwork download pending at a time and can queue 60 artwork and metadata jobs an hour. The web interface does not use these endpoints.
+
+### Files you add yourself
+
+There are two separate places for your own audio files. They do not synchronize with each other.
+
+| | Local Files (in the app) | Server uploads (API only) |
+|---|---|---|
+| Used by | The **Local Files** page | Your own scripts or clients; no page in the app uses it |
+| Stored in | The browser on that device (IndexedDB) | The media folder on the server: `local_audio/`, `local_audio_covers/`, `local_playlist_covers/` |
+| Available on | That browser only, including after reopening it | Any signed-in client of the owning account |
+| Counts toward the storage quota | No | Yes: files and covers. An upload that would exceed the quota is refused |
+| Limits | The browser's own storage | 500 MB per file; mp3, flac, m4a, ogg, opus, wav, wma, aac or webm |
+| Settings > Backup (JSON) | Not included | Not included |
+| `scripts/backup-instance.sh` | Not included | Included, with the rest of the media folder and the database |
+
+The server upload API is at `/api/audio/local-audio/` and `/api/audio/local-playlists/`. It is kept and supported for clients that already use it, an ordinary account sees only its own uploads, and an administrator sees every account's. Clearing a browser's site data removes that browser's Local Files, so keep the original files.
+
+Even administrators can add only uploads belonging to the playlist owner. Historical mismatches are hidden. Run `docker exec soundwave python manage.py report_local_playlist_mismatches` to review membership, playlist, upload and owner IDs. This report leaves all memberships and files intact.
 
 ## What SoundWave contacts
 
@@ -395,14 +545,14 @@ Your browser only ever talks to your own server: artwork, audio and lyrics are s
 | YouTube, through yt-dlp | When you add a link, and every 15 minutes for each playlist and channel you subscribe to | The video, playlist or channel address, with your `cookies.txt` | Unsubscribe; with no subscriptions nothing is sent |
 | YouTube and Google image hosts | Once per downloaded track, playlist and channel, to keep its picture | The image address | Cannot be turned off; nothing is sent once the picture is kept |
 | LRCLIB (`lrclib.net`) | Hourly for tracks without lyrics, weekly for earlier misses, and when you open or search lyrics | Track title, artist and length | `AUTO_FETCH_LYRICS=false` stops the hourly and weekly lookups |
-| GitHub (`api.github.com`) | At most every 6 hours, when someone opens the app | Nothing about you or your library | `UPDATE_CHECK_ENABLED=false` |
+| GitHub (`api.github.com`) | On app open, cached for 6 hours after success or 30 minutes after failure. Skipped if the cache cannot reserve a lookup. | Nothing about you or your library | `UPDATE_CHECK_ENABLED=false` |
 | MusicBrainz and the Cover Art Archive | When you search metadata for a track in the editor | Track title and artist | Do not use the metadata search |
 | Last.fm | Every 2 hours for tracks without metadata, daily for channels | Track title and artist, with your API key | Leave `LASTFM_API_KEY` unset |
 | Fanart.tv | With the Last.fm lookups, for artist and album art | A MusicBrainz ID, with your API key | Leave `FANART_API_KEY` unset |
 
 With no subscriptions, no API keys and both switches off, an idle server contacts nothing.
 
-Artwork fetches validate every redirect, refuse private and internal addresses, and cap size and time. The compose files keep PostgreSQL and Redis on an internal network with no internet access, but the app must reach them, so it can still reach anything else on its own networks. If other private services share those networks or your LAN, restrict the app container's egress with a firewall as well. Environment proxies (`HTTP_PROXY`) are ignored for these fetches.
+Artwork fetches validate every redirect, refuse private and internal addresses, and cap size and time. Production Compose keeps PostgreSQL and Redis on an internal network. Source Compose uses the default shared network. Neither publishes store ports, but the app must reach them, so it can still reach anything else on its own networks. If other private services share those networks or your LAN, restrict the app container's egress with a firewall as well. Environment proxies (`HTTP_PROXY`) are ignored for these fetches.
 
 ## Dashboard Integration (Homepage)
 
@@ -455,16 +605,22 @@ With the app installed on a phone, sharing a video from another app to SoundWave
 
 ### Creating Playlists
 
-1. Visit **Playlists**
-2. Create a new custom playlist or add a YouTube playlist URL
-3. Add audio files from your library
+For a custom playlist, open a track’s menu in your library or player. Choose **Add to Playlist**, then **Create New Playlist**. Enter the name and choose **Create & Add**. If the playlist was created but adding the track failed, retry the add in the same dialog or select the existing playlist when you reopen it.
+
+For a YouTube playlist, open **Playlists**, choose **Add Playlist** and enter its URL.
+
+#### Playlist IDs and legacy recovery
+
+For custom playlists, POST a title (or `name`) and optional description to `/api/playlist/` or `/api/v1/playlist/`. You can include `playlist_type` set to `custom`. Omit `playlist_id` to generate one, or supply 1–100 ASCII letters, digits, underscores or hyphens. The names `smart` and `containing` are reserved. Invalid fields or IDs return 400, and a duplicate ID for the same owner returns 409.
+
+Before restoring an old library with conflicting IDs, take a full instance backup and pause writes. Run `python manage.py recover_playlist_ids --owner ACCOUNT_NUMBER` on the source installation. Save the JSON mapping privately and review it. Repeat with `--apply-custom` to rename only affected custom lists, preserving memberships and updating matching download references and saved order. A null replacement flags a remote list whose provider identity needs manual verification. Do not rename that provider ID automatically. Recheck the map, export a fresh backup, update bookmarks and refresh offline copies on each device.
 
 ### Using Smart Playlists
 
 Smart Playlists automatically update based on rules you define:
 
 1. Go to **Smart Playlists** in the sidebar
-2. **Auto Playlists** (system presets) are created automatically:
+2. **Auto Playlists** (system presets) are created automatically. If a custom or restored list already uses a preset name, the preset gets a numbered suffix.
    - **Most Played** - Your top 50 most played tracks
    - **Recently Added** - Tracks added in the last 30 days
    - **Rediscover** - Tracks not played in over 60 days
@@ -477,7 +633,8 @@ Smart Playlists automatically update based on rules you define:
    - Combine rules with AND/OR logic
    - Set ordering (most played, random, etc.) and track limits
    - Preview matches before saving
-4. Smart playlists update automatically as your library changes
+
+The open smart playlist refreshes after a confirmed rating, favorite change or deletion from its track menu. This can bring another matching track into a limited list. The current playback queue stays intact. The next card read recalculates affected rating and favorite counts and all counts after a track deletion. Other changes, such as play history, can take up to five minutes to appear in cached card counts.
 
 ### Offline Playback (PWA)
 
@@ -487,6 +644,8 @@ Smart Playlists automatically update based on rules you define:
 4. Playlist is now available offline with audio, lyrics, and metadata!
 
 ### Playing Audio
+
+A library entry may outlive its file. The player API returns 404 while the file is missing. Request the track again to queue a download within your account limit. An offline copy already saved on your device can still play.
 
 - Click any audio file to start playback
 - Use the player controls at the bottom
@@ -499,14 +658,18 @@ Smart Playlists automatically update based on rules you define:
 1. Go to **Achievements** in the sidebar (trophy icon)
 2. View your **current streak** and weekly activity at the top
 3. Browse achievements by category using the tabs:
-   - **All** - View all 37 achievements
-   - **Tracks** - Song milestones (First Song to 50,000 songs)
+   - **All** - View all 36 achievements
+   - **Tracks** - Song milestones (10 tracks to 10,000 tracks)
    - **Time** - Listening hour milestones
    - **Streaks** - Consecutive day achievements
    - **Variety** - Artist and channel diversity
    - **Special** - Night Owl, Weekend Warrior, etc.
 4. Progress bars show how close you are to unlocking each achievement
 5. Achievements unlock automatically as you listen - watch for the confetti celebration!
+
+The celebration is live only. It appears on the device that recorded the play that earned the achievement, when the server confirms that play (for plays made offline, when they are sent). A celebration you miss is not shown again later or on another device; the achievement itself always appears as unlocked on the Achievements page. Closing the popup only closes it: the app records nothing.
+
+For your own clients, each unlocked achievement also carries a `seen` flag that only the API changes; the app neither reads nor writes it, so it stays `false` unless a client sets it. `GET /api/stats/achievements/?unseen=true` lists the account's achievements not yet marked, and `PATCH /api/stats/achievements/` marks them, with `{"ids": [...]}` or `{"all": true}`.
 
 ### Yearly Wrapped
 
@@ -520,7 +683,7 @@ Smart Playlists automatically update based on rules you define:
 
 ## Development
 
-Choose one of the two paths below. Start in a clean Bash shell on Linux, without settings from another installation. Both paths use Node.js 22.12 or newer (`frontend/.node-version` pins the version used by CI) and npm. Run commands from the checkout root unless shown otherwise.
+Choose one of the two paths below. Start in a clean Bash shell on Linux, without settings from another installation. Both paths use Node.js `^22.13.0 || ^24.0.0 || >=26.0.0` (`frontend/.node-version` pins the version used by CI) and npm. Run commands from the checkout root unless shown otherwise.
 
 ```bash
 git clone https://github.com/aiulian25/soundwave.git
@@ -545,6 +708,8 @@ Use `docker compose restart soundwave` to restart. Rerun `./setup.sh` to rebuild
 ### Standalone development with Django and Vite
 
 Use Python 3.11 with venv support, FFmpeg, libsndfile and a dedicated local Redis server on `127.0.0.1:6379`. Redis must be running for login and throttling. Use an empty development instance, separate from any deployed service. SQLite stores the library. No Docker services are needed.
+
+Writable SQLite files use WAL on first connection and a 30-second lock timeout. Importing settings leaves files untouched. For a specific local file use `DATABASE_URL=sqlite:///absolute/path/library.sqlite3`. Read-only connections (`?mode=ro`) and in-memory databases (`sqlite:///:memory:`) skip journal configuration.
 
 Install dependencies and build the static assets once.
 
@@ -617,7 +782,7 @@ soundwave/
 
 ```bash
 # Re-run directory setup
-sudo chown -R 1000:1000 ./audio ./cache ./data
+sudo chown 1000:1000 ./audio ./cache ./data
 ```
 
 ### Container Won't Start
@@ -657,7 +822,8 @@ docker compose up -d
 
 - Ensure yt-dlp is up to date: it ships inside the image, so pull the latest image (`docker compose pull`, then `up -d`)
 - Check FFmpeg is installed in the container
-- Review download logs in the admin panel
+- Open **Activity** (the "Download activity" button in the top bar): each failed download is listed there with its reason, and can be retried or dismissed
+- For the full error, read the worker's log: `docker compose logs soundwave` (see [Health, Logs and Stopping](#health-logs-and-stopping))
 
 ### Offline Playback Not Working
 

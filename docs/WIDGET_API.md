@@ -84,6 +84,7 @@ Response:
   "total_size_bytes": 5368709120,
   "storage_used_gb": 5.0
 }
+```
 
 ## Managing API Keys
 
@@ -130,15 +131,21 @@ curl -X DELETE \
 
 ## API Key Scopes
 
-When creating an API key, you can configure the following scopes:
+Widget keys support these GET requests under both `/api/` and `/api/v1/`.
 
-| Scope | Description |
-|-------|-------------|
-| `scope_stats` | Access to widget/stats API (default: enabled) |
-| `scope_audio` | Access to audio files API, including track artwork |
-| `scope_channels` | Access to channels API |
-| `scope_playlists` | Access to playlists API |
-| `scope_downloads` | Access to downloads API |
+| Field | Access granted |
+|-------|----------------|
+| `scope_stats` | Enabled by default. Read `stats/widget/`, `stats/download`, `stats/video`, `stats/channel` and `stats/playlist`. |
+| `scope_audio` | Read the key owner's track artwork only at `audio/<youtube_id>/artwork/`. No streaming or file access. |
+| `scope_channels`, `scope_playlists`, `scope_downloads` | Reserved for compatibility. These flags grant no access. |
+| `permission` | The API stores `read`, `write` and `admin` labels for compatibility. None grants additional access. |
+
+For example, request artwork with a key that has `scope_audio` enabled. Replace `TRACK_ID` with the track's YouTube ID.
+
+```bash
+curl -H "Authorization: ApiKey YOUR_API_KEY" \
+  "https://soundwave.example.com/api/audio/TRACK_ID/artwork/" -o artwork.jpg
+```
 
 ## Security Notes
 
