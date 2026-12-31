@@ -1,10 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Box,
   TextField,
   Button,
-  Checkbox,
-  FormControlLabel,
   Typography,
   InputAdornment,
   IconButton,
@@ -21,7 +19,8 @@ import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/br
 import { userAPI, ensureCsrfCookie } from '../api/client';
 import { useTranslation } from 'react-i18next';
 import { isDismissedPasskeyPrompt } from '../utils/passkeys';
-import { BrowserDataNotCleared } from '../utils/accountData';
+import { isCompleteTwoFactorCode } from '../utils/twoFactorCode';
+import { BrowserDataNotCleared, pendingLogout } from '../utils/accountData';
 
 interface LoginPageProps {
   onLoginSuccess: (passwordChangeRequired?: boolean, accountId?: number) => Promise<void>;
@@ -29,10 +28,10 @@ interface LoginPageProps {
 
 export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
   const { t } = useTranslation();
+  const identityRevision = useRef(0);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberPassword, setRememberPassword] = useState(false);
   const [error, setError] = useState('');
   const [requires2FA, setRequires2FA] = useState(false);
   const [twoFactorCode, setTwoFactorCode] = useState('');
@@ -40,6 +39,14 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
   const [lockoutRemaining, setLockoutRemaining] = useState(0);
   const [remainingAttempts, setRemainingAttempts] = useState<number | null>(null);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
+  const loginRequest = useRef<AbortController | null>(null);
+
+  // Another tab can lock this screen while a CSRF request or passkey prompt is open.
+  useEffect(() => {
+    const controller = new AbortController();
+    loginRequest.current = controller;
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     if (!browserSupportsWebAuthn()) return;
@@ -73,11 +80,14 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
   };
 
   const handlePasskeyLogin = async () => {
+    const signal = loginRequest.current?.signal;
     setError('');
     try {
       const options = await userAPI.passkeyLoginOptions();
       const credential = await startAuthentication({ optionsJSON: options.data });
-      const response = await userAPI.passkeyLogin({ credential });
+      if (signal?.aborted || pendingLogout()) return;
+      const response = await userAPI.passkeyLogin({ credential }, signal);
+      if (signal?.aborted) return;
       await onLoginSuccess(response.data.user?.password_change_required === true, response.data.user?.id);
     } catch (passkeyError) {
       if (passkeyError instanceof BrowserDataNotCleared) {
@@ -90,19 +100,26 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
     }
   };
 
+  const canSubmit = !isLocked && (!requires2FA || isCompleteTwoFactorCode(twoFactorCode));
+
   const handleLogin = async () => {
-    if (isLocked) return;
+    if (!canSubmit) return;
+    const submittedRevision = identityRevision.current;
+    const signal = loginRequest.current?.signal;
     
     try {
-      await ensureCsrfCookie();
+      await ensureCsrfCookie(signal);
+      if (signal?.aborted || pendingLogout() || submittedRevision !== identityRevision.current) return;
       setRemainingAttempts(null);
       const response = await userAPI.login({ 
         username, 
         password,
         ...(requires2FA && { two_factor_code: twoFactorCode })
-      });
+      }, signal);
+      if (signal?.aborted) return;
       
       if (response.data.requires_2fa) {
+        if (submittedRevision !== identityRevision.current) return;
         setRequires2FA(true);
         setError(t('login.errors.enter2fa'));
         return;
@@ -125,6 +142,8 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
         return;
       }
       
+      if (submittedRevision !== identityRevision.current) return;
+
       // Check for remaining attempts warning
       if (data?.remaining_attempts !== undefined) {
         setRemainingAttempts(data.remaining_attempts);
@@ -142,7 +161,7 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
   };
 
   const handleKeyPress = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && !isLocked) {
+    if (e.key === 'Enter') {
       handleLogin();
     }
   };
@@ -264,9 +283,18 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
           {/* Username Field */}
           <TextField
             fullWidth
+            name="username"
+            autoComplete="username"
             placeholder={t('login.username')}
             value={username}
-            onChange={(e) => setUsername(e.target.value)}
+            onChange={(e) => {
+              identityRevision.current++;
+              setUsername(e.target.value);
+              setRequires2FA(false);
+              setTwoFactorCode('');
+              setRemainingAttempts(null);
+              if (!isLocked) setError('');
+            }}
             onKeyPress={handleKeyPress}
             autoFocus
             inputProps={{ 'data-testid': 'login-username' }}
@@ -306,6 +334,8 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
           {/* Password Field */}
           <TextField
             fullWidth
+            name="password"
+            autoComplete="current-password"
             type={showPassword ? 'text' : 'password'}
             placeholder={t('login.password')}
             value={password}
@@ -378,7 +408,8 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
               onChange={(e) => setTwoFactorCode(e.target.value)}
               onKeyPress={handleKeyPress}
               autoFocus
-              inputProps={{ maxLength: 6 }}
+              autoComplete="one-time-code"
+              inputProps={{ 'aria-label': t('login.twoFactorCode'), spellCheck: false }}
               sx={{
                 marginBottom: 1.5,
                 '& .MuiOutlinedInput-root': {
@@ -402,7 +433,7 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
                   fontSize: '0.95rem',
                   color: '#f8fafc',
                   textAlign: 'center',
-                  letterSpacing: '0.5em',
+                  fontVariantNumeric: 'tabular-nums',
                 },
               }}
               InputProps={{
@@ -414,28 +445,6 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
               }}
             />
           )}
-
-          {/* Remember Password Checkbox */}
-          <FormControlLabel
-            control={
-              <Checkbox
-                checked={rememberPassword}
-                onChange={(e) => setRememberPassword(e.target.checked)}
-                sx={{
-                  color: '#475569',
-                  '&.Mui-checked': {
-                    color: '#22d3ee',
-                  },
-                }}
-              />
-            }
-            label={
-              <Typography sx={{ color: '#94a3b8', fontSize: '0.9rem' }}>
-                {t('login.rememberPassword')}
-              </Typography>
-            }
-            sx={{ marginBottom: { xs: 2.5, sm: 3 } }}
-          />
 
           {/* Login Button */}
           <Button
@@ -466,7 +475,7 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
               },
             }}
             endIcon={isLocked ? <LockClockIcon /> : <ArrowForwardIcon />}
-            disabled={isLocked}
+            disabled={!canSubmit}
           >
             {isLocked
               ? t('login.lockedCountdown', { time: formatLockoutTime(lockoutRemaining) })

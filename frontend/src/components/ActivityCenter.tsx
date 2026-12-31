@@ -23,28 +23,31 @@ import CheckCircleIcon from '@mui/icons-material/CheckCircle';
 import RefreshIcon from '@mui/icons-material/Refresh';
 import BlockIcon from '@mui/icons-material/Block';
 import { useTranslation } from 'react-i18next';
-import { useActivityCenter } from '../hooks/useActivityCenter';
+import { ACTIONABLE_STATUSES, useActivityCenter, type ActionableStatus } from '../hooks/useActivityCenter';
 import { describeDownloadError } from '../utils/downloadErrors';
 import CookieHealthNotice from './CookieHealthNotice';
 
 type ActivityStatus = 'downloading' | 'pending' | 'failed' | 'completed';
 const STATUS_ORDER: ActivityStatus[] = ['downloading', 'pending', 'failed', 'completed'];
+const isActionable = (status: ActivityStatus): status is ActionableStatus =>
+  ACTIONABLE_STATUSES.some((actionable) => actionable === status);
 
 export default function ActivityCenter() {
   const { t } = useTranslation();
   const [anchorEl, setAnchorEl] = useState<HTMLElement | null>(null);
   const open = Boolean(anchorEl);
-  const { items, loading, error, cookieHealth, retry, retryAll, ignore, ignoreAll, refresh } = useActivityCenter(open);
+  const { items, counts, loading, error, actionError, acting, cookieHealth, retry, retryAll, ignore, ignoreAll, refresh, showMore } =
+    useActivityCenter(open);
 
-  const attentionCount = items.filter(
-    (item) => item.status === 'pending' || item.status === 'downloading' || item.status === 'failed',
-  ).length;
-  const failedCount = items.filter((item) => item.status === 'failed').length;
+  // Totals come from the server: the rows on screen are one page of a queue that can be longer.
+  const actionsDisabled = acting || loading || error;
+  const attentionCount = counts.pending + counts.downloading + counts.failed;
+  const failedCount = counts.failed;
 
-  const groups = STATUS_ORDER.map((status) => ({
-    status,
-    rows: items.filter((item) => item.status === status),
-  })).filter((group) => group.rows.length > 0);
+  const groups = STATUS_ORDER.map((status) => {
+    const rows = items.filter((item) => item.status === status);
+    return { status, rows, total: Math.max(counts[status], rows.length) };
+  }).filter((group) => group.rows.length > 0);
 
   const statusIcon = (status: ActivityStatus) => {
     if (status === 'downloading') return <DownloadingIcon fontSize="small" color="primary" />;
@@ -100,6 +103,11 @@ export default function ActivityCenter() {
 
         <CookieHealthNotice state={cookieHealth} />
 
+        {actionError && (
+          <Typography role="alert" color="error" sx={{ px: 2, py: 1 }}>
+            {t('activity.actionFailed')}
+          </Typography>
+        )}
         {error && (
           <Box sx={{ px: 2, py: 1 }}>
             <Typography variant="caption" color="error">
@@ -108,7 +116,7 @@ export default function ActivityCenter() {
           </Box>
         )}
 
-        {groups.length === 0 ? (
+        {groups.length === 0 && !loading && !error ? (
           <Box sx={{ p: 4, textAlign: 'center' }}>
             <Typography variant="body2" color="text.secondary">
               {t('activity.empty')}
@@ -116,7 +124,9 @@ export default function ActivityCenter() {
           </Box>
         ) : (
           <Box sx={{ overflowY: 'auto', maxHeight: 400 }}>
-            {groups.map((group) => (
+            {groups.map((group) => {
+              const groupStatus = group.status;
+              return (
               <Box key={group.status}>
                 <Box sx={{ px: 2, pt: 1.5, pb: 0.5, display: 'flex', alignItems: 'center', gap: 1 }}>
                   <Typography
@@ -125,14 +135,14 @@ export default function ActivityCenter() {
                   >
                     {t(`activity.status.${group.status}`)}
                   </Typography>
-                  <Chip label={group.rows.length} size="small" sx={{ height: 18 }} />
-                  {group.status === 'failed' && group.rows.length > 1 && (
+                  <Chip label={group.total} size="small" sx={{ height: 18 }} />
+                  {group.status === 'failed' && group.total > 1 && (
                     <Box sx={{ ml: 'auto', display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                      <Button size="small" onClick={retryAll} startIcon={<RefreshIcon />}>
+                      <Button size="small" disabled={actionsDisabled} onClick={retryAll} startIcon={<RefreshIcon />}>
                         {t('activity.retryAll')}
                       </Button>
                       <Tooltip title={t('activity.dismissAll')} arrow>
-                        <IconButton size="small" onClick={ignoreAll} aria-label={t('activity.dismissAll')}>
+                        <IconButton size="small" disabled={actionsDisabled} onClick={ignoreAll} aria-label={t('activity.dismissAll')}>
                           <BlockIcon fontSize="small" />
                         </IconButton>
                       </Tooltip>
@@ -148,12 +158,12 @@ export default function ActivityCenter() {
                         item.status === 'failed' ? (
                           <Box sx={{ display: 'flex', alignItems: 'center' }}>
                             <Tooltip title={t('activity.retry')} arrow>
-                              <IconButton size="small" onClick={() => retry(item.id)} aria-label={t('activity.retry')}>
+                              <IconButton size="small" disabled={actionsDisabled} onClick={() => retry(item.id)} aria-label={t('activity.retry')}>
                                 <RefreshIcon fontSize="small" />
                               </IconButton>
                             </Tooltip>
                             <Tooltip title={t('activity.dismiss')} arrow>
-                              <IconButton edge="end" size="small" onClick={() => ignore(item.id)} aria-label={t('activity.dismiss')}>
+                              <IconButton edge="end" size="small" disabled={actionsDisabled} onClick={() => ignore(item.id)} aria-label={t('activity.dismiss')}>
                                 <BlockIcon fontSize="small" />
                               </IconButton>
                             </Tooltip>
@@ -187,9 +197,22 @@ export default function ActivityCenter() {
                     </ListItem>
                   ))}
                 </List>
+                {group.rows.length < group.total && (
+                  <Box sx={{ px: 2, pb: 1, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <Typography variant="caption" color="text.secondary">
+                      {t('activity.showingSome', { shown: group.rows.length, total: group.total })}
+                    </Typography>
+                    {isActionable(groupStatus) && (
+                      <Button size="small" onClick={() => showMore(groupStatus)}>
+                        {t('activity.showMore')}
+                      </Button>
+                    )}
+                  </Box>
+                )}
                 <Divider />
               </Box>
-            ))}
+              );
+            })}
           </Box>
         )}
       </Popover>

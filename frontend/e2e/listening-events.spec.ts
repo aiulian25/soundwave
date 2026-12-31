@@ -1,4 +1,4 @@
-import { test, expect, Page, Browser, type Route } from '@playwright/test';
+import { test, expect, Page, Browser, type Locator, type Route } from '@playwright/test';
 import { silentWav, track } from './audioFixture';
 
 // Real playback in a real <audio> element against a stubbed API, so no real login is spent.
@@ -34,6 +34,7 @@ async function openLibrary(browser: Browser, tracks: unknown[], extraSettings: o
   await page.addInitScript(() => Object.defineProperty(navigator, 'onLine', { value: true }));
   const stubs: Stubs = { events: [], progress: [], radioCalls: [], failNextEvents: 0 };
 
+  const config = { extra_settings: {}, playback_sync_enabled: false, ...extraSettings };
   await page.route((url) => url.pathname.startsWith('/media/'), (route) => {
     const seconds = route.request().url().includes('short') ? SHORT_TRACK_SECONDS : LONG_TRACK_SECONDS;
     const wav = silentWav(seconds);
@@ -51,7 +52,14 @@ async function openLibrary(browser: Browser, tracks: unknown[], extraSettings: o
     const json = (body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
     if (url.pathname === '/api/user/account/') return json(STUB_ACCOUNT);
-    if (url.pathname === '/api/user/config/') return json({ extra_settings: {}, playback_sync_enabled: false, ...extraSettings });
+    if (url.pathname === '/api/user/config/') {
+      // GET returns settings directly, while a successful save wraps the updated settings.
+      if (route.request().method() === 'POST') {
+        Object.assign(config, route.request().postDataJSON());
+        return json({ config });
+      }
+      return json(config);
+    }
     if (url.pathname === '/api/audio/list/') return json({ data: tracks, next: null });
     const progress = url.pathname.match(/^\/api\/audio\/([^/]+)\/progress\/$/);
     if (progress) {
@@ -228,6 +236,158 @@ async function expectTransport(page: Page, playing: boolean) {
   if (playing) await expect.poll(() => position(page)).toBeGreaterThan(0);
 }
 
+const timeline = (page: Page) => page.locator('.waveform-handle').locator('..');
+
+test('waveform drag released outside keeps native pause, progress and resume in sync', async ({ browser }) => {
+  const { context, page, stubs } = await openLibrary(browser, [LONG_A]);
+  await startTrack(page, LONG_A.title);
+  await seekWhilePlaying(page, 20);
+  const bar = timeline(page);
+  await bar.scrollIntoViewIfNeeded();
+  const { x, y, width, height } = (await bar.boundingBox())!;
+  await page.mouse.move(x + width * 0.75, y + height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x + width * 0.6, y - 30);
+  await page.mouse.up();
+
+  const toggle = page.getByTestId('player-playpause');
+  await toggle.click();
+  await expectTransport(page, false);
+  const pausedAt = await position(page);
+  expect(pausedAt).toBeLessThan(35);
+  await expect.poll(() => stubs.progress).toHaveLength(1);
+  expect(stubs.progress[0]).toMatchObject({ youtube_id: LONG_A.youtube_id, completed: false });
+  expect(Math.abs(stubs.progress[0].position - Math.floor(pausedAt))).toBeLessThanOrEqual(1);
+  await toggle.click();
+  await expect.poll(() => position(page)).toBeGreaterThan(pausedAt + 0.5);
+  expect(stubs.progress).toHaveLength(1);
+  await context.close();
+});
+
+async function dragLeft(page: Page, control: Locator, cancel = false) {
+  await control.scrollIntoViewIfNeeded();
+  const { x, y, width, height } = (await control.boundingBox())!;
+  const point = (fraction: number) => [{ x: x + width * fraction, y: y + height / 2 }];
+  expect(width * 0.8).toBeGreaterThan(80); // Greater than the player's swipe threshold.
+  const client = await page.context().newCDPSession(page);
+  await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: point(0.9) });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: point(0.1) });
+  await client.send('Input.dispatchTouchEvent', { type: cancel ? 'touchCancel' : 'touchEnd', touchPoints: [] });
+  await client.detach();
+}
+
+test('waveform touch interruption discards the preview and still allows pause', async ({ browser }) => {
+  const { context, page } = await openLibrary(browser, [LONG_A, LONG_B]);
+  await startTrack(page, LONG_A.title);
+  await seekWhilePlaying(page, 30);
+  await dragLeft(page, timeline(page), true);
+  await page.getByTestId('player-playpause').click();
+  await expectTransport(page, false);
+  expect(await position(page)).toBeGreaterThanOrEqual(30);
+  expect(await position(page)).toBeLessThan(45);
+  await expect(page.locator('audio')).toHaveAttribute('src', LONG_A.media_url);
+  await context.close();
+});
+
+test('waveform and volume drags adjust their controls without swiping to the next song', async ({ browser }) => {
+  const { context, page } = await openLibrary(browser, [LONG_A, LONG_B]);
+  await startTrack(page, LONG_A.title);
+  await expectTransport(page, true);
+  await page.getByTestId('player-playpause').click();
+  await expectTransport(page, false);
+  await dragLeft(page, timeline(page));
+  await expect(page.locator('audio')).toHaveAttribute('src', LONG_A.media_url);
+  await expect.poll(() => position(page)).toBeCloseTo(12, 0);
+  const slider = page.getByRole('slider', { name: 'Volume' });
+  const saved = page.waitForResponse(response =>
+    new URL(response.url()).pathname === '/api/user/config/' &&
+    response.request().method() === 'POST' && 'volume' in response.request().postDataJSON());
+  await dragLeft(page, slider.locator('xpath=ancestor::*[contains(@class,"MuiSlider-root")][1]'));
+  const response = await saved;
+  expect(response.ok()).toBe(true);
+  expect((await response.json()).config.volume).toBeLessThan(15);
+  await expect.poll(() => slider.evaluate((input: HTMLInputElement) => input.valueAsNumber)).toBeLessThan(15);
+  await expect(page.locator('audio')).toHaveAttribute('src', LONG_A.media_url);
+  await expectTransport(page, false);
+  // The same gesture away from the controls still navigates.
+  await dragLeft(page, page.getByRole('heading', { name: LONG_A.title }));
+  await expect(page.locator('audio')).toHaveAttribute('src', LONG_B.media_url);
+  await context.close();
+});
+
+test('waveform ignores input until the stream address resolves', async ({ browser }) => {
+  const unresolved = { ...LONG_A, file_path: undefined, media_url: undefined };
+  const { context, page } = await openLibrary(browser, [unresolved], { prefetch_enabled: false });
+  let resolve!: () => void;
+  const ready = new Promise<void>(done => { resolve = done; });
+  await page.route('**/api/audio/longA/player/', async route => {
+    await ready;
+    await route.fulfill({ json: { stream_url: LONG_A.media_url } });
+  });
+  await startTrack(page, LONG_A.title);
+  const toggle = page.getByTestId('player-playpause');
+  await expect(toggle).toBeDisabled();
+  await timeline(page).click();
+  resolve();
+  await expectTransport(page, true);
+  expect(await position(page)).toBeLessThan(10);
+  await toggle.click();
+  await expectTransport(page, false);
+  await context.close();
+});
+
+for (const action of ['pause', 'skip', 'error'] as const) {
+  test('waveform seek before metadata respects a subsequent ' + action, async ({ browser }) => {
+    const { context, page } = await openLibrary(browser, [LONG_A, LONG_B]);
+    let pending!: Route;
+    await page.route('**/media/longA.wav', route => { pending = route; }, { times: 1 });
+    await startTrack(page, LONG_A.title);
+    await expect.poll(() => Boolean(pending)).toBe(true);
+    const element = page.locator('audio');
+    await expect(element).toHaveJSProperty('readyState', 0);
+    await expect(element).toHaveJSProperty('paused', false);
+    await timeline(page).click();
+    if (action === 'pause') {
+      await page.getByTestId('player-playpause').click();
+      await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.press('ArrowRight');
+      await pending.fallback();
+      await expect.poll(() => position(page)).toBeCloseTo(66, 0);
+      await expect(element).toHaveJSProperty('seeking', false);
+      await expectTransport(page, false);
+    } else {
+      if (action === 'skip') await page.getByTestId('player-next').click();
+      else await pending.abort('failed');
+      await expect(element).toHaveAttribute('src', LONG_B.media_url);
+      await expectTransport(page, true);
+      expect(await position(page)).toBeLessThan(10);
+      await page.getByTestId('player-playpause').click();
+      await expectTransport(page, false);
+    }
+    await context.close();
+  });
+}
+
+test('waveform seek and chapter jump leave paused keyboard seeking available', async ({ browser }) => {
+  const chapters = [{ title: 'Opening', start: 0, end: 36 }, { title: 'Second chapter', start: 36, end: 120 }];
+  const { context, page } = await openLibrary(browser, [{ ...LONG_A, chapters }], { seek_duration: 3 });
+  await startTrack(page, LONG_A.title);
+  await expectTransport(page, true);
+  await page.getByTestId('player-playpause').click();
+  await expectTransport(page, false);
+  await timeline(page).click();
+  await expect.poll(() => position(page)).toBeCloseTo(60, 0);
+  await page.getByRole('button', { name: 'Chapters (2)' }).click();
+  await page.getByRole('button', { name: /Second chapter/ }).click();
+  await expect.poll(() => position(page)).toBeCloseTo(36);
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => position(page)).toBeCloseTo(39);
+  await expectTransport(page, false);
+  await context.close();
+});
+
 async function expectTwoCompletedPlays(stubs: Stubs) {
   await expect.poll(() => stubs.events.length, { timeout: 20_000 }).toBe(2);
   for (const event of stubs.events) {
@@ -401,5 +561,145 @@ test('radio hears a skip as a skip and a natural end as a play', async ({ browse
   await speedUp(page);
   await expect.poll(() => stubs.radioCalls, { timeout: 20_000 }).toEqual(['/api/radio/skip/', '/api/radio/like/']);
 
+  await context.close();
+});
+
+test('awards from reload, reconnect and manual retry appear in delivery order once', async ({ browser }) => {
+  const { page, context } = await openLibrary(browser, [LONG_A]);
+  try {
+    await expect(page.getByText(LONG_A.title).first()).toBeVisible();
+    const seed = (id: number) => ({
+      youtube_id: LONG_A.youtube_id, owner: String(STUB_ACCOUNT.id), duration_listened: 25, completed: false,
+      event_id: `aaaaaaaa-2222-4222-8222-22222222222${id}`, occurred_at: `2026-01-01T10:0${id}:00Z`,
+    });
+    const patches: string[] = [];
+    page.on('request', request => {
+      if (request.method() === 'PATCH' && request.url().includes('achievement')) patches.push(request.url());
+    });
+    let reject = false;
+    await page.route('**/api/stats/record/', route => {
+      if (reject) return route.fulfill({ status: 503, json: {} });
+      const id = Number(route.request().postDataJSON().event_id.slice(-1));
+      return route.fulfill({ json: { new_achievements: [{
+        id, achievement_type: `test_${id}`, name: `Award ${id}`, description: 'New milestone', seen: false,
+      }] } });
+    });
+    await listeningOutbox(page, [seed(1), seed(2)]);
+    await page.reload();
+    const notice = page.getByRole('dialog');
+    const acknowledge = async (id: number) => {
+      await expect(notice).toContainText(`Award ${id}`);
+      await notice.getByRole('button', { name: /Awesome|Next/ }).click();
+    };
+    await expect.poll(() => listeningOutbox(page)).toEqual([]);
+    await acknowledge(1);
+    await acknowledge(2);
+    await listeningOutbox(page, [seed(3)]);
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await acknowledge(3);
+    reject = true;
+    await listeningOutbox(page, [seed(4)]);
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    const retry = page.getByTestId('listening-sync-warning').getByRole('button', { name: 'Retry' });
+    await expect(retry).toBeVisible();
+    reject = false;
+    await retry.click();
+    await acknowledge(4);
+    await expect.poll(() => listeningOutbox(page)).toEqual([]);
+    await page.reload();
+    await expect(page.getByText(LONG_A.title).first()).toBeVisible();
+    await expect(notice).toHaveCount(0);
+    expect(patches).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+test('an award arriving after an account switch stays with the previous session', async ({ browser }) => {
+  const { page, context } = await openLibrary(browser, [LONG_A]);
+  const second = { ...STUB_ACCOUNT, id: 2, username: 'second' };
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  try {
+    await expect(page.getByText(LONG_A.title).first()).toBeVisible();
+    await page.route('**/api/user/logout/', route => route.fulfill({ json: { message: 'Logged out successfully' } }));
+    await page.route('**/api/user/login/', route => route.fulfill({ json: { user: second } }));
+    const record = '**/api/stats/record/';
+    await page.route(record, async route => {
+      await held;
+      await route.fulfill({ json: { new_achievements: [{ id: 9, name: 'Previous award', achievement_type: 'previous' }] } });
+    });
+    await listeningOutbox(page, [{
+      youtube_id: LONG_A.youtube_id, owner: '1', duration_listened: 25, completed: false,
+      event_id: 'aaaaaaaa-2222-4222-8222-222222222229', occurred_at: '2026-01-01T10:00:00Z',
+    }]);
+    const [request] = await Promise.all([
+      page.waitForRequest(record),
+      page.evaluate(() => window.dispatchEvent(new Event('online'))),
+    ]);
+    await page.getByTestId('topbar-logout').click();
+    await page.getByTestId('login-username').fill(second.username);
+    await page.route('**/api/user/account/', route => route.fulfill({ json: second }));
+    await page.getByTestId('login-password').fill('sample');
+    await page.getByTestId('login-submit').click();
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('soundwave_data_owner'))).toBe('2');
+    release();
+    await (await request.response())?.finished();
+    await page.getByRole('button', { name: 'Library', exact: true }).click();
+    await expect(page.getByText(LONG_A.title).first()).toBeVisible();
+    await expect(page.getByText('Previous award')).toHaveCount(0);
+  } finally {
+    release();
+    await context.close();
+  }
+});
+
+test('sleep timer offers fade only for time and restores volume on manual resume', async ({ browser }) => {
+  const { page, context } = await openLibrary(browser, [LONG_A, LONG_B]);
+  await startTrack(page, LONG_A.title);
+  const audio = page.locator('audio');
+  const toggle = page.getByTestId('player-playpause');
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
+  await button('Sleep timer').click();
+  const fade = page.getByText('Fade out before stopping');
+  await expect(fade).toBeVisible();
+  for (const mode of ['Songs', 'This Track']) {
+    await button(mode).click();
+    await expect(fade).toHaveCount(0);
+    await expect(page.getByText('Gradually reduce volume for a smoother ending')).toHaveCount(0);
+  }
+  await button('Time').click();
+  await button('Start Sleep Timer').click();
+  await toggle.click();
+  await expectTransport(page, false);
+  await audio.evaluate((el: HTMLAudioElement) => { el.currentTime = 20; });
+  await page.clock.setFixedTime(now + 1770000);
+  await button('Sleep timer active').click();
+  await expect(page.getByText('Fading out...')).toBeVisible();
+  await button('Close').click();
+  await toggle.click();
+  await page.clock.setFixedTime(now + 1785000);
+  await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.volume)).toBeCloseTo(0.6);
+  await page.clock.setFixedTime(now + 1800000);
+  await expectTransport(page, false);
+  await toggle.click();
+  await expectTransport(page, true);
+  await expect(audio).toHaveJSProperty('volume', 0.8);
+  await context.close();
+});
+
+test('songs timer stops after one song without fading', async ({ browser }) => {
+  const { page, context } = await openLibrary(browser, [SHORT, LONG_B]);
+  await startTrack(page, SHORT.title);
+  await page.getByRole('button', { name: 'Sleep timer', exact: true }).click();
+  await page.getByRole('button', { name: 'Songs', exact: true }).click();
+  await page.getByText('1 song', { exact: true }).click();
+  await page.getByRole('button', { name: 'Start Sleep Timer' }).click();
+  await speedUp(page);
+  await expect(page.locator('audio')).toHaveJSProperty('ended', true);
+  await expectTransport(page, false);
+  await expect(page.locator('audio')).toHaveJSProperty('volume', 0.8);
   await context.close();
 });

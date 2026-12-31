@@ -1,3 +1,5 @@
+import ReadFailure from '../components/ReadFailure';
+import { useTrackEdits } from '../hooks/useFavoriteEdits';
 import {
   Box,
   Typography,
@@ -28,6 +30,8 @@ export default function LibraryPage({ setCurrentAudio }: LibraryPageProps) {
   const { t } = useTranslation();
   const openAddMusic = useAddMusic();
   const [audioList, setAudioList] = useState<Audio[]>([]);
+  useTrackEdits(update => setAudioList(rows => rows.map(update)));
+  const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const location = useLocation();
   const [snackbarOpen, setSnackbarOpen] = useState(false);
@@ -38,9 +42,10 @@ export default function LibraryPage({ setCurrentAudio }: LibraryPageProps) {
     try {
       const allAudioData = await fetchAllAudio();
       setAudioList(allAudioData);
+      setFailed(false);
     } catch (error) {
+      setFailed(true);
       console.error('Failed to load audio:', error);
-      setAudioList([]);
     } finally {
       setLoading(false);
     }
@@ -88,7 +93,7 @@ export default function LibraryPage({ setCurrentAudio }: LibraryPageProps) {
     setSnackbarOpen(true);
   };
 
-  const isEmpty = !loading && audioList.length === 0;
+  const isEmpty = !loading && !failed && audioList.length === 0;
 
   return (
     <Box>
@@ -150,9 +155,10 @@ export default function LibraryPage({ setCurrentAudio }: LibraryPageProps) {
         </Box>
       </Box>
 
-      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+      {failed && !loading && <ReadFailure retry={loadAudio} stale={audioList.length > 0} />}
+      {(audioList.length > 0 || isEmpty) && <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
         {t('library.trackCount', { count: audioList.length })}
-      </Typography>
+      </Typography>}
 
       {isEmpty && (
         <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', py: 10, color: 'text.secondary', textAlign: 'center' }} data-testid="library-empty">
@@ -168,7 +174,7 @@ export default function LibraryPage({ setCurrentAudio }: LibraryPageProps) {
         </Box>
       )}
 
-      {!isEmpty && (
+      {audioList.length > 0 && (
       <TrackTable
         items={audioList}
         rowKey={(audio) => audio.id}

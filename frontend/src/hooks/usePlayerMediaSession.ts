@@ -45,6 +45,9 @@ export function usePlayerMediaSession({
     };
   }, [audio.youtube_id]);
 
+  // Replacing metadata or handlers must leave the active transport state intact.
+  useEffect(() => clearMediaSession, []);
+
   // Initialize Media Session API with artwork
   useEffect(() => {
     const artworkUrl = audio.youtube_id ? lockScreenArtwork : audio.cover_art_url || audio.thumbnail_url;
@@ -127,10 +130,5 @@ export function usePlayerMediaSession({
         }
       },
     });
-
-    // Cleanup on unmount
-    return () => {
-      clearMediaSession();
-    };
   }, [audio, lockScreenArtwork, hasNext, hasPrevious, onNext, onPrevious, setIsPlaying, settings.seek_duration, audioRef, isPlayingRef, isSeeking, setCurrentTime, t]);
 }

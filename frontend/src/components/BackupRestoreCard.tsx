@@ -19,6 +19,7 @@ import {
 import BackupIcon from '@mui/icons-material/Backup';
 import RestoreIcon from '@mui/icons-material/Restore';
 import { useTranslation } from 'react-i18next';
+import { useSettings } from '../context/SettingsContext';
 import { settingsAPI } from '../api/client';
 import { exportErrorMessage } from '../utils/exportErrors';
 
@@ -63,10 +64,12 @@ interface RestoreSummary {
   downloads_to_enqueue?: number;
   legacy_recovery?: boolean;
   warnings?: string[];
+  warning_codes?: string[];
 }
 
 export default function BackupRestoreCard() {
   const { t } = useTranslation();
+  const { loadSettings, restorePending, loading } = useSettings();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [creating, setCreating] = useState(false);
   const [previewing, setPreviewing] = useState(false);
@@ -159,6 +162,8 @@ export default function BackupRestoreCard() {
         : t('settings.backup.restored'));
       setPendingBackup(null);
       setSummary(null);
+      // The import committed. A failed GET must never replay the apply request.
+      void loadSettings(true);
     } catch (err) {
       setError((await exportErrorMessage(err)) || t('settings.backup.restoreFailed'));
     } finally {
@@ -187,6 +192,13 @@ export default function BackupRestoreCard() {
         <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
           {t('settings.backup.description')}
         </Typography>
+        {restorePending && !loading && (
+          <Alert severity="warning" sx={{ mb: 2 }} action={
+            <Button color="inherit" onClick={() => loadSettings(true)}>{t('common.retry')}</Button>
+          }>
+            {t('settings.backup.refreshFailed')}
+          </Alert>
+        )}
 
         <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap' }}>
           <Button
@@ -226,7 +238,11 @@ export default function BackupRestoreCard() {
         <DialogContent dividers>
           {summary?.legacy_recovery && <Alert severity="info">{t('settings.backup.legacyRecovery')}</Alert>}
           {summary?.warnings?.map((warning, index) => (
-            <Alert key={index} severity="warning" sx={{ mt: 1 }}>{warning}</Alert>
+            <Alert key={index} severity="warning" sx={{ mt: 1 }}>
+              {summary.warning_codes?.[index]
+                ? t(`settings.backup.warnings.${summary.warning_codes[index]}`, { defaultValue: warning })
+                : warning}
+            </Alert>
           ))}
           {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
           <List dense>

@@ -3,10 +3,11 @@
  */
 
 import React, { createContext, useContext, ReactNode } from 'react';
-import { useUserSettings, UserSettings } from '../hooks/useUserSettings';
+import { useUserSettings, UserSettings, ConfirmedSettings } from '../hooks/useUserSettings';
 
 interface SettingsContextType {
   settings: UserSettings;
+  confirmedSettings: ConfirmedSettings | null;
   playbackSyncEnabled: boolean;
   loading: boolean;
   error: string | null;
@@ -14,7 +15,9 @@ interface SettingsContextType {
   updateExtraSetting: (key: string, value: any) => Promise<boolean>;
   getExtraSetting: (key: string, defaultValue?: any) => any;
   saveSettings: (settings: Partial<UserSettings>) => Promise<boolean>;
-  loadSettings: () => Promise<UserSettings | null>;
+  restorePending: boolean;
+  loadSettings: (afterRestore?: boolean) => Promise<UserSettings | null>;
+  clearSettings: () => void;
 }
 
 const SettingsContext = createContext<SettingsContextType | undefined>(undefined);

@@ -6,6 +6,7 @@
 
 import { audioCache, type StoredDownload } from './audioCache';
 import { offlineStorage } from './offlineStorage';
+import { captureAccountRequest } from './accountRequests';
 
 export const offlineAudioUrl = (youtubeId: string) => `/api/audio/${youtubeId}/download/`;
 
@@ -14,8 +15,12 @@ const trackIdsOf = (playlist: any): string[] => (playlist.items ?? []).map((item
 function withAvailability(playlist: any, pinnedTrackIds: Set<string>) {
   const wanted: any[] = playlist.items ?? [];
   const playable = wanted.filter((item) => pinnedTrackIds.has(item.audio.youtube_id));
+  const total = Math.max(playlist.item_count ?? 0, wanted.length);
   return {
     ...playlist,
+    item_count: total,
+    remote_total: null,
+    progress_percent: total ? Math.floor(100 * playable.length / total) : 0,
     items: playable,
     downloaded_count: playable.length,
     wanted_count: wanted.length,
@@ -77,32 +82,59 @@ export async function saveOfflinePlaylist(playlist: any) {
   return verified;
 }
 
+export class PlaylistRemovalBlocked extends Error {
+  constructor(readonly reason: 'busy' | 'unsupported') {
+    super(reason);
+  }
+}
+
 /** Deletes only the audio no other saved playlist needs. Rejects if the audio could not be removed. */
 export async function removeOfflinePlaylist(
   playlist: { id: number; playlist_id: string },
   removeCachedPlaylist: (playlistId: string, audioUrls: string[]) => Promise<boolean>,
 ): Promise<void> {
-  const saved = await offlineStorage.getOfflinePlaylists();
-  const own = saved.find((candidate) => candidate.id === playlist.id);
-  const neededElsewhere = new Set(
-    saved.filter((candidate) => candidate.id !== playlist.id).flatMap(trackIdsOf),
-  );
-  const exclusiveUrls = (own ? trackIdsOf(own) : [])
-    .filter((youtubeId) => !neededElsewhere.has(youtubeId))
-    .map(offlineAudioUrl);
+  // A local mutex cannot see a fill in a second tab. Keep both the manifest
+  // and the pins when the browser cannot provide a cross-tab guard.
+  if (!navigator.locks) throw new PlaylistRemovalBlocked('unsupported');
+  await navigator.locks.request(PLAYLIST_SAVE_LOCK, { mode: 'exclusive', ifAvailable: true }, async lock => {
+    if (!lock) throw new PlaylistRemovalBlocked('busy');
+    const saved = await offlineStorage.getOfflinePlaylists();
+    const own = saved.find((candidate) => candidate.id === playlist.id);
+    const neededElsewhere = new Set(
+      saved.filter((candidate) => candidate.id !== playlist.id).flatMap(trackIdsOf),
+    );
+    const exclusiveUrls = (own ? trackIdsOf(own) : [])
+      .filter((youtubeId) => !neededElsewhere.has(youtubeId))
+      .map(offlineAudioUrl);
 
-  const removed = await removeCachedPlaylist(playlist.playlist_id, exclusiveUrls);
-  if (!removed) throw new Error('Could not remove the offline audio');
-  await offlineStorage.removePlaylist(playlist.id);
+    const removed = await removeCachedPlaylist(playlist.playlist_id, exclusiveUrls);
+    if (!removed) throw new Error('Could not remove the offline audio');
+    await offlineStorage.removePlaylist(playlist.id);
+  });
 }
 
-/** A lyrics change must also drop the worker's stored GET, or a failing network brings the old text back. */
-export async function replaceOfflineLyrics(youtubeId: string, lyricsData: any): Promise<void> {
-  await offlineStorage.saveLyrics(youtubeId, lyricsData);
-  await audioCache.forgetLyricsResponse(youtubeId);
+/** A blocked IndexedDB open must not prevent an online lookup. */
+export async function readOfflineLyrics(youtubeId: string, account = captureAccountRequest()) {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      offlineStorage.getLyrics(youtubeId, account),
+      new Promise<undefined>(resolve => { timeout = setTimeout(() => resolve(undefined), 2000); }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
-export async function removeOfflineLyrics(youtubeId: string): Promise<void> {
-  await offlineStorage.removeLyrics(youtubeId);
-  await audioCache.forgetLyricsResponse(youtubeId);
+/** Also invalidate any legacy GET cached by a previous worker. */
+export async function replaceOfflineLyrics(youtubeId: string, lyricsData: any, account = captureAccountRequest()): Promise<void> {
+  if (!account?.isCurrent()) return;
+  await offlineStorage.saveLyrics(youtubeId, lyricsData, account);
+  if (account.isCurrent()) await audioCache.forgetLyricsResponse(youtubeId, account);
+}
+
+export async function removeOfflineLyrics(youtubeId: string, account = captureAccountRequest()): Promise<void> {
+  if (!account?.isCurrent()) return;
+  await offlineStorage.removeLyrics(youtubeId, account);
+  if (account.isCurrent()) await audioCache.forgetLyricsResponse(youtubeId, account);
 }

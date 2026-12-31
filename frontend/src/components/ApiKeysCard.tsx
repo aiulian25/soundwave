@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { userAPI } from '../api/client';
 import { formatDate } from '../utils/formatDate';
@@ -24,7 +24,8 @@ interface APIKey {
   expires_at: string | null;
 }
 
-interface NewAPIKey extends APIKey {
+interface NewAPIKey {
+  id: number;
   key: string; // Full key, only available when created
 }
 
@@ -42,7 +43,11 @@ const COPIED_NOTICE_MS = 2000;
 /** Keys for dashboards and widgets that read this account: list, create once-visible, delete. */
 export default function ApiKeysCard({ onSuccess, onError }: ApiKeysCardProps) {
   const { t } = useTranslation();
-  // API Keys state
+  const readId = useRef(0);
+  const copyId = useRef(0);
+  const [manualCopy, setManualCopy] = useState(false);
+  const [listState, setListState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [saving, setSaving] = useState(false);
   const [apiKeys, setApiKeys] = useState<APIKey[]>([]);
   const [apiKeyDialogOpen, setApiKeyDialogOpen] = useState(false);
   const [newApiKeyName, setNewApiKeyName] = useState('Widget API Key');
@@ -55,47 +60,74 @@ export default function ApiKeysCard({ onSuccess, onError }: ApiKeysCardProps) {
   }, []);
 
   const loadApiKeys = async () => {
+    const id = ++readId.current;
+    setListState('loading');
     try {
-      const response = await userAPI.listApiKeys();
-      setApiKeys(response.data);
-    } catch (err) {
-      console.error('Failed to load API keys:', err);
+      const { data } = await userAPI.listApiKeys();
+      if (id !== readId.current) return;
+      if (!Array.isArray(data)) {
+        setListState('failed');
+        return;
+      }
+      setApiKeys(data);
+      setNewApiKey(current => current && data.some(row => row.id === current.id) ? current : null);
+      setListState('ready');
+    } catch {
+      if (id === readId.current) setListState('failed');
     }
   };
-  
+
   const handleCreateApiKey = async () => {
     try {
+      setSaving(true);
       onError('');
       const response = await userAPI.createApiKey({ 
         name: newApiKeyName,
         permission: 'read',
         scope_stats: true,
       });
+      copyId.current++;
+      setManualCopy(false);
       setNewApiKey(response.data);
       setApiKeyDialogOpen(false);
       loadApiKeys();
       onSuccess(t('settings.alerts.apiKeyCreated'), CREATED_NOTICE_MS);
     } catch (err) {
       onError(t('settings.alerts.apiKeyCreateFailed'));
+    } finally {
+      setSaving(false);
     }
   };
   
   const handleDeleteApiKey = async (keyId: number) => {
     try {
+      setSaving(true);
       await userAPI.deleteApiKey(keyId);
+      if (newApiKey?.id === keyId) {
+        copyId.current++;
+        setNewApiKey(null);
+      }
+      setApiKeys(keys => keys.filter(key => key.id !== keyId));
       setDeleteKeyId(null);
       loadApiKeys();
       onSuccess(t('settings.alerts.apiKeyDeleted'), DELETED_NOTICE_MS);
     } catch (err) {
       onError(t('settings.alerts.apiKeyDeleteFailed'));
+    } finally {
+      setSaving(false);
     }
   };
   
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
-    onSuccess(t('settings.alerts.copiedToClipboard'), COPIED_NOTICE_MS);
+  const copyToClipboard = async (text: string) => {
+    const id = ++copyId.current;
+    setManualCopy(false);
+    try {
+      await navigator.clipboard.writeText(text);
+      if (id === copyId.current) onSuccess(t('settings.alerts.copiedToClipboard'), COPIED_NOTICE_MS);
+    } catch {
+      if (id === copyId.current) setManualCopy(true);
+    }
   };
-  
 
   return (
     <>
@@ -142,19 +174,27 @@ export default function ApiKeysCard({ onSuccess, onError }: ApiKeysCardProps) {
                   p: 0.5, 
                   borderRadius: 1,
                   mt: 0.5,
+                  userSelect: 'text',
                   wordBreak: 'break-all'
                 }}
               >
                 {newApiKey.key}
               </Typography>
               <Typography variant="caption" color="text.secondary">
-                {t('settings.apiKeys.saveKeyCaption')}
+                {t(manualCopy ? 'settings.apiKeys.copyManually' : 'settings.apiKeys.saveKeyCaption')}
               </Typography>
             </Alert>
           )}
 
+          {listState === 'failed' && (
+            <Alert severity="warning" action={
+              <Button color="inherit" onClick={loadApiKeys}>{t('common.retry')}</Button>
+            }>
+              {t('settings.apiKeys.readFailed')}
+            </Alert>
+          )}
           {apiKeys.length === 0 ? (
-            <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center', py: 2 }}>
+            listState === 'ready' && <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center', py: 2 }}>
               {t('settings.apiKeys.noKeysYet')}
             </Typography>
           ) : (
@@ -191,7 +231,7 @@ export default function ApiKeysCard({ onSuccess, onError }: ApiKeysCardProps) {
                         <Typography variant="caption" color="text.secondary">
                           {key.last_used 
                             ? formatDate(key.last_used)
-                            : t('adminUsers.values.never')}
+                            : t('settings.apiKeys.neverUsed')}
                         </Typography>
                       </TableCell>
                       <TableCell align="right">
@@ -270,7 +310,7 @@ export default function ApiKeysCard({ onSuccess, onError }: ApiKeysCardProps) {
           <Button 
             variant="contained" 
             onClick={handleCreateApiKey}
-            disabled={!newApiKeyName.trim()}
+            disabled={saving || !newApiKeyName.trim()}
           >
             {t('settings.apiKeys.createDialog.createButton')}
           </Button>
@@ -293,6 +333,7 @@ export default function ApiKeysCard({ onSuccess, onError }: ApiKeysCardProps) {
           <Button 
             variant="contained" 
             color="error"
+            disabled={saving}
             onClick={() => deleteKeyId && handleDeleteApiKey(deleteKeyId)}
           >
             {t('common.delete')}

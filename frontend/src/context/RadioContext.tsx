@@ -8,11 +8,14 @@
  */
 
 import { createContext, useContext, useState, useCallback, useRef, useEffect } from 'react';
+import type { ListeningSample } from '../utils/listeningTracker';
 import { radioAPI } from '../api/client';
 import type { Audio } from '../types';
 
 export type RadioMode = 'track' | 'artist' | 'favorites' | 'discovery' | 'recent' | 'sonic' | 'autodj';
 export type RadioCurve = 'focus' | 'party' | 'winddown';
+
+type StartOutcome = 'started' | 'empty' | 'failed' | 'superseded';
 
 export interface RadioSession {
   mode: RadioMode;
@@ -46,12 +49,16 @@ interface RadioContextValue {
   /** False while the sonic seed has no acoustic vector yet (mode degrades to metadata similarity). */
   featuresReady: boolean;
   
+  varietyDraft: number | null;
+  varietyFailed: boolean;
+  changeVariety: (level: number) => void;
+
   // Actions
-  startRadio: (mode: RadioMode, seedYoutubeId?: string, seedChannelId?: string, varietyLevel?: number, curve?: RadioCurve) => Promise<Audio | null>;
+  startRadio: (mode: RadioMode, seedYoutubeId?: string, seedChannelId?: string, varietyLevel?: number, curve?: RadioCurve) => Promise<StartOutcome>;
   stopRadio: () => Promise<void>;
-  getNextTrack: (feedback?: 'skip' | 'played') => Promise<Audio | null>;
-  reportSkip: () => Promise<void>;  // Simplified - uses current track info
-  reportPlayed: () => Promise<void>;  // Simplified - uses current track info
+  getNextTrack: (feedback?: 'skip' | 'played', sample?: ListeningSample | null) => Promise<Audio | null>;
+  reportSkip: (sample: ListeningSample) => Promise<void>;  // Simplified - uses current track info
+  reportPlayed: (sample: ListeningSample) => Promise<void>;  // Simplified - uses current track info
   reportLiked: () => Promise<void>;  // Simplified - uses current track info
   setCurrentTrackInfo: (youtubeId: string, duration: number) => void;  // Set current track for reporting
   refreshStatus: (resuming?: Audio) => Promise<void>;
@@ -69,15 +76,48 @@ export function useRadioController(select: (track: Audio, action: 'start' | 'nex
   const [isLoading, setIsLoading] = useState(false);
   const [currentReason, setCurrentReason] = useState('');
   const [featuresReady, setFeaturesReady] = useState(true);
-  const currentTrackInfoRef = useRef<{ youtubeId: string; duration: number; startTime: number } | null>(null);
+  const currentTrackInfoRef = useRef<{ youtubeId: string; duration: number } | null>(null);
   const revision = useRef(0);
   const pending = useRef<'start' | 'next' | 'stop' | null>(null);
 
-  const setCurrentTrackInfo = useCallback((youtubeId: string, duration: number) => {
-    currentTrackInfoRef.current = { youtubeId, duration, startTime: Date.now() };
+  // A mix restart reuses the same server row. Drain the active write before
+  // replacing it and keep only the newest queued slider position.
+  const [varietyDraft, setVarietyDraft] = useState<number | null>(null);
+  const [varietyFailed, setVarietyFailed] = useState(false);
+  const varietyRevision = useRef(0);
+  const queuedLevel = useRef<number | null>(null);
+  const saving = useRef<Promise<void> | null>(null);
+  const changeVariety = useCallback((level: number) => {
+    if (pending.current === 'start' || pending.current === 'stop') return;
+    setVarietyFailed(false);
+    varietyRevision.current++;
+    setVarietyDraft(level);
+    queuedLevel.current = level;
+    if (saving.current) return;
+    saving.current = (async () => {
+      while (queuedLevel.current !== null) {
+        const requested = queuedLevel.current;
+        queuedLevel.current = null;
+        try {
+          const { data } = await radioAPI.updateSettings({ variety_level: requested });
+          setRadioSession(session => session && { ...session, variety_level: data.variety_level });
+        } catch {
+          if (queuedLevel.current === null) setVarietyFailed(true);
+        }
+      }
+      setVarietyDraft(null);
+      saving.current = null;
+    })();
   }, []);
 
-  useEffect(() => () => { revision.current++; }, []);
+  const setCurrentTrackInfo = useCallback((youtubeId: string, duration: number) => {
+    currentTrackInfoRef.current = { youtubeId, duration };
+  }, []);
+
+  useEffect(() => () => {
+    revision.current++;
+    queuedLevel.current = null;
+  }, []);
 
   const stopRadio = useCallback(async () => {
     // Invalidate status, feedback and picks before waiting for the server.
@@ -86,12 +126,14 @@ export function useRadioController(select: (track: Audio, action: 'start' | 'nex
 
     // A delayed stop must not deactivate a replacement mix.
     pending.current = 'stop';
+    queuedLevel.current = null;
     currentTrackInfoRef.current = null;
     setRadioSession(null);
     setCurrentReason('');
     setFeaturesReady(true);
     setIsLoading(true);
     try {
+      if (saving.current) await saving.current;
       await radioAPI.stop();
     } catch (error) {
       console.error('[Radio] Failed to stop:', error);
@@ -108,10 +150,14 @@ export function useRadioController(select: (track: Audio, action: 'start' | 'nex
     if (!id || pending.current) return;
     const request = ++revision.current;
     try {
-      const { data } = await radioAPI.status();
+      if (saving.current) await saving.current;
       if (request !== revision.current) return;
+      const settingsRevision = varietyRevision.current;
+      const { data } = await radioAPI.status();
+      if (request !== revision.current || settingsRevision !== varietyRevision.current) return;
       if (data?.has_session && data.session?.is_active && data.session.current_youtube_id === id
           && data.current_track?.youtube_id === id) {
+        setVarietyFailed(false);
         setRadioSession(data.session);
         setCurrentTrackInfo(id, data.current_track.duration);
       }
@@ -126,12 +172,14 @@ export function useRadioController(select: (track: Audio, action: 'start' | 'nex
     seedChannelId?: string,
     varietyLevel: number = 50,
     curve?: RadioCurve
-  ): Promise<Audio | null> => {
-    if (pending.current) return null;
+  ): Promise<StartOutcome> => {
+    if (pending.current) return 'superseded';
     const request = ++revision.current;
     pending.current = 'start';
     setIsLoading(true);
     try {
+      if (saving.current) await saving.current;
+      if (request !== revision.current) return 'superseded';
       const { data } = await radioAPI.start({
         mode,
         seed_youtube_id: seedYoutubeId,
@@ -139,22 +187,24 @@ export function useRadioController(select: (track: Audio, action: 'start' | 'nex
         variety_level: varietyLevel,
         curve,
       });
-      if (request !== revision.current) return null;
+      if (request !== revision.current) return 'superseded';
       const track = data?.first_track;
       if (!data?.session?.is_active || !track?.youtube_id || data.session.current_youtube_id !== track.youtube_id) {
         // An empty mix can still create an active server session.
         void stopRadio();
-        return null;
+        return data?.session?.is_active && track === null ? 'empty' : 'failed';
       }
+      setVarietyFailed(false);
       setRadioSession(data.session);
       setCurrentReason('Radio started');
       setFeaturesReady(data.features_ready !== false);
       setCurrentTrackInfo(track.youtube_id, track.duration);
       select(track, 'start');
-      return track;
+      return 'started';
     } catch (error) {
+      if (request !== revision.current) return 'superseded';
       console.error('[Radio] Failed to start:', error);
-      return null;
+      return 'failed';
     } finally {
       if (request === revision.current) {
         pending.current = null;
@@ -163,17 +213,17 @@ export function useRadioController(select: (track: Audio, action: 'start' | 'nex
     }
   }, [select, setCurrentTrackInfo, stopRadio]);
 
-  const reportSkip = useCallback(async () => {
+  const reportSkip = useCallback(async (sample: ListeningSample) => {
     if (!isRadioMode || !currentTrackInfoRef.current) return;
     
     const request = revision.current;
-    const { youtubeId, duration, startTime } = currentTrackInfoRef.current;
-    const listenDuration = (Date.now() - startTime) / 1000;
+    const { youtubeId, duration } = currentTrackInfoRef.current;
+    if (sample.youtube_id !== youtubeId) return;
     
     try {
       await radioAPI.skip({
         youtube_id: youtubeId,
-        listen_duration: Math.floor(listenDuration),
+        listen_duration: sample.duration_listened,
         track_duration: Math.floor(duration),
       });
       
@@ -185,17 +235,17 @@ export function useRadioController(select: (track: Audio, action: 'start' | 'nex
     }
   }, [isRadioMode]);
   
-  const reportPlayed = useCallback(async () => {
+  const reportPlayed = useCallback(async (sample: ListeningSample) => {
     if (!isRadioMode || !currentTrackInfoRef.current) return;
     
-    const { youtubeId, duration, startTime } = currentTrackInfoRef.current;
-    const listenDuration = (Date.now() - startTime) / 1000;
+    const { youtubeId, duration } = currentTrackInfoRef.current;
+    if (sample.youtube_id !== youtubeId) return;
     
     try {
       await radioAPI.like({
         youtube_id: youtubeId,
         feedback_type: 'played',
-        listen_duration: Math.floor(listenDuration),
+        listen_duration: sample.duration_listened,
         track_duration: Math.floor(duration),
       });
     } catch (error) {
@@ -216,7 +266,7 @@ export function useRadioController(select: (track: Audio, action: 'start' | 'nex
     }
   }, [isRadioMode]);
   
-  const getNextTrack = useCallback(async (feedback?: 'skip' | 'played'): Promise<Audio | null> => {
+  const getNextTrack = useCallback(async (feedback?: 'skip' | 'played', sample?: ListeningSample | null): Promise<Audio | null> => {
     if (!isRadioMode || !currentTrackInfoRef.current || pending.current) return null;
     const request = ++revision.current;
     pending.current = 'next';
@@ -224,8 +274,8 @@ export function useRadioController(select: (track: Audio, action: 'start' | 'nex
     try {
       // The server only accepts feedback for its current pick. Keep the same
       // cancellation guard across both requests, including rapid double skips.
-      if (feedback === 'skip') await reportSkip();
-      if (feedback === 'played') await reportPlayed();
+      if (feedback === 'skip' && sample) await reportSkip(sample);
+      if (feedback === 'played' && sample) await reportPlayed(sample);
       if (request !== revision.current) return null;
 
       const { data } = await radioAPI.next();
@@ -260,6 +310,9 @@ export function useRadioController(select: (track: Audio, action: 'start' | 'nex
   return {
     isRadioMode,
     radioSession,
+    varietyDraft,
+    varietyFailed,
+    changeVariety,
     isLoading,
     currentReason,
     featuresReady,

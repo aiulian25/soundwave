@@ -21,7 +21,12 @@ export function useSwipeGesture(
     const element = ref.current;
     if (!element) return;
 
+    const cancelSwipe = () => { touchStartRef.current = null; };
     const handleTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || (e.target instanceof Element && e.target.closest('[data-no-swipe]'))) {
+        cancelSwipe();
+        return;
+      }
       touchStartRef.current = {
         x: e.touches[0].clientX,
         y: e.touches[0].clientY,
@@ -65,10 +70,12 @@ export function useSwipeGesture(
 
     element.addEventListener('touchstart', handleTouchStart, { passive: true });
     element.addEventListener('touchend', handleTouchEnd, { passive: true });
+    element.addEventListener('touchcancel', cancelSwipe, { passive: true });
 
     return () => {
       element.removeEventListener('touchstart', handleTouchStart);
       element.removeEventListener('touchend', handleTouchEnd);
+      element.removeEventListener('touchcancel', cancelSwipe);
     };
   }, [ref, onSwipeLeft, onSwipeRight, onSwipeUp, onSwipeDown, threshold]);
 }

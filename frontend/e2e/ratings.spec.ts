@@ -1,12 +1,12 @@
-import { test, expect, Browser, Page, Locator, type Route } from '@playwright/test';
+import { signedInSuite, type OpenSignedInContext } from './signedInTest';
+import { expect, Page, Locator, type Route } from '@playwright/test';
 import { silentWav, track } from './audioFixture';
-import { login, E2E_TRACK_TITLE, E2E_TRACK_YOUTUBE_ID } from './helpers';
+import { E2E_TRACK_TITLE, E2E_TRACK_YOUTUBE_ID } from './helpers';
 
 // Stars are finer than a heart, and a smart playlist can follow them: "rated four or more".
 // These run against the real server, so each test leaves the track unrated and removes its playlist.
 // Sign-in is rate limited, so the file signs in once and every test reuses that session.
-type SignedInState = Awaited<ReturnType<Awaited<ReturnType<Browser['newContext']>>['storageState']>>;
-let signedIn: SignedInState;
+const test = signedInSuite();
 
 const PLAYLIST_NAME = 'Rated in e2e';
 const TOP_RATED_PRESET = 'Top Rated (4 stars and up)';
@@ -36,14 +36,8 @@ async function forgetRatingAndPlaylist(page: Page) {
   }
 }
 
-async function open(browser: Browser, path: string): Promise<Page> {
-  if (!signedIn) {
-    const loginContext = await browser.newContext();
-    await login(await loginContext.newPage());
-    signedIn = await loginContext.storageState();
-    await loginContext.close();
-  }
-  const context = await browser.newContext({ storageState: signedIn, viewport: { width: 1280, height: 900 } });
+async function open(signedInContext: OpenSignedInContext, path: string): Promise<Page> {
+  const context = await signedInContext({ width: 1280, height: 900 });
   const page = await context.newPage();
   await page.addLocatorHandler(page.getByRole('dialog', { name: 'Continue Listening?' }), async (dialog) => {
     await dialog.getByRole('button', { name: 'Not Now' }).click();
@@ -63,17 +57,32 @@ const sampleRow = (page: Page) => page.getByTestId('track-row').filter({ hasText
 const stars = (scope: Page | Locator) => scope.getByTestId('track-rating');
 const star = (scope: Page | Locator, position: number) => stars(scope).locator('label').nth(position - 1);
 
+// The stars change optimistically. Navigation can cancel the outstanding write.
+async function chooseRating(page: Page, position: number, expected = position) {
+  const [saved] = await Promise.all([
+    page.waitForResponse(response => {
+      const request = response.request();
+      if (request.method() !== 'POST' || new URL(response.url()).pathname !== TRACK_ADDRESS) return false;
+      const edit = request.postDataJSON();
+      return edit.action === 'set_rating' && edit.rating === expected;
+    }),
+    star(page, position).click(),
+  ]);
+  expect(saved.status()).toBe(200);
+  expect(await saved.json()).toMatchObject({ rating: expected });
+}
+
 async function openMenuOfSample(page: Page) {
   await sampleRow(page).getByRole('button', { name: 'More actions' }).click();
   await expect(stars(page)).toBeVisible();
 }
 
-test('a smart playlist of tracks rated four or more follows the rating', async ({ browser }) => {
-  const page = await open(browser, '/library');
+test('a smart playlist of tracks rated four or more follows the rating', async ({ signedInContext }) => {
+  const page = await open(signedInContext, '/library');
 
   await openMenuOfSample(page);
   await expect(stars(page)).toHaveAttribute('data-rating', UNRATED);
-  await star(page, 4).click();
+  await chooseRating(page, 4);
   await expect(stars(page)).toHaveAttribute('data-rating', '4');
 
   await page.goto('/smart-playlists');
@@ -88,8 +97,10 @@ test('a smart playlist of tracks rated four or more follows the rating', async (
 
   await openMenuOfSample(page);
   await expect(stars(page)).toHaveAttribute('data-rating', '4');
-  await star(page, 3).click();
-  await expect(stars(page)).toHaveAttribute('data-rating', '3');
+  await chooseRating(page, 3);
+  // The saved three-star rating removes this row and its menu from Top Rated.
+  await expect(sampleRow(page)).toHaveCount(0);
+  await expect(page.getByText('No tracks match the rules')).toBeVisible();
 
   await page.reload();
   await expect(page.getByText('No tracks match the rules')).toBeVisible();
@@ -101,18 +112,18 @@ test('a smart playlist of tracks rated four or more follows the rating', async (
   await close(page);
 });
 
-test('the rating is kept, and choosing the same star again takes it away', async ({ browser }) => {
-  const page = await open(browser, '/library');
+test('the rating is kept, and choosing the same star again takes it away', async ({ signedInContext }) => {
+  const page = await open(signedInContext, '/library');
 
   await openMenuOfSample(page);
-  await star(page, 5).click();
+  await chooseRating(page, 5);
   await expect(stars(page)).toHaveAttribute('data-rating', '5');
 
   await page.reload();
   await openMenuOfSample(page);
   await expect(stars(page)).toHaveAttribute('data-rating', '5');
 
-  await star(page, 5).click();
+  await chooseRating(page, 5, 0);
   await expect(stars(page)).toHaveAttribute('data-rating', UNRATED);
   await page.reload();
   await openMenuOfSample(page);
@@ -121,8 +132,8 @@ test('the rating is kept, and choosing the same star again takes it away', async
   await close(page);
 });
 
-test('the keyboard can rate from the track menu', async ({ browser }) => {
-  const page = await open(browser, '/library');
+test('the keyboard can rate from the track menu', async ({ signedInContext }) => {
+  const page = await open(signedInContext, '/library');
 
   await openMenuOfSample(page);
   const ratingRow = page.getByRole('menuitem', { name: /^Rating:/ });
@@ -136,8 +147,8 @@ test('the keyboard can rate from the track menu', async ({ browser }) => {
   await close(page);
 });
 
-test('stars the server did not keep are put back', async ({ browser }) => {
-  const page = await open(browser, '/library');
+test('stars the server did not keep are put back', async ({ signedInContext }) => {
+  const page = await open(signedInContext, '/library');
   await page.route(`**${TRACK_ADDRESS}`, (route) =>
     route.request().method() === 'POST' ? route.fulfill({ status: 500, body: '{}' }) : route.fallback());
 
@@ -152,8 +163,8 @@ test('stars the server did not keep are put back', async ({ browser }) => {
   await close(page);
 });
 
-test('the playing track can be rated from its details', async ({ browser }) => {
-  const page = await open(browser, '/library');
+test('the playing track can be rated from its details', async ({ signedInContext }) => {
+  const page = await open(signedInContext, '/library');
 
   await sampleRow(page).click();
   await expect(page.getByTestId('player-playpause')).toBeVisible(PLAYER_READY);
@@ -161,7 +172,7 @@ test('the playing track can be rated from its details', async ({ browser }) => {
   await page.getByRole('button', { name: 'Details' }).click();
 
   await expect(stars(page)).toHaveAttribute('data-rating', UNRATED);
-  await star(page, 2).click();
+  await chooseRating(page, 2);
   await expect(stars(page)).toHaveAttribute('data-rating', '2');
 
   await page.reload();
@@ -218,6 +229,26 @@ test.describe('player edits', () => {
     await page.getByRole('button', { name: 'Lyrics', exact: true }).click();
     await page.getByRole('button', { name: 'Close', exact: true }).click();
   }
+
+  test('menu favorite and player rating merge in reverse order and survive replay', async ({ page }) => {
+    const reply = await start(page);
+    await details(page);
+    await star(page, 4).click();
+    await closeDetails(page);
+    const row = page.getByTestId('track-row').first();
+    await row.getByRole('button', { name: 'More actions' }).click();
+    await page.getByRole('menuitem', { name: 'Add to Favorites' }).click();
+    expect(await reply(1, { is_favorite: true })).toEqual({ action: 'toggle_favorite' });
+    await reply(0, { rating: 4 });
+    await expect(await favoriteMenu(page)).toHaveText('Remove from Favorites');
+    await page.keyboard.press('Escape');
+    await row.getByRole('button', { name: 'More actions' }).click();
+    await expect(page.getByRole('menuitem', { name: 'Rating: 4 stars' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.getByTestId('player-next').click();
+    await row.click();
+    await expect(await favoriteMenu(page)).toHaveText('Remove from Favorites');
+  });
 
   async function favoriteMenu(page: Page) {
     await page.getByRole('button', { name: 'Track options' }).click();

@@ -1,3 +1,4 @@
+import { useConfirm } from './ConfirmDialog';
 import React from 'react';
 import {
   Box,
@@ -5,8 +6,6 @@ import {
   CardContent,
   Typography,
   Button,
-  Switch,
-  FormControlLabel,
   Divider,
   Alert,
   LinearProgress,
@@ -27,9 +26,17 @@ import {
 import { useTranslation } from 'react-i18next';
 import { usePWA } from '../context/PWAContext';
 
+const OFFLINE_SUPPORT_COLORS = {
+  ready: 'success',
+  installing: 'default',
+  unavailable: 'warning',
+  unsupported: 'default',
+} as const;
+
 const PWASettingsCard: React.FC = () => {
   const { t } = useTranslation();
   const {
+    offlineSupport,
     isOnline,
     canInstall,
     isInstalled,
@@ -38,13 +45,22 @@ const PWASettingsCard: React.FC = () => {
     showInstallPrompt,
     updateApp,
     clearCache,
-    requestNotifications,
   } = usePWA();
 
-  const [notificationsEnabled, setNotificationsEnabled] = React.useState(
-    'Notification' in window && Notification.permission === 'granted'
-  );
+  const { askToConfirm, confirmDialog } = useConfirm();
   const [clearing, setClearing] = React.useState(false);
+
+  // Offline mode and audio caching both rest on the service worker and its cache. Nothing is
+  // claimed before the registration has answered, and "active" only once a worker is running.
+  const offlineSupportChip = offlineSupport && (
+    <Box sx={{ flexShrink: 0, pl: 1 }}>
+      <Chip
+        label={t(`pwaSettings.features.status.${offlineSupport}`)}
+        color={OFFLINE_SUPPORT_COLORS[offlineSupport]}
+        size="small"
+      />
+    </Box>
+  );
   const [alert, setAlert] = React.useState<{ message: string; severity: 'success' | 'error' | 'info' } | null>(null);
 
   const handleInstall = async () => {
@@ -57,10 +73,18 @@ const PWASettingsCard: React.FC = () => {
   };
 
   const handleUpdate = async () => {
-    await updateApp();
+    try {
+      await updateApp();
+    } catch {
+      setAlert({ message: t('pwa.updateFailed'), severity: 'error' });
+    }
   };
 
   const handleClearCache = async () => {
+    if (!await askToConfirm({
+      message: t('pwaSettings.confirmClear'),
+      confirmLabel: t('pwaSettings.actions.clearCache'),
+    })) return;
     setClearing(true);
     try {
       const success = await clearCache();
@@ -73,18 +97,6 @@ const PWASettingsCard: React.FC = () => {
       setAlert({ message: t('pwaSettings.alerts.cacheClearError'), severity: 'error' });
     } finally {
       setClearing(false);
-    }
-  };
-
-  const handleNotifications = async () => {
-    if (!notificationsEnabled) {
-      const permission = await requestNotifications();
-      setNotificationsEnabled(permission === 'granted');
-      if (permission === 'granted') {
-        setAlert({ message: t('pwaSettings.alerts.notificationsEnabled'), severity: 'success' });
-      } else {
-        setAlert({ message: t('pwaSettings.alerts.notificationsDenied'), severity: 'error' });
-      }
     }
   };
 
@@ -102,6 +114,7 @@ const PWASettingsCard: React.FC = () => {
 
   return (
     <Card>
+      {confirmDialog}
       <CardContent>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1.5 }}>
           <CloudDownloadIcon color="primary" sx={{ fontSize: '1.25rem' }} />
@@ -275,11 +288,11 @@ const PWASettingsCard: React.FC = () => {
                   sx={{ height: 8, borderRadius: 1 }}
                 />
               </Box>
-              <Typography variant="caption" color="textSecondary" display="block" sx={{ mb: 2 }}>
-                {t('pwaSettings.cacheDescription')}
-              </Typography>
             </>
           )}
+          <Typography variant="caption" color="textSecondary" display="block" sx={{ mb: 2 }}>
+            {t('pwaSettings.cacheDescription')}
+          </Typography>
           <Button
             variant="outlined"
             startIcon={<ClearCacheIcon />}
@@ -289,34 +302,6 @@ const PWASettingsCard: React.FC = () => {
           >
             {clearing ? t('pwaSettings.actions.clearingCache') : t('pwaSettings.actions.clearCache')}
           </Button>
-        </Box>
-
-        <Divider sx={{ my: 2 }} />
-
-        {/* Notifications */}
-        <Box>
-          <Typography variant="subtitle2" color="textSecondary" gutterBottom>
-            {t('pwaSettings.notifications.title')}
-          </Typography>
-          <FormControlLabel
-            control={
-              <Switch
-                checked={notificationsEnabled}
-                onChange={handleNotifications}
-                disabled={notificationsEnabled}
-              />
-            }
-            label={
-              <Box>
-                <Typography variant="body2">
-                  {t('pwaSettings.notifications.enable')}
-                </Typography>
-                <Typography variant="caption" color="textSecondary">
-                  {t('pwaSettings.notifications.description')}
-                </Typography>
-              </Box>
-            }
-          />
         </Box>
 
         <Divider sx={{ my: 2 }} />
@@ -332,27 +317,21 @@ const PWASettingsCard: React.FC = () => {
                 primary={t('pwa.offlineModeBadge')}
                 secondary={t('pwaSettings.features.offlineMode')}
               />
-              <Box sx={{ flexShrink: 0, pl: 1 }}>
-                <Chip label={t('pwaSettings.features.active')} color="success" size="small" />
-              </Box>
+              {offlineSupportChip}
             </ListItem>
+            {/* Sent by the open app when it is back online, so there is no state to show. */}
             <ListItem>
               <ListItemText
                 primary={t('pwaSettings.features.backgroundSyncTitle')}
                 secondary={t('pwaSettings.features.backgroundSync')}
               />
-              <Box sx={{ flexShrink: 0, pl: 1 }}>
-                <Chip label={t('pwaSettings.features.active')} color="success" size="small" />
-              </Box>
             </ListItem>
             <ListItem>
               <ListItemText
                 primary={t('pwaSettings.features.audioCachingTitle')}
                 secondary={t('pwaSettings.features.audioCaching')}
               />
-              <Box sx={{ flexShrink: 0, pl: 1 }}>
-                <Chip label={t('pwaSettings.features.active')} color="success" size="small" />
-              </Box>
+              {offlineSupportChip}
             </ListItem>
           </List>
         </Box>

@@ -22,9 +22,12 @@ function coversStep(ranges: TimeRanges | undefined, from: number, to: number): b
   return false;
 }
 
-export interface FinishedPlay {
+export interface ListeningSample {
   youtube_id: string;
   duration_listened: number;
+}
+
+export interface FinishedPlay extends ListeningSample {
   completed: boolean;
 }
 
@@ -67,16 +70,21 @@ export class ListeningTracker {
     this.confirmPlayed(played);
   }
 
+  /** Radio needs even short skips, without ending the statistics event. */
+  sample(played?: TimeRanges): ListeningSample | null {
+    if (!this.youtubeId) return null;
+    this.confirmPlayed(played);
+    return { youtube_id: this.youtubeId, duration_listened: Math.floor(this.listenedSeconds) };
+  }
+
   /** Ends the play. Returns what to record, or null if it was too short to count. */
   finish(completed: boolean, played?: TimeRanges): FinishedPlay | null {
-    this.confirmPlayed(played);
-    const youtubeId = this.youtubeId;
-    const seconds = Math.floor(this.listenedSeconds);
+    const sample = this.sample(played);
     this.youtubeId = null;
     this.listenedSeconds = 0;
     this.lastPosition = null;
 
-    if (!youtubeId || seconds < MIN_RECORDED_SECONDS) return null;
-    return { youtube_id: youtubeId, duration_listened: seconds, completed };
+    if (!sample || sample.duration_listened < MIN_RECORDED_SECONDS) return null;
+    return { ...sample, completed };
   }
 }

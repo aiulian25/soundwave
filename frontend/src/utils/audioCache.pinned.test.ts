@@ -6,6 +6,7 @@ import { apiBackoffs } from './networkQuality';
 const ORIGIN = 'https://soundwave.test';
 
 afterEach(() => {
+  localStorage.removeItem('soundwave_data_owner');
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -46,9 +47,18 @@ describe('pinned audio is read from the cache every time', () => {
   });
 
   it('forgets one track\'s lyrics response only', async () => {
+    localStorage.setItem('soundwave_data_owner', '1');
     await audioCache.forgetLyricsResponse('X');
 
     expect([...apiEntries]).toEqual(['/api/audio/Y/lyrics/']);
+  });
+
+  it('leaves the next owner’s lyrics alone if the cache opens after switching', async () => {
+    localStorage.setItem('soundwave_data_owner', '1');
+    const pending = audioCache.forgetLyricsResponse('X');
+    localStorage.setItem('soundwave_data_owner', '2');
+    await pending;
+    expect(apiEntries.has('/api/audio/X/lyrics/')).toBe(true);
   });
 });
 
@@ -122,14 +132,54 @@ describe('background audio prefetch', () => {
 
   it('respects backoff after a failed worker reply and retries when it expires', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
     post.mockImplementationOnce((_, [port]) => port.postMessage({ success: false }));
     await prefetch('A');
     await prefetch('B');
     expect(post).toHaveBeenCalledOnce();
 
-    vi.setSystemTime(Date.now() + 5000);
+    vi.setSystemTime(Date.now() + 5749);
+    await prefetch('A');
+    expect(post).toHaveBeenCalledOnce();
+    vi.setSystemTime(Date.now() + 1);
     await prefetch('A');
     expect(post).toHaveBeenCalledTimes(2);
     expect(apiBackoffs.prefetch.getFailureCount()).toBe(0);
+  });
+});
+
+describe('stream cache management', () => {
+  it('rejects blocked storage rather than reporting an empty cache or a successful clear', async () => {
+    vi.stubGlobal('caches', undefined);
+    await expect(audioCache.getCacheStats()).rejects.toThrow();
+    await expect(audioCache.clearCache()).rejects.toThrow();
+  });
+
+  it('propagates rejected reads and deletes and never targets pins', async () => {
+    const denied = new Error('denied');
+    const remove = vi.fn().mockRejectedValue(denied);
+    vi.stubGlobal('caches', { open: vi.fn().mockRejectedValue(denied), delete: remove });
+    await expect(audioCache.getCacheStats()).rejects.toBe(denied);
+    await expect(audioCache.clearCache()).rejects.toBe(denied);
+    expect(remove.mock.calls).toEqual([['soundwave-stream-v1']]);
+  });
+
+  it('clears streams idempotently, preserves downloads and distinguishes unknown sizes', async () => {
+    const names = new Set(['soundwave-stream-v1', 'soundwave-audio-v3']);
+    let length: string | null = null;
+    vi.stubGlobal('caches', {
+      open: async (name: string) => ({
+        keys: async () => names.has(name) ? ['file'] : [],
+        match: async () => ({ headers: { get: () => length } }),
+      }),
+      delete: async (name: string) => names.delete(name),
+    });
+    expect(await audioCache.getCacheStats()).toEqual({ count: 1, totalSize: null });
+    length = '256';
+    expect(await audioCache.getCacheStats()).toEqual({ count: 1, totalSize: 256 });
+    await audioCache.clearCache();
+    await audioCache.clearCache();
+    expect([...names]).toEqual(['soundwave-audio-v3']);
+    expect(await audioCache.getCacheStats()).toEqual({ count: 0, totalSize: 0 });
   });
 });

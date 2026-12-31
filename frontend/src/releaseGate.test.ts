@@ -31,7 +31,7 @@ const IMAGE_NAME = 'dummy/soundwave';
 const PUSHED_DIGEST = `sha256:${'a'.repeat(64)}`;
 const ANOTHER_DIGEST = `sha256:${'b'.repeat(64)}`;
 const PUSHED_IMAGE = `${REGISTRY}/${IMAGE_NAME}@${PUSHED_DIGEST}`;
-const TAGS = ['main', 'latest', '9.9.9'].map((tag) => `${REGISTRY}/${IMAGE_NAME}:${tag}`);
+const TAGS = ['main', 'latest'].map((tag) => `${REGISTRY}/${IMAGE_NAME}:${tag}`);
 const PUSH = 'push';
 const PULL_REQUEST = 'pull_request';
 
@@ -151,6 +151,7 @@ interface Step {
 interface Finding {
   image: string;
   severity: string;
+  fixed?: boolean;
 }
 
 interface JobRun {
@@ -164,8 +165,8 @@ const withoutQuotesOrComment = (value: string) => value.replace(/\s+#.*$/, '').r
 const actionOf = (step: Step) => step.uses.split('@')[0];
 
 /** The job's steps, read line by line. A line this does not understand stops the test. */
-function publishJobSteps(): Step[] {
-  const lines = PUBLISH_WORKFLOW.split('\n');
+function publishJobSteps(workflow = PUBLISH_WORKFLOW): Step[] {
+  const lines = workflow.split('\n');
   const stepLines = lines.slice(lines.indexOf(STEPS_OF_A_JOB, lines.indexOf(PUBLISH_JOB)) + 1);
   const steps: Step[] = [];
   let section = '';
@@ -242,6 +243,11 @@ describe('the publish job, walked step by step with a scanner that reports what 
     writeFileSync(registryFile('tags'), '');
     writeFileSync(join(folder, 'docker'), DOCKER_STAND_IN);
     chmodSync(join(folder, 'docker'), EXECUTABLE);
+    writeFileSync(join(folder, 'skopeo'), `#!/bin/bash
+set -eo pipefail
+test "$1" = list-tags
+awk -F '[: ]' '{print $2}' "$REGISTRY_FOLDER/tags" | jq -Rn '{Tags: [inputs]}'
+`, { mode: EXECUTABLE });
     tagsResolveTo = '';
   });
 
@@ -249,7 +255,7 @@ describe('the publish job, walked step by step with a scanner that reports what 
     rmSync(folder, { recursive: true, force: true });
   });
 
-  function runPublishJob(event: string, findings: Finding[] = []): JobRun {
+  function runPublishJob(event: string, findings: Finding[] = [], version?: string, digest = PUSHED_DIGEST, workflow = PUBLISH_WORKFLOW): JobRun {
     const context: Record<string, string> = {
       'env.REGISTRY': REGISTRY,
       'env.IMAGE_NAME': IMAGE_NAME,
@@ -274,26 +280,48 @@ describe('the publish job, walked step by step with a scanner that reports what 
     };
 
     const describeTheImage = (step: Step) => {
-      context[`steps.${step.id}.outputs.tags`] = TAGS.join('\n');
+      const image = evaluated(step.with.images);
+      if (image !== REGISTRY + '/' + IMAGE_NAME || step.with.flavor !== 'latest=false') return false;
+      const rules = (step.with.tags ?? '').trim().split('\n');
+      const tags: string[] = [];
+      for (const rule of rules) {
+        if (rule === 'type=ref,event=branch') {
+          if (!version && isPublishingEvent) tags.push('main');
+        } else if (rule === 'type=ref,event=pr') {
+          if (!isPublishingEvent) tags.push('pr-1');
+        } else if (rule === 'type=semver,pattern={{version}}') {
+          if (version) tags.push(version);
+        } else if (rule === 'type=raw,value=latest,enable={{is_default_branch}}') {
+          if (!version && isPublishingEvent) tags.push('latest');
+        } else return false;
+      }
+      if (!tags.length) return false;
+      context[`steps.${step.id}.outputs.tags`] = tags.map(tag => image + ':' + tag).join('\n');
       context[`steps.${step.id}.outputs.labels`] = '';
       return true;
     };
     const buildTheImage = (step: Step) => {
-      context[`steps.${step.id}.outputs.digest`] = isPublishingEvent ? PUSHED_DIGEST : '';
-      if (!isPublishingEvent) return true;
-      writeFileSync(registryFile('digests'), `${PUSHED_DIGEST}\n`);
-      const tagsGivenToTheBuild = step.with.tags === undefined ? [] : TAGS;
-      writeFileSync(registryFile('tags'), tagsGivenToTheBuild.map((tag) => `${tag} ${PUSHED_DIGEST}\n`).join(''));
+      // Only the workflow's restricted conditional and two literal output forms are supported.
+      const match = /^\$\{\{ github\.event_name != 'pull_request' && format\('([^']+)', env\.REGISTRY, env\.IMAGE_NAME\) \|\| '([^']+)' \}\}$/.exec(step.with.outputs);
+      if (!match || step.with.tags !== undefined || step.with.push !== undefined) return false;
+      const output = event === 'pull_request' ? match[2] : match[1].replace('{0}', REGISTRY).replace('{1}', IMAGE_NAME);
+      if (output === 'type=cacheonly') return !isPublishingEvent;
+      if (!isPublishingEvent || output !== `type=image,name=${REGISTRY}/${IMAGE_NAME},push-by-digest=true,name-canonical=true,push=true`) return false;
+      context[`steps.${step.id}.outputs.digest`] = digest;
+      writeFileSync(registryFile('digests'), `${digest}\n`, { flag: 'a' });
       return true;
     };
     const scanTheImage = (step: Step) => {
       const inputs = evaluatedAll(step.with);
+      if (inputs['scan-type'] !== 'image' || inputs.scanners !== 'vuln' || inputs['ignore-unfixed'] !== 'true'
+        || inputs.severity !== 'CRITICAL,HIGH' || inputs['exit-code'] !== '1') return false;
       const image = inputs['image-ref'];
+      if (image !== REGISTRY + '/' + IMAGE_NAME + '@' + digest) return false;
       scannedImages.push(image);
       const isInTheRegistry = readFileSync(registryFile('digests'), 'utf8').includes(image.split('@')[1] ?? image);
       if (!isInTheRegistry) return false;
       const severitiesReported = (inputs.severity ?? '').split(',');
-      const isReported = (finding: Finding) => finding.image === image && severitiesReported.includes(finding.severity);
+      const isReported = (finding: Finding) => finding.fixed !== false && finding.image === image && severitiesReported.includes(finding.severity);
       const exitCode = findings.some(isReported) ? (inputs['exit-code'] ?? SCAN_PASSED) : SCAN_PASSED;
       return exitCode === SCAN_PASSED;
     };
@@ -313,6 +341,8 @@ describe('the publish job, walked step by step with a scanner that reports what 
       const environment = {
         ...evaluatedAll(step.env),
         PATH: `${folder}:${process.env.PATH}`,
+        GITHUB_REF_TYPE: version ? 'tag' : 'branch',
+        GITHUB_REF_NAME: version ? 'v' + version : 'main',
         REGISTRY_FOLDER: registryFolder,
         TAGS_RESOLVE_TO: tagsResolveTo,
         GITHUB_STEP_SUMMARY: join(folder, 'summary.md'),
@@ -322,7 +352,7 @@ describe('the publish job, walked step by step with a scanner that reports what 
 
     const stepsRun: Step[] = [];
     let failedStep: Step | undefined;
-    for (const step of publishJobSteps()) {
+    for (const step of publishJobSteps(workflow)) {
       const isSkipped = failedStep !== undefined || !conditionHolds(step.if);
       if (isSkipped) continue;
       stepsRun.push(step);
@@ -331,6 +361,55 @@ describe('the publish job, walked step by step with a scanner that reports what 
     }
     return { succeeded: failedStep === undefined, failedStep, stepsRun, scannedImages };
   }
+
+  it.each([
+    [PULL_REQUEST, "'type=cacheonly'", "'type=image,push=true'", BUILD_ACTION],
+    [PUSH, 'type=image,name={0}/{1},push-by-digest=true,name-canonical=true,push=true', 'type=cacheonly', BUILD_ACTION],
+    [PUSH, 'scanners: vuln', 'scanners: none', SCAN_ACTION],
+    [PUSH, 'scan-type: image', 'scan-type: fs', SCAN_ACTION],
+    [PUSH, 'ignore-unfixed: true', 'ignore-unfixed: false', SCAN_ACTION],
+    [PUSH, 'tags: |', "tags: ''", METADATA_ACTION],
+  ])('rejects %s with %s changed to %s', (event, original, replacement, action) => {
+    const workflow = original === 'tags: |'
+      ? PUBLISH_WORKFLOW.replace(/tags: \|\n(?: {12}type=.*\n)+/, replacement + '\n')
+      : PUBLISH_WORKFLOW.replace(original, replacement);
+    expect(workflow).not.toBe(PUBLISH_WORKFLOW);
+    const job = runPublishJob(event, [], undefined, PUSHED_DIGEST, workflow);
+    expect(job.succeeded).toBe(false);
+    expect(actionOf(job.failedStep!)).toBe(action);
+    expect(publishedTags()).toEqual({});
+  });
+
+  it.each(['schedule', 'workflow_dispatch'])('publishes main and latest for %s with only unfixed findings', event => {
+    const job = runPublishJob(event, [{ image: PUSHED_IMAGE, severity: 'HIGH', fixed: false }]);
+    expect(job.succeeded).toBe(true);
+    expect(job.scannedImages).toEqual([PUSHED_IMAGE]);
+    expect(Object.keys(publishedTags())).toEqual(TAGS);
+  });
+
+  it('serializes release writers and keeps the highest stable aliases across independent runs', () => {
+    expect(PUBLISH_WORKFLOW).toContain("group: soundwave-publish-${{ github.ref_type == 'tag' && 'versions' || github.ref }}");
+    expect(PUBLISH_WORKFLOW).toContain('queue: max');
+    const publish = (version: string, digest: string) => runPublishJob(PUSH, [], version, digest).succeeded;
+    expect(publish('2.4.10', PUSHED_DIGEST)).toBe(true);
+    expect(publish('2.4.2', ANOTHER_DIGEST)).toBe(true);
+    expect(publish('2.3.11', ANOTHER_DIGEST)).toBe(true);
+    expect(publish('2.5.0-rc.1', ANOTHER_DIGEST)).toBe(true);
+    expect(publish('2.4.10', PUSHED_DIGEST)).toBe(true);
+    expect(publish('2.4.10', ANOTHER_DIGEST)).toBe(false);
+    const image = REGISTRY + '/' + IMAGE_NAME + ':';
+    expect(publishedTags()).toEqual({
+      [image + '2.4.10']: PUSHED_DIGEST, [image + '2.4.2']: ANOTHER_DIGEST,
+      [image + '2.3.11']: ANOTHER_DIGEST, [image + '2.5.0-rc.1']: ANOTHER_DIGEST,
+      [image + '2.3']: ANOTHER_DIGEST, [image + '2.4']: PUSHED_DIGEST, [image + '2']: PUSHED_DIGEST,
+    });
+  });
+
+  it('never writes tags after an incomplete registry listing', () => {
+    writeFileSync(join(folder, 'skopeo'), `#!/bin/sh\necho '{"Tags":[]}'\nexit 1\n`);
+    expect(runPublishJob(PUSH, [], '2.4.1').succeeded).toBe(false);
+    expect(publishedTags()).toEqual({});
+  });
 
   it('publishes only the Linux AMD64 image', () => {
     const builds = publishJobSteps().filter(step => actionOf(step) === BUILD_ACTION);

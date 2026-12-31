@@ -85,12 +85,12 @@ test('Play All queues only the available tracks as a restored custom playlist fi
   await stubApi(page, () => ({
     ...PLAYLIST, playlist_type: 'custom', subscribed: false, remote_total: null, item_count: 2,
     remote_unavailable_count: 0, pending: 0, failed: 0, local_available: downloaded,
-    downloaded_count: downloaded, progress_percent: downloaded * 50,
+    downloaded_count: 2, progress_percent: 100, // stale aggregate, item flags take precedence
     items: titles.map((title, position) => ({
-      id: position + 1, position, added_date: '',
+      id: position + 1, position, added_date: '', file_available: position < downloaded,
       audio: {
         id: position + 1, youtube_id: `yt${position}`, title, channel_name: 'Channel', duration: 60,
-        file_path: position < downloaded ? `${position}.wav` : '',
+        file_path: `${position}.wav`,
       },
     })),
   }));
@@ -108,6 +108,7 @@ test('Play All queues only the available tracks as a restored custom playlist fi
     await expect(statValue('Total Tracks')).toHaveText('2');
     await expect(statValue('Downloaded')).toHaveText(String(downloaded));
     await expect(page.getByText('Not Downloaded', { exact: true })).toHaveCount(2 - downloaded);
+    await expect(page.getByRole('button', { name: 'Download to device', exact: true })).toHaveCount(downloaded);
     await expect(playAll).toBeEnabled();
     await playAll.click();
     await page.getByRole('button', { name: /^Queue \(/ }).click();
@@ -115,4 +116,54 @@ test('Play All queues only the available tracks as a restored custom playlist fi
     await expect(page.getByRole('listitem')).toHaveCount(downloaded);
   }
   await context.close();
+});
+
+test('removal while page two is delayed cannot reinsert the last playable track', async ({ browser }) => {
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  const page = await context.newPage();
+  const track = { id: 1, position: 0, added_date: '', file_available: true,
+    audio: { id: 1, youtube_id: 'one', title: 'Last song', channel_name: 'Channel', duration: 60, file_path: 'one.wav' } };
+  let removed = false;
+  let deletes = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const rows = () => removed ? [] : [track];
+  await stubApi(page, () => ({ ...PLAYLIST, playlist_type: 'custom', subscribed: false, remote_total: null,
+    item_count: rows().length, downloaded_count: rows().length, items: rows(), remote_unavailable_count: 0 }));
+  await page.route(url => url.pathname === `/api/playlist/${PLAYLIST_ID}/items/`, async route => {
+    const request = route.request();
+    if (request.method() === 'DELETE') {
+      deletes++;
+      removed = true;
+      return route.fulfill({ json: {} });
+    }
+    if (new URL(request.url()).searchParams.get('page') === '2') {
+      await gate;
+      return route.fulfill({ json: { data: [], next: null } });
+    }
+    return route.fulfill({ json: { data: rows(), next: removed ? null : 2 } });
+  });
+  try {
+    const pending = page.waitForRequest(r => r.url().includes('items/?page=2'));
+    await page.goto(`/playlists/${PLAYLIST_ID}`);
+    await pending;
+    await page.getByTestId('track-row').getByRole('button', { name: 'More actions' }).click();
+    await page.getByTestId('track-remove-from-playlist').click();
+    await expect(page.getByTestId('track-row')).toHaveCount(0);
+    const finished = page.waitForResponse(r => r.url().includes('items/?page=2'));
+    release();
+    await finished;
+    for (const name of ['Total Tracks', 'Downloaded']) {
+      await expect(page.getByText(name, { exact: true }).locator('xpath=following-sibling::*[1]')).toHaveText('0');
+    }
+    await expect(page.getByTestId('track-row')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Play All', exact: true })).toBeDisabled();
+    for (const name of ['Shuffle', 'Export playlist', 'Save All']) {
+      await expect(page.getByRole('button', { name, exact: true })).toBeDisabled();
+    }
+    expect(deletes).toBe(1);
+  } finally {
+    release();
+    await context.close();
+  }
 });

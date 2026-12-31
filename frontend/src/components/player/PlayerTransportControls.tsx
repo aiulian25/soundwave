@@ -190,7 +190,7 @@ export default function PlayerTransportControls({
       </Box>
 
       {/* Volume Mini */}
-      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1.5, mt: 1 }}>
+      <Box data-no-swipe sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1.5, mt: 1 }}>
         <IconButton 
           onClick={onToggleMute} 
           aria-label={isMuted ? t('player.a11y.unmute') : t('player.a11y.mute')}

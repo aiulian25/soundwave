@@ -5,8 +5,9 @@
  * One session per user and the last write wins; resuming elsewhere takes over.
  */
 
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { getCsrfToken, playbackSyncAPI } from '../api/client';
+import { captureAccountRequest } from '../utils/accountRequests';
 import type { Audio } from '../types';
 
 const DEVICE_ID_KEY = 'soundwave_device_id';
@@ -54,19 +55,62 @@ export interface PlaybackSession {
 }
 
 // Helper to check for active session on login
-export async function checkPlaybackSession(): Promise<PlaybackSession | null> {
+export async function checkPlaybackSession(signal?: AbortSignal): Promise<PlaybackSession | null> {
   try {
-    const response = await playbackSyncAPI.getSession();
+    const response = await playbackSyncAPI.getSession(signal);
     if (response.data?.has_session && response.data?.session) {
       return response.data.session;
     }
   } catch (error) {
     // 404 means no session, which is fine
-    if ((error as any)?.response?.status !== 404) {
+    if (!signal?.aborted && (error as any)?.response?.status !== 404) {
       console.debug('[PlaybackSync] Check session failed:', error);
     }
   }
   return null;
+}
+
+type PlaybackAccount = NonNullable<ReturnType<typeof captureAccountRequest>>;
+
+/** The app stays mounted across logins. Only a confirmed preference can start a new read. */
+export function usePlaybackResume(owner: string | null, enabled: boolean) {
+  const [account, setAccount] = useState<PlaybackAccount | null>(null);
+  const [offer, setOffer] = useState<PlaybackSession | null>(null);
+  const checkedLogin = useRef<AbortSignal | null>(null);
+
+  useEffect(() => {
+    setOffer(null);
+    setAccount(null);
+    const login = captureAccountRequest();
+    if (!login || login.owner !== owner) return;
+    // Opting in later starts live sync without reopening the login dialog.
+    if (!enabled) {
+      checkedLogin.current = login.signal;
+      return;
+    }
+
+    const controller = new AbortController();
+    const signal = AbortSignal.any([login.signal, controller.signal]);
+    const isCurrent = () => !signal.aborted && login.isCurrent();
+    setAccount({ owner, signal, isCurrent });
+    if (checkedLogin.current !== login.signal) {
+      void checkPlaybackSession(signal).then(session => {
+        if (!isCurrent()) return;
+        checkedLogin.current = login.signal;
+        if (!session?.audio_details) return;
+        // Live playback on a different device belongs in the banner.
+        if (!session.is_live || session.device_id === deviceId()) setOffer(session);
+      });
+    }
+    return () => controller.abort();
+  }, [owner, enabled]);
+
+  const active = enabled && account?.owner === owner && account.isCurrent() ? account : null;
+  return {
+    account: active,
+    session: active ? offer : null,
+    close: () => setOffer(current => current === offer ? null : current),
+  };
 }
 
 export function deviceId(): string {
@@ -119,6 +163,7 @@ export function keepaliveReportBody<Report extends QueueReport>(report: Report):
 
 interface PlaybackSyncState {
   enabled: boolean;
+  account?: PlaybackAccount | null;
   audio: Audio | null;
   isPlaying: boolean;
   queue: Audio[];
@@ -128,7 +173,7 @@ interface PlaybackSyncState {
 }
 
 /** Everything is cancelled by the cleanup, so opting out, logging out or changing track leaves nothing pending. */
-export function usePlaybackSyncWriter({ enabled, audio, isPlaying, queue, queueIndex, volume, positionRef }: PlaybackSyncState): void {
+export function usePlaybackSyncWriter({ enabled, account, audio, isPlaying, queue, queueIndex, volume, positionRef }: PlaybackSyncState): void {
   const youtubeId = audio?.youtube_id;
   const duration = audio?.duration;
 
@@ -138,7 +183,9 @@ export function usePlaybackSyncWriter({ enabled, audio, isPlaying, queue, queueI
     // Every report carries the queue: the server replaces the whole session each time.
     const report = (playing: boolean) => {
       const queueIds = queue.map((track) => track.youtube_id).filter(Boolean) as string[];
-      const saved = queueToSync(queueIds, queueIndex);
+      // Local-only entries are omitted from the report, including before this occurrence.
+      const index = queue.slice(0, queueIndex).filter(track => track.youtube_id).length;
+      const saved = queueToSync(queueIds, index);
       return {
         youtube_id: youtubeId,
         position: positionRef.current ?? 0,
@@ -153,16 +200,16 @@ export function usePlaybackSyncWriter({ enabled, audio, isPlaying, queue, queueI
     };
 
     const sync = () => {
-      if (!navigator.onLine) return;
+      if (!navigator.onLine || (account && !account.isCurrent())) return;
       playbackSyncAPI
-        .syncPlayback(report(isPlaying))
+        .syncPlayback(report(isPlaying), account?.signal)
         .catch((error) => console.debug('[PlaybackSync] Sync failed:', error));
     };
 
     // Closing the tab says so straight away, rather than leaving other devices to wait out
     // the live window. keepalive lets the request outlive the page.
     const reportStopped = () => {
-      if (!isPlaying) return;
+      if (!isPlaying || (account && !account.isCurrent())) return;
       fetch(PLAYBACK_SYNC_PATH, {
         method: 'POST',
         keepalive: true,
@@ -183,12 +230,12 @@ export function usePlaybackSyncWriter({ enabled, audio, isPlaying, queue, queueI
       clearInterval(periodic);
       window.removeEventListener('pagehide', reportStopped);
     };
-  }, [enabled, youtubeId, duration, isPlaying, queue, queueIndex, volume, positionRef]);
+  }, [enabled, account, youtubeId, duration, isPlaying, queue, queueIndex, volume, positionRef]);
 }
 
 /** What another of this account's devices is playing right now, while this page is visible. */
-export function useRemotePlayback(enabled: boolean): PlaybackSession | null {
-  const [remote, setRemote] = useState<PlaybackSession | null>(null);
+export function useRemotePlayback(enabled: boolean, account?: PlaybackAccount | null): PlaybackSession | null {
+  const [remote, setRemote] = useState<{ session: PlaybackSession; account?: PlaybackAccount | null } | null>(null);
 
   useEffect(() => {
     if (!enabled) {
@@ -199,10 +246,10 @@ export function useRemotePlayback(enabled: boolean): PlaybackSession | null {
     let cancelled = false;
     const check = async () => {
       if (document.visibilityState !== 'visible' || !navigator.onLine) return;
-      const session = await checkPlaybackSession();
-      if (cancelled) return;
-      const playingElsewhere = Boolean(session?.is_live && session.device_id !== deviceId());
-      setRemote(playingElsewhere ? session : null);
+      if (account && !account.isCurrent()) return;
+      const session = await checkPlaybackSession(account?.signal);
+      if (cancelled || (account && !account.isCurrent())) return;
+      setRemote(session?.is_live && session.device_id !== deviceId() ? { session, account } : null);
     };
 
     check();
@@ -213,9 +260,9 @@ export function useRemotePlayback(enabled: boolean): PlaybackSession | null {
       clearInterval(periodic);
       document.removeEventListener('visibilitychange', check);
     };
-  }, [enabled]);
+  }, [enabled, account]);
 
-  return remote;
+  return enabled && remote && remote.account === account ? remote.session : null;
 }
 
 export interface ResumedQueue {
@@ -225,14 +272,14 @@ export interface ResumedQueue {
 }
 
 /** The saved queue from the server, or just the current track if it cannot be restored. */
-export async function loadResumedQueue(current: Audio): Promise<ResumedQueue> {
+export async function loadResumedQueue(current: Audio, signal?: AbortSignal): Promise<ResumedQueue> {
   const onlyCurrent = { tracks: [current], index: 0, missing: 0 };
   try {
-    const { data } = await playbackSyncAPI.getQueue();
+    const { data } = await playbackSyncAPI.getQueue(signal);
     if (!data.data?.length || data.index === null) return { ...onlyCurrent, missing: data.missing ?? 0 };
     return { tracks: data.data, index: data.index, missing: data.missing };
   } catch (error) {
-    console.debug('[PlaybackSync] Could not restore the queue:', error);
+    if (!signal?.aborted) console.debug('[PlaybackSync] Could not restore the queue:', error);
     return onlyCurrent;
   }
 }

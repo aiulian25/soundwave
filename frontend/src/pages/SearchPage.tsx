@@ -1,3 +1,5 @@
+import SearchHighlight from './SearchHighlight';
+import { useTrackEdits } from '../hooks/useFavoriteEdits';
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -46,7 +48,7 @@ import TrackActionsMenu from '../components/TrackActionsMenu';
 import { NowPlayingBadge } from '../components/NowPlayingIndicator';
 import { useIsNowPlaying } from '../context/NowPlayingContext';
 import { nowPlayingItemSx, nowPlayingTitleSx } from '../theme/nowPlaying';
-import type { Audio } from '../types';
+import type { Audio, Channel } from '../types';
 
 interface SearchPageProps {
   setCurrentAudio: (audio: Audio, queue?: Audio[]) => void;
@@ -60,14 +62,6 @@ interface Playlist {
   thumbnail_url: string;
   item_count: number;
   downloaded_count: number;
-}
-
-interface Channel {
-  id: number;
-  channel_id: string;
-  channel_name: string;
-  thumbnail_url: string;
-  subscribed: boolean;
 }
 
 interface ArtistResult {
@@ -92,17 +86,23 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [recentSearches, setRecentSearches] = useState<string[]>([]);
   const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
-  const popularSearches = useMemo(
-    () => t('search.popularSearches', { returnObjects: true }) as string[],
-    [t]
-  );
+  const popularSearches = useMemo(() => {
+    // With Suspense disabled, i18next can return the key while the locale loads.
+    const suggestions = t('search.popularSearches', { returnObjects: true });
+    return Array.isArray(suggestions) ? suggestions.filter((item): item is string => typeof item === 'string') : [];
+  }, [t]);
   
   const searchRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const activeSearch = useRef<AbortController | null>(null);
+  const debounce = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const pendingTerm = useRef('');
+  const audioPagePending = useRef(false);
+  const [loadingMoreAudio, setLoadingMoreAudio] = useState(false);
   
   // Search results
   const [audioResults, setAudioResults] = useState<Audio[]>([]);
+  useTrackEdits(update => setAudioResults(rows => rows.map(update)));
   const [playlistResults, setPlaylistResults] = useState<Playlist[]>([]);
   const [channelResults, setChannelResults] = useState<Channel[]>([]);
   const [artistResults, setArtistResults] = useState<ArtistResult[]>([]);
@@ -110,10 +110,15 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
   const [audioTotal, setAudioTotal] = useState(0);
   const [channelTotal, setChannelTotal] = useState(0);
   const [nextAudioPage, setNextAudioPage] = useState<number | null>(null);
+  const [nextChannelPage, setNextChannelPage] = useState<number | null>(null);
+  const [loadingMoreChannels, setLoadingMoreChannels] = useState(false);
   const [searchFailed, setSearchFailed] = useState(false);
   const searchedTerm = useRef('');
   
-  useEffect(() => () => activeSearch.current?.abort(), []);
+  useEffect(() => () => {
+    clearTimeout(debounce.current);
+    activeSearch.current?.abort();
+  }, []);
 
   // Load recent searches on component mount
   useEffect(() => {
@@ -235,31 +240,19 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
     setSelectedSuggestionIndex(-1);
   }, [suggestions]);
   
-  // Highlight matching text in suggestions
-  const highlightMatch = (text: string, query: string) => {
-    if (!query.trim()) return text;
-    
-    const lowerText = text.toLowerCase();
-    const lowerQuery = query.toLowerCase();
-    const index = lowerText.indexOf(lowerQuery);
-    
-    if (index === -1) return text;
-    
-    return (
-      <>
-        {text.slice(0, index)}
-        <Box component="span" sx={{ fontWeight: 700, color: 'primary.main' }}>
-          {text.slice(index, index + query.length)}
-        </Box>
-        {text.slice(index + query.length)}
-      </>
-    );
-  };
-  
-  // Debounce search
-  useEffect(() => {
+  const retireSearch = (term: string) => {
+    clearTimeout(debounce.current);
+    activeSearch.current?.abort();
+    activeSearch.current = null;
+    pendingTerm.current = '';
+    audioPagePending.current = false;
+    setLoadingMoreAudio(false);
+    setLoadingMoreChannels(false);
+    setLoading(false);
     setPickedArtist(null);
-    if (!query.trim()) {
+    setSearchFailed(false);
+    if (!term || term !== searchedTerm.current) {
+      searchedTerm.current = '';
       setArtistResults([]);
       setAudioResults([]);
       setPlaylistResults([]);
@@ -267,33 +260,33 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
       setAudioTotal(0);
       setChannelTotal(0);
       setNextAudioPage(null);
-      setSearchFailed(false);
-      return;
+      setNextChannelPage(null);
     }
+  };
 
-    const timer = setTimeout(() => {
-      performSearch();
-    }, 500);
-
-    return () => clearTimeout(timer);
-  }, [query]);
+  const editQuery = (value: string) => {
+    setQuery(value);
+    retireSearch(value.trim());
+    if (value.trim()) debounce.current = setTimeout(() => performSearch(value), 500);
+  };
 
   const performSearch = async (searchQuery: string = query) => {
-    if (!searchQuery.trim()) return;
+    const term = searchQuery.trim();
+    clearTimeout(debounce.current);
+    if (term && pendingTerm.current === term) return;
+    retireSearch(term);
+    if (!term) return;
+    pendingTerm.current = term;
 
     // Save to recent searches
     saveRecentSearch(searchQuery.trim());
     setShowSuggestions(false);
     
-    // A newer search replaces this one: aborting rejects its requests, so its results never arrive.
-    activeSearch.current?.abort();
     const search = new AbortController();
     activeSearch.current = search;
     const { signal } = search;
 
     setLoading(true);
-    setSearchFailed(false);
-    const term = searchQuery.trim();
     try {
       const [audio, playlists, channels, artists] = await Promise.all([
         audioAPI.list({ q: term, page: 1 }, { signal }),
@@ -302,6 +295,7 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
         artistAPI.search(term, { signal }),
       ]);
 
+      if (signal.aborted) return;
       searchedTerm.current = term;
       setAudioResults(audio.data.data);
       setAudioTotal(audio.data.count);
@@ -309,31 +303,78 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
       setPlaylistResults(playlists.data.data);
       setChannelResults(channels.data.data);
       setChannelTotal(channels.data.count);
+      setNextChannelPage(channels.data.next);
       setArtistResults(artists.data.data);
     } catch (err) {
       if (signal.aborted) return;
       console.error('Search failed:', err);
       setSearchFailed(true);
     } finally {
-      if (activeSearch.current === search) setLoading(false);
+      if (activeSearch.current === search) {
+        pendingTerm.current = '';
+        setLoading(false);
+      }
     }
   };
 
-  const loadMoreAudio = async () => {
-    if (nextAudioPage === null) return;
+  const trackDeleted = (track: Audio) => {
+    const term = query.trim();
+    if (!activeSearch.current || term !== searchedTerm.current) return;
+    // Offset pages shift after deletion. Retire the old cursor even if the refill fails.
+    setAudioResults(rows => rows.filter(row => row.id !== track.id));
+    setAudioTotal(count => Math.max(0, count - 1));
+    setNextAudioPage(null);
+    void performSearch(term);
+  };
 
-    const { signal } = activeSearch.current ?? new AbortController();
+  const loadMoreAudio = async () => {
+    if (!activeSearch.current || nextAudioPage === null || audioPagePending.current) return;
+    const { signal } = activeSearch.current;
+    audioPagePending.current = true;
+    setLoadingMoreAudio(true);
+    setSearchFailed(false);
     try {
       const response = await audioAPI.list({ q: searchedTerm.current, page: nextAudioPage }, { signal });
-      setAudioResults((shown) => [...shown, ...response.data.data]);
+      if (signal.aborted) return;
+      setAudioResults(shown => {
+        const unique = new Map(shown.map(row => [row.id, row]));
+        for (const row of response.data.data) unique.set(row.id, row);
+        return [...unique.values()];
+      });
+      setAudioTotal(response.data.count);
       setNextAudioPage(response.data.next);
     } catch (err) {
       if (signal.aborted) return;
       console.error('Loading more results failed:', err);
       setSearchFailed(true);
+    } finally {
+      if (!signal.aborted) {
+        audioPagePending.current = false;
+        setLoadingMoreAudio(false);
+      }
     }
   };
-  
+
+  const loadMoreChannels = async () => {
+    if (!activeSearch.current || nextChannelPage === null || loadingMoreChannels) return;
+
+    // The search these pages belong to: a newer one aborts it, and its answer is then dropped.
+    const { signal } = activeSearch.current;
+    setLoadingMoreChannels(true);
+    try {
+      const response = await channelAPI.list({ q: searchedTerm.current, page: nextChannelPage }, { signal });
+      if (signal.aborted) return;
+      setChannelResults((shown) => [...shown, ...response.data.data]);
+      setNextChannelPage(response.data.next);
+    } catch (err) {
+      if (signal.aborted) return;
+      console.error('Loading more channels failed:', err);
+      setSearchFailed(true);
+    } finally {
+      if (!signal.aborted) setLoadingMoreChannels(false);
+    }
+  };
+
   const handleSearchSubmit = (searchQuery: string) => {
     setQuery(searchQuery);
     performSearch(searchQuery);
@@ -416,7 +457,7 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
             inputRef={inputRef}
             fullWidth
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => editQuery(e.target.value)}
             onFocus={handleInputFocus}
             onKeyDown={handleKeyDown}
             placeholder={t('search.placeholder')}
@@ -430,12 +471,7 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
               endAdornment: query && (
                 <InputAdornment position="end">
                   <IconButton aria-label={t('common.clear')}
-                    onClick={() => {
-                      setQuery('');
-                      setAudioResults([]);
-                      setPlaylistResults([]);
-                      setChannelResults([]);
-                    }}
+                    onClick={() => editQuery('')}
                     size="small"
                   >
                     <ClearIcon />
@@ -559,7 +595,7 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
                             {suggestion.icon}
                           </ListItemAvatar>
                           <ListItemText 
-                            primary={highlightMatch(suggestion.text, query)}
+                            primary={<SearchHighlight text={suggestion.text} query={query} />}
                             secondary={suggestion.type === 'song' && suggestion.audio?.channel_name}
                             primaryTypographyProps={{
                               sx: { 
@@ -701,7 +737,7 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
                                   onTrackUpdate={(updatedTrack) => {
                                     setAudioResults(prev => prev.map(a => a.id === updatedTrack.id ? updatedTrack : a));
                                   }}
-                                  onTrackDeleted={(deletedTrack) => setAudioResults(prev => prev.filter(a => a.id !== deletedTrack.id))}
+                                  onTrackDeleted={trackDeleted}
                                 />
                               </Box>
                             }
@@ -781,9 +817,9 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
                       <List>
                         {channelResults.slice(0, 5).map((channel) => (
                           <ListItem key={channel.id} disablePadding>
-                            <ListItemButton onClick={() => navigate('/channels')}>
+                            <ListItemButton onClick={() => navigate(`/channels/${channel.channel_id}`)}>
                               <ListItemAvatar>
-                                <Avatar src={channel.thumbnail_url}>
+                                <Avatar src={channel.channel_thumbnail || undefined}>
                                   <YouTubeIcon />
                                 </Avatar>
                               </ListItemAvatar>
@@ -823,7 +859,7 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
                             onTrackUpdate={(updatedTrack) => {
                               setAudioResults(prev => prev.map(a => a.id === updatedTrack.id ? updatedTrack : a));
                             }}
-                            onTrackDeleted={(deletedTrack) => setAudioResults(prev => prev.filter(a => a.id !== deletedTrack.id))}
+                            onTrackDeleted={trackDeleted}
                           />
                         </Box>
                       }
@@ -856,7 +892,7 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
                   ))}
                   {nextAudioPage !== null && (
                     <Box sx={{ display: 'flex', justifyContent: 'center', py: 2 }}>
-                      <Button variant="outlined" onClick={loadMoreAudio}>{t('search.loadMore')}</Button>
+                      <Button variant="outlined" onClick={loadMoreAudio} disabled={loadingMoreAudio}>{t('search.loadMore')}</Button>
                     </Box>
                   )}
                 </List>
@@ -903,9 +939,9 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
                 <List>
                   {channelResults.map((channel) => (
                     <ListItem key={channel.id} disablePadding>
-                      <ListItemButton onClick={() => navigate('/channels')}>
+                      <ListItemButton onClick={() => navigate(`/channels/${channel.channel_id}`)}>
                         <ListItemAvatar>
-                          <Avatar src={channel.thumbnail_url} sx={{ width: 56, height: 56 }}>
+                          <Avatar src={channel.channel_thumbnail || undefined} sx={{ width: 56, height: 56 }}>
                             <YouTubeIcon />
                           </Avatar>
                         </ListItemAvatar>
@@ -920,6 +956,13 @@ export default function SearchPage({ setCurrentAudio }: SearchPageProps) {
                       </ListItemButton>
                     </ListItem>
                   ))}
+                  {nextChannelPage !== null && (
+                    <Box sx={{ display: 'flex', justifyContent: 'center', py: 2 }}>
+                      <Button variant="outlined" onClick={loadMoreChannels} disabled={loadingMoreChannels}>
+                        {t('search.loadMore')}
+                      </Button>
+                    </Box>
+                  )}
                 </List>
               )}
             </Box>

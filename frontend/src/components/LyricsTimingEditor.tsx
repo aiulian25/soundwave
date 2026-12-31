@@ -10,6 +10,7 @@ import TimerIcon from '@mui/icons-material/Timer';
 import UndoIcon from '@mui/icons-material/Undo';
 import { useTranslation } from 'react-i18next';
 import { audioAPI } from '../api/client';
+import { captureAccountRequest } from '../utils/accountRequests';
 import { offlineStorage } from '../utils/offlineStorage';
 import { replaceOfflineLyrics } from '../utils/offlineLibrary';
 import {
@@ -65,6 +66,7 @@ export default function LyricsTimingEditor({
   onSaved,
 }: LyricsTimingEditorProps) {
   const { t } = useTranslation();
+  const [account] = useState(captureAccountRequest);
   const savedLines = useMemo(() => timedLinesFromLrc(syncedLyrics), [syncedLyrics]);
   const originalLines = useMemo(() => timedLinesFromLrc(originalSyncedLyrics), [originalSyncedLyrics]);
 
@@ -77,6 +79,9 @@ export default function LyricsTimingEditor({
   const [conflict, setConflict] = useState<SavedLyrics | null>(null);
   const [saving, setSaving] = useState(false);
   const currentDraftId = useRef<string | null>(null);
+  // The newest action can fail before commit. Discard must wait for writes
+  // already started here, but never adopt an unseen version from another tab.
+  const observedDraft = useRef<Promise<string | null>>(Promise.resolve(null));
   const editorRef = useRef<HTMLDivElement>(null);
   const nextLineRef = useRef<HTMLDivElement>(null);
 
@@ -93,6 +98,7 @@ export default function LyricsTimingEditor({
     let cancelled = false;
     offlineStorage.getLyricsTimingDraft(youtubeId).then((draft) => {
       if (cancelled || currentDraftId.current || !draft || !sameWords(draft.lines, savedLines)) return;
+      observedDraft.current = Promise.resolve(draft.draft_id ?? null);
       setLines(draft.lines);
       setBaseRevision(draft.base_revision);
       setNotice('draftRestored');
@@ -119,9 +125,12 @@ export default function LyricsTimingEditor({
   const keepDraft = async (draftLines: TimedLine[], draftRevision: string) => {
     const id = beginChange();
     try {
-      await offlineStorage.saveLyricsTimingDraft({
+      const previous = observedDraft.current;
+      const write = offlineStorage.saveLyricsTimingDraft({
         youtube_id: youtubeId, draft_id: id, base_revision: draftRevision, lines: draftLines,
       });
+      observedDraft.current = write.then(() => id, () => previous);
+      await write;
       return { id, stored: true };
     } catch (error) {
       console.error('[LyricsTiming] Could not keep the draft:', error);
@@ -161,8 +170,10 @@ export default function LyricsTimingEditor({
     setUndoStack([]);
     setBaseRevision(startingRevision);
     setNextLineToStamp(0);
-    offlineStorage
-      .removeLyricsTimingDraft(youtubeId)
+    const observed = observedDraft.current;
+    observedDraft.current = Promise.resolve(null);
+    observed
+      .then(id => id ? offlineStorage.removeLyricsTimingDraft(youtubeId, id) : undefined)
       .catch((error) => console.error('[LyricsTiming] Could not remove the draft:', error));
   };
 
@@ -180,9 +191,10 @@ export default function LyricsTimingEditor({
   };
 
   const save = async () => {
+    if (!account?.isCurrent()) return;
     setSaving(true);
     const { id, stored } = await keepDraft(lines, baseRevision);
-    const isCurrent = () => currentDraftId.current === id;
+    const isCurrent = () => account.isCurrent() && currentDraftId.current === id;
     try {
       if (!isCurrent()) return;
       if (!navigator.onLine) {
@@ -192,18 +204,18 @@ export default function LyricsTimingEditor({
 
       // A copy cached before revisions existed has nothing to compare against.
       if (!baseRevision) {
-        const response = await audioAPI.getLyrics(youtubeId);
+        const response = await audioAPI.getLyrics(youtubeId, account.signal);
         if (isCurrent()) setConflict(response.data);
         return;
       }
       const response = await audioAPI.saveLyricsTiming(youtubeId, {
         synced_lyrics: lrcFromTimedLines(lines),
         base_revision: baseRevision,
-      });
-      if (currentDraftId.current === null) return;
+      }, account.signal);
+      if (!account.isCurrent() || currentDraftId.current === null) return;
       // Refresh playback, but leave newer edits open on their original base revision.
       try {
-        await replaceOfflineLyrics(youtubeId, response.data);
+        await replaceOfflineLyrics(youtubeId, response.data, account);
         if (isCurrent() && stored) await offlineStorage.removeLyricsTimingDraft(youtubeId, id);
       } catch (error) {
         console.error('[LyricsTiming] Could not update offline lyrics:', error);

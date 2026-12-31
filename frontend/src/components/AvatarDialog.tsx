@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -29,17 +29,16 @@ interface AvatarDialogProps {
 
 export default function AvatarDialog({ open, onClose, currentAvatar, onAvatarChange }: AvatarDialogProps) {
   const { t } = useTranslation();
-  const [, setSelectedPreset] = useState<number | null>(null);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
+  const upload = useRef<HTMLInputElement>(null);
   const presets = [1, 2, 3, 4, 5];
 
   const handlePresetSelect = async (preset: number) => {
     setError(null);
     setSuccess(null);
-    setSelectedPreset(preset);
 
     try {
       await ensureCsrfCookie();
@@ -83,7 +82,6 @@ export default function AvatarDialog({ open, onClose, currentAvatar, onAvatarCha
     setError(null);
     setSuccess(null);
     setUploading(true);
-    setSelectedPreset(null);
 
     const formData = new FormData();
     formData.append('avatar', file);
@@ -143,7 +141,6 @@ export default function AvatarDialog({ open, onClose, currentAvatar, onAvatarCha
       }
 
       setSuccess(t('avatarDialog.success.removed'));
-      setSelectedPreset(null);
       onAvatarChange(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : t('avatarDialog.errors.removeFailed'));
@@ -185,7 +182,16 @@ export default function AvatarDialog({ open, onClose, currentAvatar, onAvatarCha
           {presets.map((preset) => (
             <Grid item xs={4} sm={2.4} key={preset}>
               <Box
+                component="button"
+                type="button"
+                aria-label={t('avatarDialog.presetLabel', { number: preset })}
+                aria-pressed={Boolean(isCurrentPreset(preset))}
                 sx={{
+                  border: 0,
+                  p: 0,
+                  background: 'transparent',
+                  borderRadius: '50%',
+                  '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: 2 },
                   position: 'relative',
                   cursor: 'pointer',
                   '&:hover': {
@@ -241,20 +247,18 @@ export default function AvatarDialog({ open, onClose, currentAvatar, onAvatarCha
               <input
                 accept="image/jpeg,image/png,image/gif,image/webp"
                 style={{ display: 'none' }}
-                id="avatar-upload"
+                ref={upload}
                 type="file"
                 onChange={handleFileUpload}
               />
-              <label htmlFor="avatar-upload">
-                <Button
-                  variant="outlined"
-                  component="span"
-                  startIcon={<CloudUploadIcon />}
-                  sx={{ mb: 1 }}
-                >
-                  {t('avatarDialog.actions.uploadImage')}
-                </Button>
-              </label>
+              <Button
+                variant="outlined"
+                onClick={() => upload.current?.click()}
+                startIcon={<CloudUploadIcon />}
+                sx={{ mb: 1 }}
+              >
+                {t('avatarDialog.actions.uploadImage')}
+              </Button>
               <Typography variant="caption" display="block" color="text.secondary">
                 {t('avatarDialog.helpers.fileTypes')}
               </Typography>

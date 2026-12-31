@@ -6,7 +6,7 @@
  * - Create a new playlist and add the track
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -60,6 +60,9 @@ export default function AddToPlaylistDialog({
 }: AddToPlaylistDialogProps) {
   const { t } = useTranslation();
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [created, setCreated] = useState<Playlist | null>(null);
+  const generation = useRef(0);
   const [loading, setLoading] = useState(true);
   const [adding, setAdding] = useState<string | null>(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -72,92 +75,96 @@ export default function AddToPlaylistDialog({
   });
 
   const loadPlaylists = useCallback(async () => {
+    const current = generation.current;
     try {
       setLoading(true);
       const response = await playlistAPI.list();
+      if (current !== generation.current) return;
+      setLoadFailed(false);
       // Filter to only show custom playlists (not YouTube playlists)
       const customPlaylists = (response.data.data || []).filter(
         (p: Playlist) => p.playlist_type === 'custom'
       );
       setPlaylists(customPlaylists);
-    } catch (err) {
-      console.error('Failed to load playlists:', err);
+    } catch {
+      if (current === generation.current) setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (current === generation.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (open) {
+      setCreated(null);
+      setCreating(false);
+      setAdding(null);
       loadPlaylists();
       setShowCreateForm(false);
       setNewPlaylistName('');
     }
-  }, [open, loadPlaylists]);
+    const current = generation.current;
+    return () => { generation.current = current + 1; };
+  }, [open, track?.youtube_id, loadPlaylists]);
 
-  const handleAddToPlaylist = async (playlist: Playlist) => {
-    if (!track?.youtube_id) return;
-    
+  const handleAddToPlaylist = async (playlist: Playlist, justCreated = false) => {
+    const id = track?.youtube_id;
+    if (!id) return;
+    const current = generation.current;
+    const containsTrack = async () => {
+      const response = await playlistAPI.findContaining(id);
+      return response.data.data.some((row: Playlist) => row.playlist_id === playlist.playlist_id);
+    };
+    setAdding(playlist.playlist_id);
     try {
-      setAdding(playlist.playlist_id);
-      await playlistAPI.addItem(playlist.playlist_id, track.youtube_id);
-      setSnackbar({
-        open: true,
-        message: t('addToPlaylist.messages.addedTo', { playlist: playlist.title }),
-        severity: 'success',
-      });
-      if (onSuccess) {
-        onSuccess(playlist.title);
+      // A lost response can hide a committed membership. Check before retrying.
+      if (!created || !(await containsTrack())) {
+        if (current !== generation.current) return;
+        try {
+          await playlistAPI.addItem(playlist.playlist_id, id);
+        } catch (error) {
+          if (!(await containsTrack())) throw error;
+        }
       }
-      onClose();
-    } catch (err: any) {
-      const errorMsg = err.response?.data?.error || t('addToPlaylist.errors.addFailed');
-      setSnackbar({
-        open: true,
-        message: errorMsg,
-        severity: 'error',
-      });
+    } catch {
+      if (current === generation.current && !justCreated) {
+        setSnackbar({ open: true, message: t('addToPlaylist.errors.addFailed'), severity: 'error' });
+      }
+      return;
     } finally {
-      setAdding(null);
+      if (current === generation.current) setAdding(null);
     }
+    if (current !== generation.current) return;
+    setSnackbar({
+      open: true,
+      message: t(justCreated ? 'addToPlaylist.messages.createdAndAdded' : 'addToPlaylist.messages.addedTo',
+        { playlist: playlist.title }),
+      severity: 'success',
+    });
+    onSuccess?.(playlist.title);
+    onClose();
   };
 
   const handleCreatePlaylist = async () => {
-    if (!newPlaylistName.trim() || !track?.youtube_id) return;
-    
+    if (!newPlaylistName.trim() || !track?.youtube_id || creating || created) return;
+    const current = generation.current;
+    setCreating(true);
+    let playlist: Playlist;
     try {
-      setCreating(true);
-      // Create the playlist
-      const response = await playlistAPI.create({
-        name: newPlaylistName.trim(),
-        playlist_type: 'custom',
-      });
-      
-      const newPlaylist = response.data;
-      
-      // Add the track to the new playlist
-      await playlistAPI.addItem(newPlaylist.playlist_id, track.youtube_id);
-      
-      setSnackbar({
-        open: true,
-        message: t('addToPlaylist.messages.createdAndAdded', { playlist: newPlaylistName }),
-        severity: 'success',
-      });
-      
-      if (onSuccess) {
-        onSuccess(newPlaylistName);
+      const response = await playlistAPI.create({ name: newPlaylistName.trim(), playlist_type: 'custom' });
+      playlist = response.data;
+    } catch {
+      if (current === generation.current) {
+        setSnackbar({ open: true, message: t('addToPlaylist.errors.createFailed'), severity: 'error' });
+        setShowCreateForm(false);
+        await loadPlaylists();
       }
-      onClose();
-    } catch (err: any) {
-      const errorMsg = err.response?.data?.error || t('addToPlaylist.errors.createFailed');
-      setSnackbar({
-        open: true,
-        message: errorMsg,
-        severity: 'error',
-      });
+      return;
     } finally {
-      setCreating(false);
+      if (current === generation.current) setCreating(false);
     }
+    if (current !== generation.current) return;
+    setCreated(playlist);
+    await handleAddToPlaylist(playlist, true);
   };
 
   const handleClose = () => {
@@ -189,6 +196,18 @@ export default function AddToPlaylistDialog({
             <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}>
               <CircularProgress size={32} />
             </Box>
+          ) : loadFailed ? (
+            <Alert severity="error" action={<Button onClick={loadPlaylists}>{t('activity.retry')}</Button>}>
+              {t('playlists.errors.loadFailed')}
+            </Alert>
+          ) : created ? (
+            adding ? <CircularProgress size={24} /> : (
+              <Alert severity="warning" action={
+                <Button onClick={() => handleAddToPlaylist(created, true)}>{t('addToPlaylist.actions.retryAdd')}</Button>
+              }>
+                {t('addToPlaylist.errors.createdButNotAdded', { playlist: created.title })}
+              </Alert>
+            )
           ) : showCreateForm ? (
             <Box sx={{ py: 1 }}>
               <TextField

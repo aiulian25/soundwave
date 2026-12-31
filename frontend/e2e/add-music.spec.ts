@@ -1,5 +1,5 @@
-import { test, expect, Browser, Page } from '@playwright/test';
-import { login } from './helpers';
+import { signedInSuite, type OpenSignedInContext } from './signedInTest';
+import { expect, Page } from '@playwright/test';
 
 // One place adds anything: a track, a playlist or a channel. The requests that would start real
 // downloads are answered here, so the suite never fetches anything from YouTube. Sign-in is
@@ -28,18 +28,10 @@ async function answerAddRequests(page: Page, status = 201, responseBody: unknown
   return sent;
 }
 
-type SignedInState = Awaited<ReturnType<Awaited<ReturnType<Browser['newContext']>>['storageState']>>;
-let signedIn: SignedInState;
+const test = signedInSuite();
 
-test.beforeAll(async ({ browser }) => {
-  const context = await browser.newContext();
-  await login(await context.newPage());
-  signedIn = await context.storageState();
-  await context.close();
-});
-
-async function signedInPage(browser: Browser, path = '/'): Promise<Page> {
-  const context = await browser.newContext({ storageState: signedIn });
+async function signedInPage(signedInContext: OpenSignedInContext, path = '/'): Promise<Page> {
+  const context = await signedInContext();
   const page = await context.newPage();
   await page.addLocatorHandler(page.getByRole('dialog', { name: 'Continue Listening?' }), async (dialog) => {
     await dialog.getByRole('button', { name: 'Not Now' }).click();
@@ -53,8 +45,8 @@ async function openDialogWith(page: Page, text: string) {
   await page.getByTestId('add-music-link').fill(text);
 }
 
-test('a pasted video link is sent to the download queue', async ({ browser }) => {
-  const page = await signedInPage(browser);
+test('a pasted video link is sent to the download queue', async ({ signedInContext }) => {
+  const page = await signedInPage(signedInContext);
   const sent = await answerAddRequests(page);
 
   await openDialogWith(page, VIDEO_LINK);
@@ -66,8 +58,8 @@ test('a pasted video link is sent to the download queue', async ({ browser }) =>
   expect(sent).toEqual([{ path: '/api/download/', body: { urls: [VIDEO_LINK], auto_start: true } }]);
 });
 
-test('a running download is reported without promising a new start', async ({ browser }) => {
-  const page = await signedInPage(browser);
+test('a running download is reported without promising a new start', async ({ signedInContext }) => {
+  const page = await signedInPage(signedInContext);
   await answerAddRequests(page, 201, [{ status: 'downloading', auto_start: true }]);
 
   await openDialogWith(page, VIDEO_LINK);
@@ -75,8 +67,8 @@ test('a running download is reported without promising a new start', async ({ br
   await expect(page.getByTestId('add-music-outcome')).toContainText('already downloading');
 });
 
-test('a still parked link is not reported as queued', async ({ browser }) => {
-  const page = await signedInPage(browser);
+test('a still parked link is not reported as queued', async ({ signedInContext }) => {
+  const page = await signedInPage(signedInContext);
   await answerAddRequests(page, 201, [{ status: 'pending', auto_start: false }]);
 
   await openDialogWith(page, VIDEO_LINK);
@@ -86,8 +78,8 @@ test('a still parked link is not reported as queued', async ({ browser }) => {
   await expect(page.getByTestId('add-music-outcome')).toBeHidden();
 });
 
-test('a track that is already downloaded is reported as such', async ({ browser }) => {
-  const page = await signedInPage(browser);
+test('a track that is already downloaded is reported as such', async ({ signedInContext }) => {
+  const page = await signedInPage(signedInContext);
   await answerAddRequests(page, 201, [{ status: 'completed' }]);
 
   await openDialogWith(page, VIDEO_LINK);
@@ -96,8 +88,8 @@ test('a track that is already downloaded is reported as such', async ({ browser 
   await expect(page.getByTestId('add-music-outcome')).toContainText('already in your library');
 });
 
-test('playlist and channel links subscribe instead of downloading', async ({ browser }) => {
-  const page = await signedInPage(browser);
+test('playlist and channel links subscribe instead of downloading', async ({ signedInContext }) => {
+  const page = await signedInPage(signedInContext);
   const sent = await answerAddRequests(page, 201, {});
 
   for (const link of [PLAYLIST_LINK, CHANNEL_LINK]) {
@@ -113,20 +105,20 @@ test('playlist and channel links subscribe instead of downloading', async ({ bro
   ]);
 });
 
-test('a video opened inside a playlist offers the track or the whole playlist', async ({ browser }) => {
-  const page = await signedInPage(browser);
+test('a video opened inside a playlist offers the track or the whole playlist', async ({ signedInContext }) => {
+  const page = await signedInPage(signedInContext);
   const sent = await answerAddRequests(page, 201, {});
 
   await openDialogWith(page, VIDEO_IN_PLAYLIST_LINK);
   await expect(page.getByTestId('add-music-submit')).toHaveText('Download');
   await page.getByTestId('add-music-subscribe-playlist').click();
 
-  await expect(page.getByTestId('add-music-outcome')).toContainText('Subscribed.');
+  await expect(page.getByTestId('add-music-outcome')).toContainText('Subscription requested');
   expect(sent).toEqual([{ path: '/api/playlist/', body: { url: PLAYLIST_LINK } }]);
 });
 
-test('words that are not a link cannot be sent', async ({ browser }) => {
-  const page = await signedInPage(browser);
+test('words that are not a link cannot be sent', async ({ signedInContext }) => {
+  const page = await signedInPage(signedInContext);
   const sent = await answerAddRequests(page);
 
   await openDialogWith(page, 'my favourite song');
@@ -137,8 +129,8 @@ test('words that are not a link cannot be sent', async ({ browser }) => {
   expect(sent).toEqual([]);
 });
 
-test('a refused link keeps the dialog open and says why', async ({ browser }) => {
-  const page = await signedInPage(browser);
+test('a refused link keeps the dialog open and says why', async ({ signedInContext }) => {
+  const page = await signedInPage(signedInContext);
   await answerAddRequests(page, 400, { urls: { 0: ['Enter a valid URL.'] } });
   await openDialogWith(page, VIDEO_LINK);
   await page.getByTestId('add-music-submit').click();
@@ -151,17 +143,17 @@ test('a refused link keeps the dialog open and says why', async ({ browser }) =>
   await expect(page.getByRole('alert')).toContainText(QUOTA_MESSAGE);
 });
 
-test('a link shared from another app opens the dialog with it filled in', async ({ browser }) => {
+test('a link shared from another app opens the dialog with it filled in', async ({ signedInContext }) => {
   const sharedText = encodeURIComponent(`Listen to this ${VIDEO_LINK}`);
 
-  const page = await signedInPage(browser, `/share?title=${encodeURIComponent('A Song')}&text=${sharedText}`);
+  const page = await signedInPage(signedInContext, `/share?title=${encodeURIComponent('A Song')}&text=${sharedText}`);
 
   await expect(page.getByTestId('add-music-link')).toHaveValue(VIDEO_LINK);
   await expect(page).toHaveURL(/\/$/);
 });
 
-test('an empty library says how to add the first track', async ({ browser }) => {
-  const context = await browser.newContext({ storageState: signedIn });
+test('an empty library says how to add the first track', async ({ signedInContext }) => {
+  const context = await signedInContext();
   try {
     const listUrl = '**/api/audio/list/**';
     const emptyLibrary = { data: [], next: null };

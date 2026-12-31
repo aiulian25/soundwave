@@ -9,16 +9,16 @@ interface AchievementNotificationContextType {
 const AchievementNotificationContext = createContext<AchievementNotificationContextType | undefined>(undefined);
 
 export function AchievementNotificationProvider({ children }: { children: ReactNode }) {
-  const [pendingAchievements, setPendingAchievements] = useState<Achievement[]>([]);
+  const [pendingAchievements, setPendingAchievements] = useState<Achievement[][]>([]);
 
   const showAchievements = useCallback((achievements: Achievement[]) => {
     if (achievements.length > 0) {
-      setPendingAchievements(achievements);
+      setPendingAchievements(queue => [...queue, achievements]);
     }
   }, []);
 
   const handleClose = useCallback(() => {
-    setPendingAchievements([]);
+    setPendingAchievements(queue => queue.slice(1));
   }, []);
 
   return (
@@ -26,7 +26,8 @@ export function AchievementNotificationProvider({ children }: { children: ReactN
       {children}
       {pendingAchievements.length > 0 && (
         <AchievementNotification
-          achievements={pendingAchievements}
+          key={pendingAchievements[0][0].id}
+          achievements={pendingAchievements[0]}
           onClose={handleClose}
         />
       )}

@@ -1,10 +1,13 @@
 // @vitest-environment node
+import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { loadConfigFromFile } from 'vite';
-import { describe, expect, it, vi } from 'vitest';
+import { build, loadConfigFromFile } from 'vite';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import packageJson from '../package.json';
 
 const repositoryFile = (path: string) => readFileSync(resolve(__dirname, '../..', path), 'utf8');
@@ -12,9 +15,9 @@ const repositoryFile = (path: string) => readFileSync(resolve(__dirname, '../..'
 const NODE_VERSION = repositoryFile('frontend/.node-version').trim();
 const WORKFLOWS_BUILDING_THE_FRONTEND = ['docker-publish', 'e2e', 'security-scan'];
 
-function majorMinorPatch(version: string): number[] {
-  return version.split('.').map(Number);
-}
+const { satisfies } = createRequire(import.meta.url)('semver') as {
+  satisfies: (version: string, range: string) => boolean;
+};
 
 describe('one Node version everywhere', () => {
   it('the image builds with the pinned version', () => {
@@ -27,12 +30,26 @@ describe('one Node version everywhere', () => {
     expect(source).not.toMatch(/node-version:/);
   });
 
-  it('the pinned version satisfies the declared minimum', () => {
-    const minimum = majorMinorPatch(packageJson.engines.node.replace('>=', ''));
-    const pinned = majorMinorPatch(NODE_VERSION);
-    const firstDifference = pinned.findIndex((part, index) => part !== minimum[index]);
-    const meetsMinimum = firstDifference === -1 || pinned[firstDifference] > minimum[firstDifference];
-    expect(meetsMinimum).toBe(true);
+  const lock = JSON.parse(repositoryFile('frontend/package-lock.json')).packages as Record<
+    string, { optional?: boolean; engines?: { node?: string } }
+  >;
+  it('keeps strict installation and the published range in sync', () => {
+    expect(repositoryFile('frontend/.npmrc')).toMatch(/^engine-strict=true$/m);
+    expect(lock[''].engines?.node).toBe(packageJson.engines.node);
+    for (const guide of ['README.md', 'frontend/README.md']) {
+      expect(repositoryFile(guide)).toContain(packageJson.engines.node);
+    }
+  });
+
+  it.each([
+    ['22.12.0', false], ['22.13.0', true], [NODE_VERSION, true], ['23.0.0', false],
+    ['24.0.0', true], ['25.0.0', false], ['26.0.0', true],
+  ] as const)('compares Node %s with mandatory dependency engines', (version, supported) => {
+    const incompatible = Object.entries(lock)
+      .filter(([path, pkg]) => path && !pkg.optional && pkg.engines?.node && !satisfies(version, pkg.engines.node))
+      .map(([path]) => path);
+    expect(incompatible.length === 0, incompatible.join(', ')).toBe(supported);
+    expect(satisfies(version, packageJson.engines.node)).toBe(supported);
   });
 });
 
@@ -99,6 +116,70 @@ describe('release gate', () => {
   });
 });
 
+describe('manual setup', () => {
+  // Run the actual Quick Start block in a directory with no checkout or live settings.
+  let root: string;
+  let file: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'soundwave manual-'));
+    file = join(root, '.env');
+    return () => rmSync(root, { recursive: true, force: true });
+  });
+
+  const provision = (mask = '000') => {
+    const step = repositoryFile('README.md').split('### Step 3:')[1].split('### Step 4:')[0];
+    const recipe = step.match(/```bash\n([\s\S]*?)\n```/)![1];
+    return spawnSync('bash', ['-exc', `umask ${mask}\n${recipe}`], {
+      cwd: root, env: { HOME: root, PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 5000,
+    });
+  };
+
+  it.each(['000', '022'])('creates private credentials silently under umask %s with shell tracing', mask => {
+    const result = provision(mask);
+    expect(result.status).toBe(0);
+    const lines = readFileSync(file, 'utf8').split('\n');
+    const values = new Set<string>();
+    for (const key of ['SW_PASSWORD', 'DJANGO_SECRET_KEY', 'POSTGRES_PASSWORD', 'REDIS_PASSWORD']) {
+      const entries = lines.filter(line => line.startsWith(key + '='));
+      expect(entries.length).toBe(1);
+      const value = entries[0].slice(key.length + 1);
+      expect(value.length).toBeGreaterThanOrEqual(20);
+      expect((result.stdout + result.stderr).includes(value)).toBe(false);
+      values.add(value);
+    }
+    expect(values.size).toBe(4);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it('corrects permissions without replacing an existing configuration', () => {
+    const original = '# custom settings\r\nSW_PASSWORD=fixture-kept\r\nEXTRA=a=b';
+    writeFileSync(file, original);
+    chmodSync(file, 0o644);
+    const result = provision();
+    expect(result.status).toBe(0);
+    expect(readFileSync(file, 'utf8') === original).toBe(true);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect((result.stdout + result.stderr).includes('fixture-kept')).toBe(false);
+  });
+
+  it.each(['symlink', 'hard link', 'directory'])('refuses a %s at .env', kind => {
+    const other = join(root, 'other');
+    writeFileSync(other, 'keep');
+    const mode = statSync(other).mode;
+    if (kind === 'symlink') symlinkSync(other, file);
+    else if (kind === 'hard link') linkSync(other, file);
+    else mkdirSync(file);
+    expect(provision().status).toBeGreaterThan(0);
+    expect(readFileSync(other, 'utf8') === 'keep').toBe(true);
+    expect(statSync(other).mode).toBe(mode);
+  });
+
+  it('keeps credential display commands out of the first login instructions', () => {
+    const access = repositoryFile('README.md').split('### Step 5:')[1].split('\n## ')[0];
+    expect(access).not.toMatch(/^\s*(?:grep|cat|echo|printenv)\b.*(?:\.env|SW_PASSWORD)/m);
+  });
+});
+
 describe('operator documentation and configuration', () => {
   const productionCompose = repositoryFile('docker-compose.prod.yml');
 
@@ -108,6 +189,32 @@ describe('operator documentation and configuration', () => {
       expect(productionCompose).toContain(`- ${variable}=`);
     },
   );
+
+  it.each([
+    ['docker-compose.yml', 'MAX_DOWNLOAD_DURATION_SECONDS', '86400'],
+    ['docker-compose.yml', 'MAX_UNFINISHED_DOWNLOADS_PER_USER', '10000'],
+    ['docker-compose.yml', 'EXPORT_SCRATCH_DIR', '/app/cache/export-scratch'],
+    ['docker-compose.yml', 'EXPORT_MAX_SYNC', '2'],
+    ['docker-compose.yml', 'LASTFM_API_KEY', ''],
+    ['docker-compose.yml', 'LASTFM_API_SECRET', ''],
+    ['docker-compose.yml', 'FANART_API_KEY', ''],
+    ['docker-compose.prod.yml', 'MAX_DOWNLOAD_DURATION_SECONDS', '86400'],
+    ['docker-compose.prod.yml', 'MAX_UNFINISHED_DOWNLOADS_PER_USER', '10000'],
+    ['docker-compose.prod.yml', 'EXPORT_SCRATCH_DIR', '/app/cache/export-scratch'],
+    ['docker-compose.prod.yml', 'EXPORT_MAX_SYNC', '2'],
+    ['docker-compose.prod.yml', 'LASTFM_API_KEY', ''],
+    ['docker-compose.prod.yml', 'LASTFM_API_SECRET', ''],
+    ['docker-compose.prod.yml', 'FANART_API_KEY', ''],
+  ])('%s passes %s through, defaulting to what the application uses', (composeFile, variable, fallback) => {
+    expect(repositoryFile(composeFile)).toContain(`- ${variable}=\${${variable}:-${fallback}}`);
+  });
+
+  it('the example environment switches no optional integration on', () => {
+    const example = repositoryFile('.env.example');
+    for (const key of ['LASTFM_API_KEY', 'LASTFM_API_SECRET', 'FANART_API_KEY']) {
+      expect(example, key).toMatch(new RegExp(`^${key}=$`, 'm'));
+    }
+  });
 
   it('does not advertise updates that do not exist', () => {
     expect(repositoryFile('README.md')).not.toContain('SW_AUTO_UPDATE_YTDLP');
@@ -120,6 +227,111 @@ describe('operator documentation and configuration', () => {
     expect(makefile).not.toContain('backend/manage.py');
     expect(makefile).not.toContain('down -v');
     expect(makefile).not.toContain('rm -rf');
+  });
+
+  it('no operator script uses the retired Compose command or hands out a default login', () => {
+    const scriptsIn = (directory: string) =>
+      readdirSync(resolve(__dirname, '../..', directory))
+        .filter((name) => name.endsWith('.sh'))
+        .map((name) => join(directory, name));
+    const scripts = [...scriptsIn('.'), ...scriptsIn('scripts')];
+
+    expect(scripts).toContain('setup.sh');
+    for (const script of scripts) {
+      const body = repositoryFile(script);
+      expect(body, script).not.toMatch(/docker-compose (down|up|build|restart)/);
+      expect(body, script).not.toMatch(/default login/i);
+    }
+  });
+
+  it('the README states the achievement catalog as the server defines it', () => {
+    const catalog = repositoryFile('backend/stats/models.py').split('def get_achievement_details')[1];
+    const thresholdsOf = (group: string) =>
+      [...catalog.matchAll(new RegExp(`'${group}_\\d+': \\{[^}]*'threshold': (\\d+)`, 'g'))].map((entry) => Number(entry[1]));
+    const total = [...catalog.matchAll(/^ {12}'\w+': \{'name'/gm)].length;
+    const trackThresholds = thresholdsOf('tracks');
+    const grouped = (value: number) => value.toLocaleString('en-US');
+    const readme = repositoryFile('README.md');
+
+    expect(total).toBeGreaterThan(30);
+    expect(readme).toContain(`${total} unlockable achievements`);
+    expect(readme).toContain(`View all ${total} achievements`);
+    expect(readme).toContain(
+      `(${grouped(Math.min(...trackThresholds))} tracks to ${grouped(Math.max(...trackThresholds))} tracks)`,
+    );
+  });
+
+  it('the README sends a reader to where downloads and their errors really are', () => {
+    const readme = repositoryFile('README.md');
+    const searchLimit = repositoryFile('backend/playlist/views.py').match(/PLAYLIST_SEARCH_LIMIT = (\d+)/)![1];
+
+    expect(readme).not.toContain('logs in the admin panel');
+    expect(readme).toContain('Open **Activity**');
+    expect(readme).toContain('(#health-logs-and-stopping)');
+    expect(readme).toContain('## Health, Logs and Stopping');
+    expect(readme).toContain(`a playlist search shows the first ${searchLimit} matches`);
+  });
+
+  it('the subproject guides describe only what is supported and send installers to the main README', () => {
+    const multiTenant = repositoryFile('backend/user/README_MULTI_TENANT.md');
+    const artwork = repositoryFile('backend/audio/README_ARTWORK.md');
+    const frontend = repositoryFile('frontend/README.md');
+    const startup = repositoryFile('docker_assets/run.sh');
+
+    expect(multiTenant).not.toContain('POST   /api/user/admin/youtube-accounts/');
+    expect(multiTenant).not.toContain('cookies_file');
+    expect(multiTenant).not.toContain('makemigrations user channel');
+    expect(artwork).not.toContain('makemigrations audio');
+    expect(frontend).not.toContain('coming soon');
+    expect(startup).toContain('manage.py migrate');
+    for (const guide of [multiTenant, artwork]) expect(guide).toContain('](../../README.md)');
+    expect(frontend).toContain('](../README.md#prerequisites)');
+    expect(repositoryFile('README.md')).toContain('## Prerequisites');
+  });
+
+  it('the README tells the device library and the server upload API apart, as the code has them', () => {
+    const readme = repositoryFile('README.md');
+    const uploads = repositoryFile('backend/audio/models_local.py');
+    const routes = repositoryFile('backend/audio/urls_local.py');
+    const uploadRules = repositoryFile('backend/audio/serializers_local.py');
+    const instanceBackup = repositoryFile('scripts/backup-instance.sh');
+
+    expect(readme).toContain('### Files you add yourself');
+    for (const folder of ['local_audio/', 'local_audio_covers/', 'local_playlist_covers/']) {
+      expect(uploads).toContain(`upload_to='${folder}`);
+      expect(readme).toContain(`\`${folder}\``);
+    }
+    for (const route of ['local-audio', 'local-playlists']) {
+      expect(routes).toContain(`r'${route}'`);
+      expect(readme).toContain(`/api/audio/${route}/`);
+    }
+    expect(uploadRules).toContain('max_size = 500 * 1024 * 1024');
+    expect(readme).toContain('500 MB per file');
+    expect(instanceBackup).toContain('-cf - audio data');
+    expect(repositoryFile('frontend/src/pages/LocalFilesPageNew.tsx')).not.toContain('local-audio');
+  });
+
+  it('the README says celebrations are live only, and the app really leaves the seen flag alone', () => {
+    const readme = repositoryFile('README.md');
+    const usesOf = (name: string) =>
+      (readdirSync(resolve(__dirname), { recursive: true }) as string[])
+        .filter((file) => /\.tsx?$/.test(file) && !file.endsWith('.test.ts') && file !== 'api/client.ts')
+        .filter((file) => readFileSync(resolve(__dirname, file), 'utf8').includes(name));
+
+    expect(readme).toContain('The celebration is live only.');
+    expect(readme).toContain('/api/stats/achievements/?unseen=true');
+    expect(usesOf('markAchievementsSeen')).toEqual([]);
+    expect(usesOf('unseen: true')).toEqual([]);
+  });
+
+  it('the scheduler starts from the schedule in code, as the README says', () => {
+    const startup = repositoryFile('docker_assets/run.sh');
+    const beatCommand = startup.slice(startup.indexOf('celery -A config beat'), startup.indexOf('BEAT_PID=$!'));
+
+    expect(beatCommand).toContain('--schedule=/tmp/celerybeat-schedule');
+    expect(beatCommand).not.toMatch(/--scheduler|-S |DatabaseScheduler/);
+    expect(repositoryFile('backend/config/celery.py')).toContain('app.conf.beat_schedule = {');
+    expect(repositoryFile('README.md')).toContain('Scheduled jobs are defined in code (`backend/config/celery.py`)');
   });
 
   it('the recovery runbook is linked from the README', () => {
@@ -163,6 +375,44 @@ PY`], { cwd: root, env, encoding: 'utf8' });
       expect(first.length).toBeGreaterThanOrEqual(32);
       expect(start().status).toBe(0);
       expect(readFileSync(key, 'utf8') === first).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('bundles the server translation key through upgrades and rollback, with standalone support', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'soundwave-version-'));
+    try {
+      const frontend = join(root, 'frontend');
+      mkdirSync(frontend);
+      symlinkSync(resolve(__dirname, '../node_modules'), join(frontend, 'node_modules'), 'dir');
+      for (const file of ['vite.config.ts', 'package.json', 'src/i18n.ts', 'src/version.ts',
+        'public/locales/en/translation.json', 'public/locales/ro/translation.json']) {
+        mkdirSync(resolve(frontend, file, '..'), { recursive: true });
+        writeFileSync(join(frontend, file), repositoryFile('frontend/' + file));
+      }
+      const bundle = async () => {
+        const loaded = await loadConfigFromFile({ command: 'build', mode: 'production' }, join(frontend, 'vite.config.ts'));
+        const result = await build({
+          configFile: false, root: frontend, define: loaded!.config.define, logLevel: 'silent',
+          build: { write: false, minify: false, lib: { entry: join(frontend, 'src/i18n.ts'), formats: ['cjs'] },
+            rollupOptions: { external: ['i18next', 'i18next-http-backend', 'i18next-browser-languagedetector', 'react-i18next'] } },
+        });
+        const output = Array.isArray(result) ? result[0] : result;
+        if (!('output' in output)) throw new Error('Expected a single build');
+        const init = vi.fn();
+        const i18n = { on: vi.fn(), use() { return this; }, init };
+        new Function('require', 'module', 'exports', output.output[0].code)(() => i18n, {}, {});
+        return init.mock.calls[0][0].backend.loadPath;
+      };
+      const standalone = await bundle();
+      writeFileSync(join(frontend, 'public/locales/ro/translation.json'), '{}');
+      expect(await bundle()).not.toBe(standalone);
+      mkdirSync(join(root, 'backend/config'), { recursive: true });
+      for (const version of ['2.1.0', '2.1.1', '2.1.0']) {
+        writeFileSync(join(root, 'backend/config/version.py'), `APP_VERSION = "${version}"`);
+        expect(await bundle()).toBe('/locales/{{lng}}/translation.json?v=' + version);
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -306,6 +556,92 @@ describe('settings page', () => {
   });
 });
 
+describe('what ships to an installation', () => {
+  const trackedUnder = (folder: string) =>
+    spawnSync('git', ['ls-files', folder], { cwd: resolve(__dirname, '../..'), encoding: 'utf8' })
+      .stdout.split('\n')
+      .filter((file) => file && existsSync(resolve(__dirname, '../..', file)));
+
+  it('has no second copy of the static files beside the built frontend', () => {
+    expect(trackedUnder('backend/static')).toEqual([]);
+    expect(repositoryFile('backend/config/settings.py')).not.toMatch(/BASE_DIR \/ 'static'/);
+    expect(repositoryFile('.dockerignore')).toMatch(/^backend\/static$/m);
+  });
+
+  it('keeps design files out of the public folder and the files the app serves in it', () => {
+    const publicFiles = readdirSync(resolve(__dirname, '../public'), { recursive: true }) as string[];
+    const designOnly = ['icon-preview.html', 'img/GENERATE_ICONS.md', 'img/logo-app.svg', 'img/logo.svg', 'img/logo-temp.png', 'img/logo-new.png'];
+    const served = ['service-worker.js', 'offline.html', 'manifest.json', 'favicon.ico', 'img/logo.png', 'img/favicon.ico', 'img/icons/icon-192x192.png', 'img/icons/apple-touch-icon.png', 'avatars/preset_1.svg'];
+
+    for (const file of designOnly) expect(publicFiles).not.toContain(file);
+    for (const file of served) expect(publicFiles).toContain(file);
+    expect(readdirSync(resolve(__dirname, '../design')).sort()).toEqual(
+      designOnly.map((file) => file.split('/').pop()).sort(),
+    );
+  });
+
+  it('generates the complete icon set from the logo alone', () => {
+    const root = mkdtempSync(join(tmpdir(), 'soundwave-icons-'));
+    try {
+      const output = join(root, 'frontend/public');
+      mkdirSync(join(output, 'img'), { recursive: true });
+      mkdirSync(join(root, 'scripts'));
+      writeFileSync(join(output, 'img/logo.png'), readFileSync(resolve(__dirname, '../public/img/logo.png')));
+      for (const script of ['update-logo.sh', 'generate-pwa-icons.sh']) {
+        writeFileSync(join(root, 'scripts', script), repositoryFile('scripts/' + script));
+      }
+      const run = spawnSync('bash', ['scripts/generate-pwa-icons.sh'], { cwd: root, encoding: 'utf8' });
+      expect(run.status, run.stderr).toBe(0);
+      const { icons } = JSON.parse(repositoryFile('frontend/public/manifest.json'));
+      const preview = repositoryFile('frontend/design/icon-preview.html');
+      for (const { src, sizes } of icons) {
+        expect(preview).toContain('../public' + src);
+        const png = readFileSync(join(output, src));
+        expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+        expect(`${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`).toBe(sizes);
+      }
+      for (const [, path] of repositoryFile('frontend/index.html').matchAll(/(?:href|content)="(\/img\/[^"]+)"/g)) {
+        expect(existsSync(join(output, path)), path).toBe(true);
+      }
+      const ico = readFileSync(join(output, 'img/favicon.ico'));
+      expect(ico.readUInt16LE(2)).toBe(1);
+      expect([6, 22, 38].map(offset => [ico[offset], ico[offset + 1]])).toEqual([[16, 16], [32, 32], [48, 48]]);
+      expect(readFileSync(join(output, 'favicon.ico')).equals(ico)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('every image the manifest and the page name is in the public folder', () => {
+    const named = [
+      ...JSON.stringify(JSON.parse(repositoryFile('frontend/public/manifest.json'))).matchAll(/"(\/(?:img|avatars)\/[^"]+)"/g),
+      ...repositoryFile('frontend/index.html').matchAll(/(?:href|src)="(\/(?:img|avatars)\/[^"]+)"/g),
+    ]
+      .map((match) => match[1].split('?')[0]);
+
+    expect(named.length).toBeGreaterThan(5);
+    for (const path of named) expect(() => statSync(resolve(__dirname, '../public', `.${path}`))).not.toThrow();
+  });
+});
+
+describe('retired modules', () => {
+  it('the unused splash component and the earlier preload hook stay gone, and the live prefetch stays', () => {
+    const sources = readdirSync(resolve(__dirname), { recursive: true }) as string[];
+    const mentioning = (name: string) =>
+      sources
+        .filter((file) => /\.(tsx?|css)$/.test(file) && file !== 'toolchain.test.ts')
+        .filter((file) => readFileSync(resolve(__dirname, file), 'utf8').includes(name));
+
+    expect(sources).not.toContain('components/SplashScreen.tsx');
+    expect(sources).not.toContain('hooks/useAudioPreload.ts');
+    for (const name of ['SplashScreen', 'useAudioPreload', 'splash-screen', 'splash-logo']) {
+      expect(mentioning(name)).toEqual([]);
+    }
+    expect(sources).toContain('hooks/useIntelligentPrefetch.ts');
+    expect(mentioning('useIntelligentPrefetch')).toContain('App.tsx');
+  });
+});
+
 describe('questions and notices', () => {
   const sourceFiles = (readdirSync(resolve(__dirname), { recursive: true }) as string[])
     .filter((file) => /\.tsx?$/.test(file) && !file.includes('.test.'));
@@ -424,3 +760,51 @@ describe('maintainability', () => {
   });
 });
 
+
+describe('yt-dlp update notice and publication policy', () => {
+  const updater = repositoryFile('.github/workflows/yt-dlp-update.yml');
+  const security = repositoryFile('.github/workflows/security-scan.yml');
+  const publish = repositoryFile('.github/workflows/docker-publish.yml');
+  const filesystem = security.split('- name: Trivy filesystem gate')[1].split('  image-scan:')[0];
+  const digest = publish.split('- name: Scan the pushed digest')[1].split('- name: Tag the scanned digest')[0];
+
+  it('emits the advisory and publication limits in the actual PR body', () => {
+    const command = updater.slice(updater.indexOf('gh pr create --base'), updater.indexOf('gh pr merge'));
+    const notice = spawnSync('/bin/bash', ['-eu', '-c', [
+      'gh() { while [[ $1 != --body ]]; do shift; done; printf "%s" "$2"; }',
+      'current=1 latest=2 branch=fixture', command,
+    ].join('\n')], { encoding: 'utf8', env: { PATH: '/dev/null' } });
+    expect(notice.status).toBe(0);
+    expect(notice.stdout).toContain('From 1 to 2');
+    expect(notice.stdout).toContain('advisory');
+    expect(notice.stdout).toContain('before tagging');
+    expect(notice.stdout).toContain('fixable HIGH or CRITICAL');
+    expect(notice.stdout).toContain('real YouTube download');
+    expect(notice.stdout).toContain('required checks');
+    expect(notice.stdout).not.toContain('no known CVEs');
+  });
+
+  it.each(['pull_request', 'main', 'version tag'])('models clean and synthetic findings for %s', event => {
+    const pr = event === 'pull_request';
+    expect(publish).toContain("tags: [ 'v*.*.*' ]");
+    expect(publish).toContain('branches: [ main, master ]');
+    expect(security.split('permissions:')[0]).not.toContain('tags:');
+    expect(security.split('  image-scan:')[1]).toContain("if: github.event_name != 'pull_request'");
+    expect(digest).toContain("if: github.event_name != 'pull_request'");
+    expect(digest).toContain('steps.build-and-push.outputs.digest');
+    expect(digest).toContain("exit-code: '1'");
+    const codes = filesystem.match(/github.event_name == 'pull_request' && '(\d)' \|\| '(\d)'/);
+    expect(codes).toBeTruthy();
+    for (const [severity, fixed, blocks] of [
+      ['', false, false], ['MEDIUM', true, false], ['HIGH', true, true],
+      ['CRITICAL', true, true], ['HIGH', false, false],
+    ] as const) {
+      const matches = (step: string) => step.match(/severity: (\S+)/)?.[1].split(',').includes(severity)
+        && (fixed || !step.includes('ignore-unfixed: true'));
+      if (event !== 'version tag') {
+        expect(matches(filesystem) && codes![pr ? 1 : 2] === '1').toBe(!pr && blocks);
+      }
+      expect(!pr && matches(digest)).toBe(!pr && blocks);
+    }
+  });
+});

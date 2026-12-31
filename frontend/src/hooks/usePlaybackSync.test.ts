@@ -1,6 +1,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DATA_OWNER_KEY, retireAccountRequests } from '../utils/accountRequests';
 
 const api = vi.hoisted(() => ({ syncPlayback: vi.fn(), getQueue: vi.fn(), getSession: vi.fn() }));
 vi.mock('../api/client', () => ({ playbackSyncAPI: api, getCsrfToken: () => 'csrf-token' }));
@@ -10,6 +11,7 @@ import {
   keepaliveReportBody,
   loadResumedQueue,
   queueToSync,
+  usePlaybackResume,
   usePlaybackSyncWriter,
   useRemotePlayback,
   type PlaybackSession,
@@ -76,6 +78,14 @@ describe('writing playback state', () => {
     advance(1);
     expect(api.syncPlayback).toHaveBeenCalledOnce();
     expect(api.syncPlayback.mock.calls[0][0]).toMatchObject({ youtube_id: 'track-one', position: 55, is_playing: true });
+  });
+
+  it('preserves the selected duplicate after omitting a local-only queue entry', () => {
+    render({ queue: [TRACK, { ...TRACK, youtube_id: '' }, TRACK], queueIndex: 2 });
+    advance(DELAY_MS);
+    expect(api.syncPlayback.mock.calls[0][0]).toMatchObject({
+      queue_youtube_ids: ['track-one', 'track-one'], queue_index: 1,
+    });
   });
 
   it('closing the tab reports the stop at once, keeping the queue', () => {
@@ -293,6 +303,89 @@ describe('resuming the queue', () => {
   it('falls back to the current track if the request fails', async () => {
     api.getQueue.mockRejectedValue(new Error('network down'));
     expect(await loadResumedQueue(TRACK)).toEqual({ tracks: [TRACK], index: 0, missing: 0 });
+  });
+});
+
+describe('the login that owns a resume offer', () => {
+  let root: Root;
+  let resume: ReturnType<typeof usePlaybackResume>;
+  let remote: PlaybackSession | null;
+  const response = (title: string, live = false) => ({
+    data: { has_session: true, session: {
+      audio_details: { title }, is_live: live, device_id: 'elsewhere', device_name: title + ' device',
+    } },
+  });
+  function Probe({ owner, enabled }: { owner: string | null; enabled: boolean }) {
+    resume = usePlaybackResume(owner, enabled);
+    remote = useRemotePlayback(!!resume.account, resume.account);
+    return null;
+  }
+  const render = (owner: string | null, enabled = true) =>
+    act(async () => root.render(createElement(Probe, { owner, enabled })));
+
+  beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    localStorage.setItem(DATA_OWNER_KEY, '1');
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    api.getSession.mockReset();
+    root = createRoot(document.createElement('div'));
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    localStorage.removeItem(DATA_OWNER_KEY);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps a new offer when the old login returns late, even for the same account ID', async () => {
+    let release!: () => void;
+    api.getSession.mockReturnValue(new Promise(resolve => { release = () => resolve(response('old')); }));
+    await render('1');
+    expect(api.getSession).toHaveBeenCalled();
+    const first = resume.account!;
+    retireAccountRequests();
+    await render(null);
+    api.getSession.mockResolvedValue(response('new'));
+    await render('1');
+    expect(resume.session?.audio_details?.title).toBe('new');
+    await act(async () => release());
+    expect(first.signal.aborted).toBe(true);
+    expect(resume.session?.audio_details?.title).toBe('new');
+  });
+
+  it('drops live device details and does not poll until the new owner allows it', async () => {
+    api.getSession.mockResolvedValue(response('first', true));
+    await render('1');
+    expect(remote?.device_name).toBe('first device');
+    expect(resume.session).toBeNull();
+    retireAccountRequests();
+    localStorage.setItem(DATA_OWNER_KEY, '2');
+    api.getSession.mockClear();
+    await render(null);
+    await render('1');
+    await render('2', false);
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(remote).toBeNull();
+    expect(api.getSession).not.toHaveBeenCalled();
+    api.getSession.mockResolvedValue(response('second', true));
+    await render('2');
+    expect(remote?.device_name).toBe('second device');
+  });
+
+  it('discards pending responses on opt-out and does not reopen the login dialog on opt-in', async () => {
+    let release!: () => void;
+    api.getSession.mockReturnValue(new Promise(resolve => { release = () => resolve(response('old')); }));
+    await render('1');
+    const original = resume.account!;
+    await render('1', false);
+    api.getSession.mockResolvedValue(response('saved'));
+    await render('1');
+    await act(async () => release());
+    expect(original.isCurrent()).toBe(false);
+    expect(resume.account?.isCurrent()).toBe(true);
+    expect(resume.session).toBeNull();
+    expect(remote).toBeNull();
   });
 });
 

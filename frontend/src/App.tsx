@@ -1,5 +1,7 @@
+import { playbackKey } from './utils/playbackKey';
+import type { ListeningSample } from './utils/listeningTracker';
 import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
-import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { Alert, Button, ButtonBase, Box, IconButton, Snackbar, Typography, useMediaQuery, useTheme } from '@mui/material';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
 import PauseIcon from '@mui/icons-material/Pause';
@@ -14,18 +16,20 @@ import FavoritesPage from './pages/FavoritesPage';
 const ChannelsPage = lazy(() => import('./pages/ChannelsPage'));
 const ChannelDetailPage = lazy(() => import('./pages/ChannelDetailPage'));
 const PlaylistsPage = lazy(() => import('./pages/PlaylistsPage'));
-const PlaylistDetailPage = lazy(() => import('./pages/PlaylistDetailPage'));
+// Offline documents need both saved-playlist routes in the cached entry graph.
+import PlaylistDetailPage from './pages/PlaylistDetailPage';
 const SmartPlaylistsPage = lazy(() => import('./pages/SmartPlaylistsPage'));
 const SmartPlaylistDetailPage = lazy(() => import('./pages/SmartPlaylistDetailPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const LocalFilesPage = lazy(() => import('./pages/LocalFilesPageNew'));
 const AdminUsersPage = lazy(() => import('./pages/AdminUsersPage'));
-const OfflineManagerPage = lazy(() => import('./pages/OfflineManagerPage'));
+import OfflineManagerPage from './pages/OfflineManagerPage';
 const AnalyticsPage = lazy(() => import('./pages/AnalyticsPage'));
 const AchievementsPage = lazy(() => import('./pages/AchievementsPage'));
 const YearlyWrappedPage = lazy(() => import('./pages/YearlyWrappedPage'));
 const ListeningHistoryPage = lazy(() => import('./pages/ListeningHistoryPage'));
 import AdminRoute from './components/AdminRoute';
+import { PageScroll } from './context/PageScroll';
 import LazyRouteBoundary from './components/LazyRouteBoundary';
 import Sidebar from './components/Sidebar';
 import TopBar from './components/TopBar';
@@ -34,23 +38,29 @@ import PWAPrompts from './components/PWAPrompts';
 import ResumePlaybackDialog from './components/ResumePlaybackDialog';
 import RadioIndicator from './components/RadioIndicator';
 import { useSmartShuffle } from './hooks/useSmartShuffle';
-import { reportFavoriteEdit } from './hooks/useFavoriteEdits';
+import { reportTrackEdit, useTrackEdits } from './hooks/useFavoriteEdits';
 import { useIntelligentPrefetch } from './hooks/useIntelligentPrefetch';
 import { useSettings } from './context/SettingsContext';
+import { EqualizerProvider } from './context/EqualizerContext';
+import { SleepTimerProvider } from './context/SleepTimerContext';
 import { RadioProvider, useRadioController } from './context/RadioContext';
 import { NowPlayingProvider, getTrackKey } from './context/NowPlayingContext';
 import { AddMusicProvider, SharedLinkRoute } from './context/AddMusicContext';
 import { BulkExportProvider } from './context/BulkExportContext';
-import { checkPlaybackSession, deviceId, loadResumedQueue, usePlaybackSyncWriter, useRemotePlayback, type PlaybackSession } from './hooks/usePlaybackSync';
+import { loadResumedQueue, usePlaybackResume, usePlaybackSyncWriter, useRemotePlayback, type PlaybackSession } from './hooks/usePlaybackSync';
 import RemotePlaybackBanner from './components/RemotePlaybackBanner';
 import StatsTabs from './components/StatsTabs';
 import BottomNav, { BOTTOM_NAV_OFFSET } from './components/BottomNav';
 import ConfirmDialog from './components/ConfirmDialog';
 import { audioCache } from './utils/audioCache';
 import { useTranslation } from 'react-i18next';
-import { claimBrowserData, clearAccountData, clearAccountDataForSignIn, watchDataOwner } from './utils/accountData';
+import {
+  beginLogout, claimBrowserData, clearAccountDataForSignIn, finishLogout, onlyLocalCleanupLeft,
+  pendingLogout, watchDataOwner, watchLogout,
+} from './utils/accountData';
+import { AchievementNotificationProvider, useAchievementNotification } from './context/AchievementNotificationContext';
 import { flushListeningEvents, watchListeningFailures } from './utils/listeningOutbox';
-import { audioAPI, playbackSyncAPI, userAPI, ensureCsrfCookie, setAuthEventsEnabled } from './api/client';
+import { audioAPI, playbackSyncAPI, userAPI, confirmLogout, ensureCsrfCookie, setAuthEventsEnabled } from './api/client';
 import type { Audio } from './types';
 
 const UNAVAILABLE_NOTICE_MS = 6000;
@@ -60,10 +70,45 @@ const MAX_CONSECUTIVE_PLAYBACK_FAILURES = 3;
 // Resuming starts a little early, so the listener hears where they were.
 const RESUME_REWIND_SECONDS = 5;
 
+function ListeningSync({ accountId }: { accountId: number | null }) {
+  const { t } = useTranslation();
+  const { showAchievements } = useAchievementNotification();
+  const [failedListeningOwner, setFailedListeningOwner] = useState<string | null>(null);
+  // Waiting plays go out when the app opens and when the connection returns.
+  useEffect(() => {
+    if (!accountId) return undefined;
+
+    const flush = () => { void flushListeningEvents(showAchievements); };
+    const unsubscribe = watchListeningFailures(setFailedListeningOwner);
+    flush();
+    window.addEventListener('online', flush);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('online', flush);
+    };
+  }, [accountId, showAchievements]);
+
+  if (failedListeningOwner !== String(accountId)) return null;
+  return (
+    <Alert
+      severity="warning"
+      data-testid="listening-sync-warning"
+      action={<Button color="inherit" onClick={() => flushListeningEvents(showAchievements)}>{t('listeningHistory.actions.retry')}</Button>}
+    >
+      {t('listeningHistory.syncFailed')}
+    </Alert>
+  );
+}
+
 function App() {
   const { t } = useTranslation();
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [accountId, setAccountId] = useState<number | null>(null);
+  const [logoutId, setLogoutId] = useState(pendingLogout);
+  const [retryingLogout, setRetryingLogout] = useState(false);
+  const pageScroll = useRef<HTMLDivElement>(null);
+  const activeLogout = useRef<string | null>(null);
+  const authRevision = useRef(0);
   const [mustChangePassword, setMustChangePassword] = useState(false);
   const [currentAudio, setCurrentAudio] = useState<Audio | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -78,14 +123,12 @@ function App() {
   const theme = useTheme();
   const isDesktop = useMediaQuery(theme.breakpoints.up('lg'));
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   
   // Playback sync state
-  const [resumeSession, setResumeSession] = useState<PlaybackSession | null>(null);
   const pendingResume = useRef<PlaybackSession | null>(null);
-  const [showResumeDialog, setShowResumeDialog] = useState(false);
   const [unavailableOnResume, setUnavailableOnResume] = useState(0);
   const [playbackNotice, setPlaybackNotice] = useState('');
-  const [failedListeningOwner, setFailedListeningOwner] = useState<string | null>(null);
   const [offlineTracksAtLogout, setOfflineTracksAtLogout] = useState(0);
   const consecutivePlaybackFailures = useRef(0);
   
@@ -117,12 +160,14 @@ function App() {
 
   // Smart shuffle hook with settings
   const smartShuffle = useSmartShuffle({
+    accountId,
     historySize: settingsContext?.settings?.smart_shuffle_history_size ?? 10,
     enabled: settingsContext?.settings?.smart_shuffle_enabled ?? true,
   });
 
   // Intelligent prefetch hook for caching upcoming tracks
   useIntelligentPrefetch({
+    accountId,
     enabled: settingsContext?.settings?.prefetch_enabled !== false && isAuthenticated,
     queue,
     currentIndex: currentQueueIndex,
@@ -132,25 +177,68 @@ function App() {
   });
 
   // The account's settings first: a session is only read when sync is allowed.
-  const offerResumeIfAllowed = async () => {
-    const loaded = await settingsContext?.loadSettings();
-    if (!loaded?.playback_sync_enabled) return;
+  const loadSettings = settingsContext?.loadSettings;
+  const clearSettings = settingsContext?.clearSettings;
 
-    const session = await checkPlaybackSession();
-    // Still playing on another device: the "Playing on …" bar offers that instead.
-    const playingElsewhere = session?.is_live && session.device_id !== deviceId();
-    if (session?.audio_details && !playingElsewhere) {
-      setResumeSession(session);
-      setShowResumeDialog(true);
+  const lockAccount = useCallback(() => {
+    authRevision.current++;
+    clearSettings?.();
+    setAuthEventsEnabled(false);
+    leaveRadio();
+    currentTimeRef.current = 0;
+    consecutivePlaybackFailures.current = 0;
+    setUnavailableOnResume(0);
+    setPlaybackNotice('');
+    setCurrentAudio(null);
+    setQueue({ tracks: [], index: 0 });
+    setIsPlaying(false);
+    setPlayerMinimized(false);
+    setMobileDrawerOpen(false);
+    setOfflineTracksAtLogout(0);
+    setIsAuthenticated(false);
+    setMustChangePassword(false);
+    setAccountId(null);
+    setLogoutId(pendingLogout());
+  }, [clearSettings, leaveRadio]);
+
+  const retryLogout = useCallback(async (id: string) => {
+    if (pendingLogout() !== id || activeLogout.current === id) return;
+    activeLogout.current = id;
+    setRetryingLogout(true);
+    try {
+      await finishLogout(id, async signal => {
+        await ensureCsrfCookie(signal);
+        if (signal.aborted || pendingLogout() !== id) return false;
+        return confirmLogout(signal);
+      });
+    } finally {
+      if (activeLogout.current === id) {
+        activeLogout.current = null;
+        setLogoutId(pendingLogout());
+        setRetryingLogout(false);
+      }
     }
-  };
+  }, []);
+
+  const handleLogout = useCallback(() => {
+    const id = beginLogout();
+    lockAccount();
+    navigate('/', { replace: true });
+    void retryLogout(id);
+  }, [lockAccount, navigate, retryLogout]);
 
   useEffect(() => {
+    let active = true;
+    const revision = authRevision.current;
+    const stale = () => !active || revision !== authRevision.current || !!pendingLogout();
     const bootstrapAuth = async () => {
       try {
         await ensureCsrfCookie();
+        if (stale()) return;
         const accountRes = await userAPI.account();
+        if (stale()) return;
         await claimBrowserData(accountRes.data.id, { adoptUnknown: true });
+        if (stale()) return;
         setAccountId(accountRes.data.id);
         setIsAuthenticated(true);
         setAuthEventsEnabled(true);
@@ -162,15 +250,34 @@ function App() {
           return;
         }
 
-        await offerResumeIfAllowed();
+        await loadSettings?.();
       } catch {
+        if (stale()) return;
         setIsAuthenticated(false);
         setAuthEventsEnabled(false);
       }
     };
 
-    bootstrapAuth();
+    // Never bootstrap from a still-valid session or a cached account during sign-out.
+    const stopWatching = watchLogout(lockAccount);
+    const pending = pendingLogout();
+    setLogoutId(pending);
+    if (pending) void retryLogout(pending);
+    else void bootstrapAuth();
+    const reconnect = () => {
+      const id = pendingLogout();
+      if (id) void retryLogout(id);
+    };
+    window.addEventListener('online', reconnect);
+
+    return () => {
+      active = false;
+      stopWatching();
+      window.removeEventListener('online', reconnect);
+    };
+  }, [lockAccount, loadSettings, retryLogout]);
     
+  useEffect(() => {
     // Listen for token expiry events from API client
     const handleAuthRequired = (event: CustomEvent) => {
       console.log('[App] Auth required:', event.detail?.message);
@@ -183,18 +290,24 @@ function App() {
     return () => {
       window.removeEventListener('auth-required', handleAuthRequired as EventListener);
     };
-  }, []);
+  }, [handleLogout]);
 
   // Another tab signed out or switched account: this tab must not keep showing the old one.
-  useEffect(() => watchDataOwner(accountId, () => window.location.reload()), [accountId]);
+  useEffect(() => watchDataOwner(accountId, () => {
+    if (!pendingLogout()) window.location.reload();
+  }), [accountId]);
 
-  const playbackSyncAllowed = isAuthenticated && (settingsContext?.playbackSyncEnabled ?? false);
+  const owner = isAuthenticated && !mustChangePassword && accountId !== null
+    && settingsContext?.confirmedSettings?.owner === String(accountId) ? String(accountId) : null;
+  const resume = usePlaybackResume(owner, settingsContext?.playbackSyncEnabled ?? false);
+  const playbackAccount = resume.account;
   // Only while nothing plays here: this device's own playback always comes first.
-  const remotePlayback = useRemotePlayback(playbackSyncAllowed && !currentAudio);
+  const remotePlayback = useRemotePlayback(!!playbackAccount && !currentAudio, playbackAccount);
 
   // Cross-device playback sync; can be disabled in settings to reduce battery/data usage.
   usePlaybackSyncWriter({
-    enabled: playbackSyncAllowed,
+    enabled: !!playbackAccount,
+    account: playbackAccount,
     audio: currentAudio,
     isPlaying,
     queue,
@@ -212,41 +325,48 @@ function App() {
 
   // The queue and selection can both change while a save is in flight.
   const playerYoutubeId = currentAudio?.youtube_id;
-  const applyPlayerEdit = (audioId: number, change: Pick<Audio, 'rating' | 'is_favorite'>, youtubeId = playerYoutubeId) => {
-    if (!youtubeId) return;
-    const update = (track: Audio) => track.id === audioId && track.youtube_id === youtubeId
-      ? { ...track, ...change }
-      : track;
+  useTrackEdits(update => {
     setCurrentAudio(current => current && update(current));
     setQueue(previous => ({ ...previous, tracks: previous.tracks.map(update) }));
-  };
+  });
 
   const handlePlayerFavoriteToggle = (audioId: number, isFavorite: boolean, youtubeId: string) => {
-    // A related track can be in the queue without being the current selection.
-    applyPlayerEdit(audioId, { is_favorite: isFavorite }, youtubeId);
-    reportFavoriteEdit(audioId, isFavorite);
+    reportTrackEdit(audioId, youtubeId, { is_favorite: isFavorite });
   };
 
   const handlePlayerRatingChange = (audioId: number, rating: number) => {
-    applyPlayerEdit(audioId, { rating });
+    if (playerYoutubeId) reportTrackEdit(audioId, playerYoutubeId, { rating });
   };
 
   // Handle track selection from related tracks
   const handleRelatedTrackSelect = (audio: Audio) => {
     leaveRadio();
-    if (isRadioMode) setQueue({ tracks: [audio], index: 0 });
+    setQueue(({ tracks, index }) => {
+      if (isRadioMode || !tracks.length) return { tracks: [audio], index: 0 };
+      // Prefer this occurrence or the next one, wrapping only after the tail.
+      const matches = (item: Audio) => item.youtube_id === audio.youtube_id && item.id === audio.id;
+      const upcoming = tracks.findIndex((item, i) => i >= index && matches(item));
+      const existing = upcoming < 0 ? tracks.findIndex(matches) : upcoming;
+      if (existing >= 0) return { tracks, index: existing };
+      const updated = [...tracks];
+      updated.splice(index + 1, 0, audio);
+      return { tracks: updated, index: index + 1 };
+    });
     playTrack(audio);
   };
 
   const handleLoginSuccess = async (passwordChangeRequired = false, loggedInAccountId?: number) => {
+    if (pendingLogout()) return;
+    const revision = ++authRevision.current;
     // Before anything renders: the previous account's data must not be readable by this one.
     // Either call throws BrowserDataNotCleared, which leaves this account signed out here.
     if (loggedInAccountId === undefined) {
       await clearAccountDataForSignIn();
     } else {
       await claimBrowserData(loggedInAccountId);
-      setAccountId(loggedInAccountId);
     }
+    if (revision !== authRevision.current || pendingLogout()) return;
+    setAccountId(loggedInAccountId ?? null);
     setIsAuthenticated(true);
     setAuthEventsEnabled(true);
 
@@ -256,29 +376,30 @@ function App() {
       return;
     }
 
-    await offerResumeIfAllowed();
+    await loadSettings?.();
   };
 
   // Called when the forced password change completes successfully.
   const handlePasswordChanged = async () => {
     setMustChangePassword(false);
-    await offerResumeIfAllowed();
+    await loadSettings?.();
   };
 
   // Handle resume playback from another device
   // Starts the session's track here, from `position`, with its saved queue.
   const resumeFrom = async (session: PlaybackSession, position: number) => {
+    if (!playbackAccount?.isCurrent()) return;
     pendingResume.current = session;
     try {
-      // Fetch the full audio object
-      const response = await audioAPI.get(session.youtube_id);
+      const response = await audioAPI.get(session.youtube_id, playbackAccount.signal);
+      if (!playbackAccount.isCurrent() || pendingResume.current !== session) return;
       const audio = response.data;
       
       if (audio) {
         const resumePosition = Math.max(0, position - RESUME_REWIND_SECONDS);
         
-        const resumed = await loadResumedQueue(audio);
-        if (pendingResume.current !== session) return;
+        const resumed = await loadResumedQueue(audio, playbackAccount.signal);
+        if (!playbackAccount.isCurrent() || pendingResume.current !== session) return;
         // The saved queue can have changed since the resume offer was shown.
         setQueue(resumed.tracks[resumed.index]?.youtube_id === audio.youtube_id
           ? { tracks: resumed.tracks, index: resumed.index }
@@ -290,17 +411,16 @@ function App() {
         playTrack({ ...audio, _initialSeek: resumePosition } as Audio & { _initialSeek: number });
       }
     } catch (error) {
-      console.error('[App] Failed to resume playback:', error);
+      if (playbackAccount.isCurrent()) console.error('[App] Failed to resume playback:', error);
     } finally {
       if (pendingResume.current === session) pendingResume.current = null;
     }
   };
 
   const handleResumePlayback = async () => {
-    if (!resumeSession?.audio_details) return;
-    await resumeFrom(resumeSession, resumeSession.position);
-    setShowResumeDialog(false);
-    setResumeSession(null);
+    if (!resume.session?.audio_details) return;
+    await resumeFrom(resume.session, resume.session.position);
+    if (playbackAccount?.isCurrent()) resume.close();
   };
 
   // The other device kept playing since its last report: carry on from where it is now,
@@ -309,51 +429,18 @@ function App() {
     resumeFrom(session, session.position + session.seconds_since_update + RESUME_REWIND_SECONDS);
 
   const handleDismissResume = () => {
+    if (!resume.session || !playbackAccount?.isCurrent()) return;
     pendingResume.current = null;
-    setShowResumeDialog(false);
-    setResumeSession(null);
-    // Clear the session on server since user dismissed it
-    playbackSyncAPI.clearSession().catch(() => {});
-  };
-
-  const endServerSession = async () => {
-    try {
-      await ensureCsrfCookie();
-      // Call logout endpoint via API client so CSRF header is included.
-      await userAPI.logout();
-    } catch (error) {
-      console.error('Logout error:', error);
-    }
-
-    // Clear all session cookies
-    document.cookie.split(";").forEach((c) => {
-      document.cookie = c.replace(/^ +/, "").replace(/=.*/, "=;expires=" + new Date().toUTCString() + ";path=/");
-    });
-  };
-
-  const handleLogout = async () => {
-    setAuthEventsEnabled(false);
-
-    // The interface goes first, so logging out never waits on the network or a service worker.
-    leaveRadio();
-    setCurrentAudio(null);
-    setQueue({ tracks: [], index: 0 });
-    setIsPlaying(false);
-    setPlayerMinimized(false);
-    setMobileDrawerOpen(false);
-    
-    // Navigate to root and set authenticated to false
-    navigate('/', { replace: true });
-    setIsAuthenticated(false);
-    setMustChangePassword(false);
-    setAccountId(null);
-
-    await clearAccountData(endServerSession);
+    resume.close();
+    // Only deliberate dismissal clears the server session.
+    playbackSyncAPI.clearSession(playbackAccount.signal).catch(() => {});
   };
 
   // Logging out clears what this device saved for offline listening, so that is asked first.
   const requestLogout = async () => {
+    const revision = authRevision.current;
     const savedForOffline = await audioCache.pinnedTrackIds().catch(() => new Set<string>());
+    if (revision !== authRevision.current || pendingLogout()) return;
     if (savedForOffline.size === 0) {
       handleLogout();
       return;
@@ -366,15 +453,17 @@ function App() {
   };
 
   // Add current track to play history when it starts playing
+  const playingAudioId = currentAudio && playbackKey(currentAudio);
+  const { addToHistory } = smartShuffle;
   useEffect(() => {
-    if (currentAudio && isPlaying) {
-      smartShuffle.addToHistory(currentAudio.id);
+    if (playingAudioId != null && isPlaying) {
+      addToHistory(playingAudioId);
     }
-  }, [currentAudio?.id, isPlaying]);
+  }, [playingAudioId, isPlaying, addToHistory]);
 
-  const advanceToNext = useCallback(async (feedback?: 'skip' | 'played', replay?: () => void) => {
+  const advanceToNext = useCallback(async (feedback?: 'skip' | 'played', sample?: ListeningSample | null, replay?: () => void) => {
     if (isRadioMode) {
-      await getNextTrack(feedback);
+      await getNextTrack(feedback, sample);
       return;
     }
 
@@ -389,7 +478,7 @@ function App() {
       setQueue({ tracks: queue, index });
       // The cursor can move to a new occurrence without changing the stream.
       // In that case the ended element needs an explicit restart.
-      if (replay && queue[index].id === currentAudio?.id) {
+      if (replay && playbackKey(queue[index]) === playingAudioId) {
         replay();
       } else {
         playTrack(queue[index]);
@@ -424,7 +513,7 @@ function App() {
       // At end of queue with repeat all - wrap to beginning
       select(0);
     }
-  }, [queue, currentQueueIndex, currentAudio?.id, settingsContext?.settings?.shuffle_enabled, settingsContext?.settings?.smart_shuffle_enabled, settingsContext?.settings?.repeat_mode, smartShuffle, isRadioMode, getNextTrack, leaveRadio, playTrack]);
+  }, [queue, currentQueueIndex, playingAudioId, settingsContext?.settings?.shuffle_enabled, settingsContext?.settings?.smart_shuffle_enabled, settingsContext?.settings?.repeat_mode, smartShuffle, isRadioMode, getNextTrack, leaveRadio, playTrack]);
 
   const playPrevious = () => {
     if (queue.length > 0 && currentQueueIndex > 0) {
@@ -445,12 +534,12 @@ function App() {
     wasMinimized.current = playerMinimized;
   }, [playerMinimized]);
 
-  const handleSkip = useCallback(() => advanceToNext('skip'), [advanceToNext]);
+  const handleSkip = useCallback((sample: ListeningSample | null) => advanceToNext('skip', sample), [advanceToNext]);
 
-  const handleTrackEnded = useCallback((replay: () => void) => {
+  const handleTrackEnded = useCallback((replay: () => void, sample: ListeningSample | null) => {
     // If radio is exhausted the player should stay stopped. A fresh pick starts it again.
     if (isRadioMode) setIsPlaying(false);
-    return advanceToNext('played', replay);
+    return advanceToNext('played', sample, replay);
   }, [isRadioMode, advanceToNext]);
 
   const hasNextTrack = isRadioMode || queue.length > 1 && (
@@ -479,25 +568,13 @@ function App() {
     advanceToNext();
   }, [currentAudio, hasNextTrack, advanceToNext, t]);
 
-  // Waiting plays go out when the app opens and when the connection returns.
-  useEffect(() => {
-    if (!accountId) return undefined;
-
-    const flush = () => { flushListeningEvents(); };
-    const unsubscribe = watchListeningFailures(setFailedListeningOwner);
-    flush();
-    window.addEventListener('online', flush);
-    return () => {
-      unsubscribe();
-      window.removeEventListener('online', flush);
-    };
-  }, [accountId]);
-
   const setAudioWithQueue = (audio: Audio, audioQueue?: Audio[]) => {
     leaveRadio();
     playTrack(audio);
     const tracks = audioQueue?.length ? audioQueue : [audio];
-    setQueue({ tracks, index: Math.max(0, tracks.findIndex(a => a.id === audio.id)) });
+    const occurrence = tracks.indexOf(audio);
+    const index = occurrence >= 0 ? occurrence : tracks.findIndex(item => playbackKey(item) === playbackKey(audio));
+    setQueue({ tracks, index: Math.max(0, index) });
   };
 
   // Queue management handlers
@@ -542,6 +619,24 @@ function App() {
     return <ConfirmEmailPage />;
   }
 
+  if (logoutId) {
+    return (
+      <Box sx={{ minHeight: '100dvh', display: 'grid', placeItems: 'center', p: 3 }}>
+        <Alert severity="warning" data-testid="logout-pending" sx={{ maxWidth: 480 }}>
+          {t(onlyLocalCleanupLeft(logoutId) ? 'topbar.logoutCleanup' : 'topbar.logoutPending')}
+          <Box sx={{ mt: 1 }}>
+            <Button
+              color="inherit" variant="outlined" data-testid="logout-retry"
+              disabled={retryingLogout} onClick={() => void retryLogout(logoutId)}
+            >
+              {t(retryingLogout ? 'topbar.logoutChecking' : 'topbar.logoutRetry')}
+            </Button>
+          </Box>
+        </Alert>
+      </Box>
+    );
+  }
+
   if (!isAuthenticated) {
     return <LoginPage onLoginSuccess={handleLoginSuccess} />;
   }
@@ -552,6 +647,9 @@ function App() {
   }
 
   return (
+    <SleepTimerProvider key={accountId}>
+    <AchievementNotificationProvider>
+    <EqualizerProvider>
     <RadioProvider value={radio}>
     <AddMusicProvider>
     <BulkExportProvider>
@@ -579,15 +677,7 @@ function App() {
         {/* Top Bar */}
         <TopBar onLogout={requestLogout} onMenuClick={toggleMobileDrawer} />
 
-        {failedListeningOwner === String(accountId) && (
-          <Alert
-            severity="warning"
-            data-testid="listening-sync-warning"
-            action={<Button color="inherit" onClick={() => flushListeningEvents()}>{t('listeningHistory.actions.retry')}</Button>}
-          >
-            {t('listeningHistory.syncFailed')}
-          </Alert>
-        )}
+        <ListeningSync accountId={accountId} />
 
         {/* Radio Indicator - Shows when radio mode is active */}
         {isRadioMode && (
@@ -597,7 +687,7 @@ function App() {
         )}
 
         {/* Page Content */}
-        <Box
+        <Box ref={pageScroll} data-testid="page-scroll"
           sx={{
             flex: 1,
             overflow: 'auto',
@@ -611,7 +701,7 @@ function App() {
             scrollbarWidth: 'none',
           }}
         >
-          <LazyRouteBoundary>
+          <LazyRouteBoundary key={pathname}>
           <Suspense
             fallback={
               <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '50vh' }}>
@@ -626,6 +716,7 @@ function App() {
           {remotePlayback && (
             <RemotePlaybackBanner session={remotePlayback} onPlayHere={() => playRemoteHere(remotePlayback)} />
           )}
+          <PageScroll.Provider value={pageScroll}>
           <Routes>
             <Route path="/" element={<HomePage setCurrentAudio={setAudioWithQueue} />} />
             <Route path="/search" element={<SearchPage setCurrentAudio={setAudioWithQueue} />} />
@@ -645,9 +736,11 @@ function App() {
             <Route path="/offline" element={<OfflineManagerPage />} />
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="/share" element={<SharedLinkRoute />} />
-            <Route path="/admin/users" element={<AdminRoute><AdminUsersPage /></AdminRoute>} />
+            <Route path="/settings/users" element={<AdminRoute><AdminUsersPage /></AdminRoute>} />
+            <Route path="/admin/users" element={<Navigate to="/settings/users" replace />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
+          </PageScroll.Provider>
           </NowPlayingProvider>
           </Suspense>
           </LazyRouteBoundary>
@@ -656,55 +749,11 @@ function App() {
         <BottomNav />
       </Box>
 
-      {/* Right Side Player - Desktop Only (Like Reference Design) */}
-      {currentAudio && isDesktop && (
-        <Box
-          sx={{
-            width: 380,
-            display: 'flex',
-            flexDirection: 'column',
-            bgcolor: 'background.paper',
-            borderLeft: '1px solid',
-            borderColor: 'rgba(255, 255, 255, 0.05)',
-            position: 'relative',
-            overflow: 'hidden',
-          }}
-        >
-          <Player 
-            audio={currentAudio} 
-            isPlaying={isPlaying} 
-            setIsPlaying={setIsPlaying} 
-            onClose={() => {
-              setCurrentAudio(null);
-              leaveRadio();
-            }}
-            onNext={handleSkip}
-            onTrackEnded={handleTrackEnded}
-            onPlaybackError={handlePlaybackError}
-            onPrevious={playPrevious}
-            hasNext={hasNextTrack}
-            hasPrevious={currentQueueIndex > 0}
-            onFavoriteToggle={handlePlayerFavoriteToggle}
-            onRatingChange={handlePlayerRatingChange}
-            onTrackSelect={handleRelatedTrackSelect}
-            onTimeUpdate={handleTimeUpdate}
-            initialSeek={(currentAudio as any)._initialSeek}
-            isRadioMode={isRadioMode}
-            queue={queue}
-            currentQueueIndex={currentQueueIndex}
-            onQueueReorder={handleQueueReorder}
-            onRemoveFromQueue={handleRemoveFromQueue}
-            onPlayQueueTrack={handlePlayQueueTrack}
-            onClearQueue={handleClearQueue}
-          />
-        </Box>
-      )}
-
-      {/* Bottom Player - Mobile/Tablet Only */}
-      {currentAudio && !isDesktop && (
+      {/* Keep the audio element and play tracker mounted across breakpoints. */}
+      {currentAudio && (
         <>
           {/* Backdrop - Click outside to minimize */}
-          {!playerMinimized && (
+          {!isDesktop && !playerMinimized && (
             <Box
               onClick={() => setPlayerMinimized(true)}
               sx={{
@@ -719,10 +768,18 @@ function App() {
               }}
             />
           )}
-          
-          {/* Full Player - Hidden when minimized but still mounted */}
+
           <Box
-            sx={{
+            sx={isDesktop ? {
+              width: 380,
+              display: 'flex',
+              flexDirection: 'column',
+              bgcolor: 'background.paper',
+              borderLeft: '1px solid',
+              borderColor: 'rgba(255, 255, 255, 0.05)',
+              position: 'relative',
+              overflow: 'hidden',
+            } : {
               position: 'fixed',
               bottom: 0,
               left: 0,
@@ -743,7 +800,7 @@ function App() {
                 setCurrentAudio(null);
                 leaveRadio();
               }}
-              onMinimize={() => setPlayerMinimized(true)}
+              onMinimize={isDesktop ? undefined : () => setPlayerMinimized(true)}
               onNext={handleSkip}
               onTrackEnded={handleTrackEnded}
               onPlaybackError={handlePlaybackError}
@@ -766,7 +823,7 @@ function App() {
           </Box>
 
           {/* Minimized Player Bar */}
-          {playerMinimized && (
+          {!isDesktop && playerMinimized && (
             <Box
               sx={{
                 display: { xs: 'flex', lg: 'none' },
@@ -889,8 +946,8 @@ function App() {
         data-testid="playback-notice"
       />
       <ResumePlaybackDialog
-        open={showResumeDialog}
-        session={resumeSession}
+        open={!!resume.session}
+        session={resume.session}
         onResume={handleResumePlayback}
         onDismiss={handleDismissResume}
       />
@@ -913,6 +970,9 @@ function App() {
     </BulkExportProvider>
     </AddMusicProvider>
     </RadioProvider>
+    </EqualizerProvider>
+    </AchievementNotificationProvider>
+    </SleepTimerProvider>
   );
 }
 

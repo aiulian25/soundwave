@@ -1,5 +1,16 @@
 {
+  "readFailure": {
+    "retry": "Retry",
+    "failed": "Could not load this list.",
+    "stale": "Could not refresh. Showing the last loaded results."
+  },
+  "provider": {
+    "timeout": "Search timed out. Try again.",
+    "unavailable": "Search service unavailable. Try again later.",
+    "failed": "Search failed. Check your search terms and try again."
+  },
   "activity": {
+    "actionFailed": "The action may have applied to only some downloads. Check the refreshed list before retrying.",
     "title": "Activity",
     "tooltip": "Download activity",
     "empty": "No download activity",
@@ -9,6 +20,8 @@
     "dismissAll": "Dismiss all failed",
     "refresh": "Refresh",
     "error": "Couldn't load activity",
+    "showingSome": "Showing {{shown}} of {{total}}",
+    "showMore": "Show more",
     "status": {
       "pending": "Pending",
       "downloading": "Downloading",
@@ -22,8 +35,7 @@
     "welcomeBack": "Welcome Back",
     "username": "Username",
     "password": "Password",
-    "twoFactorCode": "Two-Factor Code",
-    "rememberPassword": "Remember Password",
+    "twoFactorCode": "Authenticator or backup code",
     "showPassword": "Show password",
     "hidePassword": "Hide password",
     "loginButton": "Login",
@@ -36,7 +48,7 @@
     "attemptsRemainingOne": "1 attempt remaining before your account is locked for 60 minutes.",
     "attemptsRemainingOther": "{{count}} attempts remaining before your account is locked for 60 minutes.",
     "errors": {
-      "enter2fa": "Please enter your two-factor authentication code",
+      "enter2fa": "Enter the 6-digit code from your authenticator app or a backup code with hyphens.",
       "accountLocked": "Account temporarily locked",
       "invalidCredentials": "Invalid credentials",
       "invalidCredentialsOrCode": "Invalid credentials or verification code",
@@ -53,6 +65,10 @@
     },
     "musicLover": "Music Lover",
     "logout": "Logout",
+    "logoutPending": "SoundWave is locked on this browser. Your server session may still be active. Reconnect or retry sign-out before sharing this device.",
+    "logoutCleanup": "You’re signed out on the server. SoundWave couldn’t clear all account data from this browser. Retry before sharing this device.",
+    "logoutRetry": "Retry sign-out",
+    "logoutChecking": "Signing out…",
     "openDrawer": "Open navigation menu",
     "logoutConfirm": {
       "title": "Log out?",
@@ -314,9 +330,16 @@
     },
     "messages": {
       "subscriptionStarted": "Channel subscription started",
+      "syncQueued": "Sync queued for {{name}}.",
+      "syncBusy": "{{name}} is already syncing.",
+      "resumed": "Channel resumed. Automatic sync is enabled.",
       "subscribingToChannel": "✓ Subscribing to {{channelName}}... Downloading channel info and videos in background."
     },
     "errors": {
+      "syncFailed": "Could not start sync for {{name}}.",
+      "loadFailed": "Could not refresh channels. Retry to see the current list.",
+      "unsubscribeFailed": "Could not confirm every removal. Check the refreshed list.",
+      "resumeFailed": "Couldn't resume the channel",
       "subscribeFailed": "Failed to subscribe to channel"
     }
   },
@@ -348,11 +371,16 @@
       "syncStarted": "🔄 Sync started! Server processing in background...",
       "syncComplete": "✅ Sync complete! {{downloaded}}/{{total}} tracks available",
       "syncFailed": "❌ Sync failed: {{error}}",
+      "syncStillRunning": "Sync is still running. The playlist card shows the result when it finishes.",
+      "syncNoResultYet": "No result from this sync yet. Check the playlist card in a while.",
+      "syncCheckFailed": "Couldn't check the result of the sync. Reload the page to see it.",
       "syncStartFailed": "❌ Failed to start sync: {{error}}",
       "forceRecheckStarted": "🔍 Force recheck started — re-downloading missing files...",
       "forceRecheckFailed": "❌ Failed to start recheck: {{error}}"
     },
     "errors": {
+      "loadFailed": "Could not load playlists.",
+      "removeFailed": "Could not remove “{{name}}”.",
       "subscribeFailed": "Failed to subscribe to playlist",
       "unknownError": "Unknown error"
     }
@@ -374,6 +402,10 @@
       "jobProgress": "Exporting in the background: {{done}} of {{total}} tracks",
       "jobContinues": "You can close this. The export keeps going, and the file stays available for an hour.",
       "cancelJob": "Cancel export",
+      "cancelFailed": "Couldn't cancel the export. Try again.",
+      "statusUnavailable": "Couldn't read the export's progress. It keeps running on the server.",
+      "checkAgain": "Check again",
+      "expired": "This export's file is no longer available. Export again to get a new one.",
       "downloadReady": "Download ZIP",
       "summary_one": "{{count}} downloaded track will be exported.",
       "summary_other": "{{count}} downloaded tracks will be exported.",
@@ -437,6 +469,8 @@
       "cacheCanceled": "Offline download canceled",
       "forceRecheckStarted": "Force recheck started — checking all tracks and re-downloading missing files...",
       "forceRecheckFailed": "Failed to start recheck: {{error}}",
+      "metadataProgress": "Playlist metadata",
+      "trackProgress": "Track {{number}}/{{total}}",
       "starting": "Starting...",
       "cachePartial": "✅ {{cached}} tracks cached, {{failed}} failed",
       "offlineDataRemoved": "Offline data removed",
@@ -455,6 +489,7 @@
       "notFound": "Playlist not found",
       "noDownloadedTracksToSave": "No downloaded tracks to save",
       "noTracksToCache": "No tracks to cache",
+      "workerUnavailable": "Offline saving is unavailable. Reload to retry setup.",
       "mustBeOnline": "Must be online to download for offline use",
       "noTracksDownloadedYet": "No tracks downloaded yet. Download tracks first.",
       "cacheFailed": "Failed to cache playlist",
@@ -564,6 +599,8 @@
       "tracksPlayed": "Tracks Played",
       "uniqueTracks": "{{count}} unique",
       "artistsDiscovered": "Artists Discovered",
+      "channels_one": "from {{count}} channel",
+      "channels_other": "from {{count}} channels",
       "longestStreak": "Longest Streak",
       "days_one": "{{count}} day",
       "days_other": "{{count}} days",
@@ -1068,33 +1105,32 @@
     },
     "requirements": "Requirements: HTTPS connection, valid manifest, service worker",
     "cacheStorage": "Cache Storage",
-    "cacheDescription": "Cached data allows offline access to previously viewed content and improves loading times.",
+    "cacheDescription": "Clearing all caches removes saved offline music, streams, artwork, cached responses and the offline app. Reconnect and save your playlists again to restore offline playback.",
+    "confirmClear": "Clear all SoundWave caches on this device, including music saved for offline playback?",
     "actions": {
       "clearCache": "Clear Cache",
       "clearingCache": "Clearing Cache..."
     },
-    "notifications": {
-      "title": "Notifications",
-      "enable": "Enable push notifications",
-      "description": "Get notified about downloads, updates, and more"
-    },
     "features": {
       "title": "PWA Features",
-      "offlineMode": "Access cached content without internet",
-      "backgroundSyncTitle": "Background Sync",
-      "backgroundSync": "Sync data when connection is restored",
+      "offlineMode": "Opens the app, and the playlists you saved for offline, without internet",
+      "backgroundSyncTitle": "Sync on reconnect",
+      "backgroundSync": "Plays recorded while offline are sent when the app is open and back online",
       "audioCachingTitle": "Audio Caching",
-      "audioCaching": "Cache audio files for offline playback",
-      "active": "Active"
+      "audioCaching": "Keeps audio on this device for the playlists you choose to save offline",
+      "status": {
+        "ready": "Active",
+        "installing": "Setting up",
+        "unavailable": "Unavailable",
+        "unsupported": "Not supported"
+      }
     },
     "alerts": {
       "installed": "App installed successfully!",
       "installCancelled": "Installation cancelled or not available",
       "cacheCleared": "Cache cleared successfully",
       "cacheClearFailed": "Failed to clear cache",
-      "cacheClearError": "Error clearing cache",
-      "notificationsEnabled": "Notifications enabled",
-      "notificationsDenied": "Notifications permission denied"
+      "cacheClearError": "Error clearing cache"
     }
   },
   "userProfile": {
@@ -1148,6 +1184,7 @@
     }
   },
   "avatarDialog": {
+    "presetLabel": "Preset avatar {{number}}",
     "title": "Choose Your Avatar",
     "sections": {
       "presets": "Preset Avatars",
@@ -1234,6 +1271,7 @@
       "playlistName": "Playlist Name"
     },
     "actions": {
+      "retryAdd": "Retry add",
       "creating": "Creating...",
       "createAndAdd": "Create & Add",
       "createNewPlaylist": "Create New Playlist"
@@ -1243,6 +1281,7 @@
       "createdAndAdded": "Created \"{{playlist}}\" and added track"
     },
     "errors": {
+      "createdButNotAdded": "Created “{{playlist}}”. Could not confirm that the track was added.",
       "addFailed": "Failed to add to playlist",
       "createFailed": "Failed to create playlist"
     },
@@ -1283,7 +1322,11 @@
     "waitingForSync": "Waiting for sync",
     "actions": {
       "syncChannel": "Sync channel",
-      "removeChannel": "Remove channel"
+      "removeChannel": "Remove channel",
+      "resumeChannel": "Resume channel"
+    },
+    "autoDisabled": {
+      "notice": "Paused after repeated sync failures: YouTube could not find this channel. Resume to try again, or remove it."
     },
     "status": {
       "inactive": "Inactive"
@@ -1313,8 +1356,9 @@
     },
     "settings": {
       "varietyLevel": "Variety Level",
+      "saveFailed": "Couldn’t save variety. Move the slider to try again.",
       "varietyHelp": "Lower = stick to similar tracks, Higher = more variety",
-      "resetLearningData": "Reset Learning Data",
+      "resetLearningData": "Reset channel preferences only. Past skips still affect recommendations.",
       "marks": {
         "similar": "Similar",
         "balanced": "Balanced",
@@ -1395,9 +1439,11 @@
       "applied": "✓ Applied: {{artist}} - {{album}} ({{year}})"
     },
     "errors": {
+      "tagsFailed": "Saved to the library, but the audio file could not be updated. Check free space and your quota, then save again.",
       "noMatches": "No matches found. Try adjusting the search terms.",
       "searchFailed": "Failed to search metadata",
       "noMetadataFound": "No metadata found",
+      "lowConfidence": "The closest match, {{artist}} - {{title}}, is not certain enough to apply. Search and pick one yourself.",
       "autoFetchFailed": "Failed to auto-fetch metadata",
       "applyFailed": "Failed to apply metadata",
       "saveFailed": "Failed to save metadata"
@@ -1413,8 +1459,6 @@
   },
   "trackActionsMenu": {
     "actions": {
-      "playNext": "Play Next",
-      "addToQueue": "Add to Queue",
       "startRadio": "Start Radio",
       "removeFromFavorites": "Remove from Favorites",
       "addToFavorites": "Add to Favorites",
@@ -1479,7 +1523,8 @@
       "memoriesCount_one": "{{count}} memory",
       "memoriesCount_other": "{{count}} memories"
     },
-    "showingFirst50": "Showing first 50 of {{count}} tracks",
+    "showAll": "Show all {{total}} plays",
+    "showLess": "Show fewer plays",
     "actions": {
       "refresh": "Refresh",
       "clear": "Clear",
@@ -1511,6 +1556,10 @@
     "moreTracks_other": "+{{count}} more tracks"
   },
   "offlineManager": {
+    "removal": {
+      "busy": "Offline files are busy. Try removing the playlist again when saving finishes.",
+      "unsupported": "This browser cannot coordinate removal across tabs. Enable Web Locks to remove offline playlists safely."
+    },
     "partialTrackCount": "{{available}} of {{total}} tracks playable offline",
     "title": "Offline Storage",
     "subtitle": "Manage playlists cached for offline playback",
@@ -1561,6 +1610,11 @@
   },
   "adminUsers": {
     "title": "User Management",
+    "pagination": {
+      "position": "Page {{page}} · {{total}} accounts",
+      "previous": "Previous page",
+      "next": "Next page"
+    },
     "actions": {
       "createUser": "Create User",
       "userDetails": "User Details",
@@ -1568,8 +1622,8 @@
       "deactivate": "Deactivate",
       "activate": "Activate",
       "deleteUser": "Delete User",
-      "resetStorage": "Reset Storage",
-      "reset2fa": "Reset 2FA",
+      "recalculateStorage": "Recalculate Storage",
+      "reset2fa": "Reset 2FA and remove passkeys",
       "saveChanges": "Save Changes",
       "deletePermanently": "Delete Permanently"
     },
@@ -1619,7 +1673,7 @@
       "lastLogin": "Last Login"
     },
     "values": {
-      "never": "Never"
+      "never": "No recorded sign-in"
     },
     "content": {
       "summary": "{{playlists}} playlists, {{audio}} audio",
@@ -1636,14 +1690,18 @@
       "edit": {
         "title": "Edit User: {{username}}"
       },
+      "reset2fa": {
+        "title": "Reset 2FA and remove passkeys for {{username}}?",
+        "message": "This disables authenticator app sign-in, invalidates all backup codes and removes all passkeys, even if 2FA is off. The reset is immediate and cannot be undone. Profile edits are saved separately."
+      },
       "details": {
         "title": "User Details: {{username}}"
       },
       "delete": {
         "title": "Delete User?",
-        "warning": "This action is permanent and cannot be undone! The following will be deleted:",
+        "warning": "Deleting this account is permanent. Shared files remain available to other users. The following items are affected:",
         "bullets": {
-          "audio": "• All audio files",
+          "audio": "• Unshared audio files",
           "playlists": "• All playlists",
           "channels": "• All channels",
           "downloads": "• All downloads",
@@ -1658,8 +1716,9 @@
       "userUpdated": "User updated successfully",
       "userActivated": "User activated",
       "userDeactivated": "User deactivated. Sign-ins and API keys are blocked; they work again if the user is reactivated.",
-      "storageReset": "Storage reset successfully",
-      "twoFaReset": "2FA reset successfully",
+      "storageRecalculated": "Storage usage recalculated",
+      "twoFaReset": "2FA is off for {{username}}. All backup codes have been invalidated and all passkeys removed.",
+      "cleanupIncomplete": "Account deleted. Some files may remain. Check the server logs and reconcile storage. Do not repeat the deletion.",
       "userDeleted": "User deleted successfully"
     },
     "errors": {
@@ -1667,8 +1726,8 @@
       "createUserFailed": "Failed to create user",
       "updateUserFailed": "Failed to update user",
       "toggleStatusFailed": "Failed to toggle user status",
-      "resetStorageFailed": "Failed to reset storage",
-      "resetTwoFaFailed": "Failed to reset 2FA",
+      "recalculateStorageFailed": "Failed to recalculate storage usage",
+      "resetTwoFaFailed": "Could not confirm the 2FA reset and passkey removal for {{username}}.",
       "deleteUserFailed": "Failed to delete user"
     }
   },
@@ -1814,6 +1873,8 @@
     },
     "errors": {
       "loadFailed": "Failed to load playlist",
+      "invalidLimit": "Enter a whole number from 1 to 1,000,000 or leave blank.",
+      "previewFailed": "Could not preview this playlist.",
       "saveRulesFailed": "Failed to save rules"
     },
     "empty": {
@@ -1854,8 +1915,8 @@
     },
     "lazyLoadError": {
       "title": "Could not load this page",
-      "description": "You may be offline, or the app was just updated. Try again.",
-      "retry": "Retry"
+      "description": "Open another page to keep listening. When connected, reload to retry this page. Reloading interrupts playback.",
+      "retry": "Reload page"
     },
     "refresh": "Refresh",
     "remove": "Remove",
@@ -1910,6 +1971,10 @@
     }
   },
   "startRadioMenu": {
+    "failed": "Could not start radio. Select the mix again to retry.",
+    "noFavorites": "No favorite tracks. Add a favorite and try again or choose another mix.",
+    "noEnergy": "No eligible tracks with energy analysis. Try again later or choose another mix.",
+    "empty": "No tracks match this mix. Try again later or choose another mix.",
     "title": "Start Radio",
     "orStartMix": "Or Start a Mix",
     "modes": {
@@ -1923,11 +1988,11 @@
       },
       "favorites": {
         "label": "Favorites Mix",
-        "description": "Your most played tracks"
+        "description": "Favors tracks you marked as favorites"
       },
       "discovery": {
         "label": "Discovery Mode",
-        "description": "Explore your unplayed tracks"
+        "description": "Favors tracks played fewer than three times"
       },
       "recent": {
         "label": "New Additions",
@@ -1965,24 +2030,42 @@
     "updateAction": "Update",
     "updateTitle": "Update Available",
     "updateDescription": "A new version of SoundWave is ready to install",
+    "updateFailed": "Couldn't load the new version. Try again.",
     "offlineModeBadge": "Offline Mode"
   },
   "settings": {
     "title": "Settings",
     "backup": {
       "title": "Backup & Restore",
-      "description": "Save tracks, playlists, smart playlist rules, favorites and channel subscriptions in one JSON file up to 20 MiB. Large backups contain multiple parts in the same file. Restore downloads audio again from the saved video IDs, so deleted or private videos may be unavailable. Backups exclude media, local files, your lyrics, listening history and built-in smart playlists. For a full backup, see docs/BACKUP_RESTORE.md.",
+      "description": "Save tracks, playlists, smart playlist rules, favorites and channel subscriptions in one JSON file up to 20 MiB. Large backups contain multiple parts in the same file. Restore downloads audio again from the saved video IDs, so deleted or private videos may be unavailable. New tracks inherit play counts and last-played times. Existing tracks keep their own values. Backups exclude media, local files, your lyrics, individual listening events, achievements and built-in smart playlists. For a full backup, see docs/BACKUP_RESTORE.md.",
       "create": "Create backup",
       "restore": "Restore from file",
       "summary": "Restore preview",
       "confirm": "Apply restore",
       "created": "Backup downloaded",
       "createFailed": "Couldn't create the backup",
+      "refreshFailed": "Restore completed, but preferences could not be refreshed. Retry to reload settings before editing.",
       "restored": "Restore started",
       "downloadsDeferred": "Library restored. Pending downloads will retry automatically.",
       "restoreFailed": "Couldn't restore the backup",
       "invalidFile": "Please choose a valid SoundWave backup (.json)",
       "tooLarge": "This file exceeds the 20 MiB limit. Keep the original and see docs/BACKUP_RESTORE.md for recovery options.",
+      "warnings": {
+        "systemPlaylists": "System smart playlists are managed by the destination and will be skipped.",
+        "invalidChannels": "Channels with invalid IDs will be skipped.",
+        "playlistType": "Playlists without a type will use YouTube.",
+        "channelQuality": "Channels without a download quality will use automatic quality.",
+        "syncDepth": "Unsupported channel sync depths will be set to 50.",
+        "ratings": "Invalid ratings will be treated as unrated.",
+        "dates": "Invalid track dates will use the default values.",
+        "settings": "Unrecognized or incorrectly typed settings will be skipped.",
+        "existingTracks": "Existing tracks keep their metadata and ratings. Missing favorites and ratings are added.",
+        "existingChannels": "Existing channels will keep their settings.",
+        "pauseInfo": "This backup lacks pause information for some unsubscribed channels. New copies stay off and unlisted but use channel slots. See the backup guide for recovery.",
+        "existingRules": "Existing smart playlists with matching names will keep their current rules.",
+        "existingPlaylists": "Existing playlists keep their settings and positions. Only missing tracks are added.",
+        "largeLegacy": "Keep the original. Large legacy records may exceed the limits for a new export."
+      },
       "legacyRecovery": "This older backup needs recovery. Review the preview before applying it. Your original file will stay unchanged.",
       "counts": {
         "playlists": "Playlists: {{count}} new of {{total}}",
@@ -2006,6 +2089,8 @@
       "glowHint": "Skipped on small screens, where the blur is costly for the GPU and battery."
     },
     "twoFactor": {
+      "checking": "Checking two-factor authentication status…",
+      "statusFailed": "Could not confirm two-factor authentication status. Retry to refresh the status without repeating any changes.",
       "title": "Two-Factor Authentication",
       "description": "Add an extra layer of security to your account. You'll need to enter a code from your authenticator app when you sign in.",
       "enabled": "Enabled",
@@ -2042,6 +2127,9 @@
       "backupCodesRemaining_other": "{{count}} backup codes remaining"
     },
     "apiKeys": {
+      "copyManually": "Copy failed. Select the key above and copy it manually before leaving this page.",
+      "readFailed": "Could not refresh the key list. Displayed keys may be out of date.",
+      "neverUsed": "Never",
       "title": "API Keys",
       "createKeyButton": "Create Key",
       "description": "Create API keys for external dashboard widgets (like Homepage). Keys are compatible with TubeArchivist widget format.",
@@ -2083,7 +2171,7 @@
         "title": "Volume Normalization",
         "enable": "Normalize playback volume",
         "target": "Target: {{value}} LUFS",
-        "hint": "Levels tracks to a consistent loudness so quiet and loud songs play at a similar volume. Only affects analyzed tracks."
+        "hint": "Levels tracks to a consistent loudness so quiet and loud songs play at a similar volume. Only affects analyzed tracks. Once a track has been leveled, the screen stays awake during playback until the player is closed, as it does with the equalizer and the visualizer."
       },
       "audioQuality": {
         "title": "Download Audio Quality",
@@ -2116,7 +2204,8 @@
         "cacheSize": "Cache size",
         "maxSize": "Max size",
         "clearing": "Clearing...",
-        "clearButton": "Clear Cache"
+        "unavailable": "Stream cache estimate unavailable",
+        "clearButton": "Clear streamed audio only"
       },
       "keepScreenOn": "Keep the screen on while playing",
       "keepScreenOnHint": "Uses more battery. Off by default; the screen can sleep and music keeps playing."
@@ -2184,12 +2273,9 @@
       "failedClearLibrary": "Failed to clear library",
       "processingFiles_one": "Processing {{count}} file...",
       "processingFiles_other": "Processing {{count}} files...",
-      "addedFiles_one": "Added {{count}} file successfully!",
-      "addedFiles_other": "Added {{count}} files successfully!",
-      "processingAudioFiles_one": "Processing {{count}} audio file...",
-      "processingAudioFiles_other": "Processing {{count}} audio files...",
-      "successfullyAdded_one": "Successfully added {{count}} file from folder!",
-      "successfullyAdded_other": "Successfully added {{count}} files from folder!"
+      "importSummary": "Added {{added}} · Skipped {{skipped}} · Failed {{failed}}",
+      "refreshFailed": "Files saved. Refresh the list instead of importing again.",
+      "readFailed": "Could not load local files. Try Refresh."
     },
     "confirmations": {
       "removeFile": "Remove this file from your library?",
@@ -2252,6 +2338,7 @@
     }
   },
   "appVersion": {
+    "unavailable": "Update status unavailable",
     "label": "SoundWave",
     "updateButton": "Update",
     "tooltip": "Update available",
@@ -2279,11 +2366,14 @@
     "add": "Add a passkey",
     "added": "Passkey added",
     "removed": "Passkey removed",
+    "refreshList": "Refresh list",
     "addedOn": "Added {{date}}",
     "lastUsed": "Last used {{date}}",
     "neverUsed": "Never used",
     "otherAddress": "Made for {{address}}",
     "removeLabel": "Remove passkey {{name}}",
+    "checkingAvailability": "Checking whether you can add a passkey…",
+    "retryAvailability": "Check again",
     "unavailableBrowser": "This browser does not support passkeys.",
     "unavailableHere": "Passkeys need this app to be opened from an HTTPS address with a domain name, or from localhost, and that address must be listed in SW_HOST or CORS_ALLOWED_ORIGINS.",
     "addDialog": {
@@ -2301,6 +2391,8 @@
     },
     "errors": {
       "generic": "Something went wrong with the passkey. Please try again.",
+      "availability": "Couldn’t check whether you can add a passkey.",
+      "listRefresh": "Couldn’t refresh the passkey list. It may be out of date.",
       "passkey_step_up_failed": "The password or code is incorrect.",
       "passkey_locked": "Too many failed attempts. Please try again later.",
       "passkey_refused": "The passkey was not accepted.",
@@ -2339,8 +2431,15 @@
       "downloadQueued": "This track is queued for download.",
       "alreadyDownloading": "This track is already downloading.",
       "alreadyInLibrary": "This track is already in your library.",
-      "subscribedToPlaylist": "Subscribed. The playlist appears shortly and its tracks download in the background.",
-      "subscribedToChannel": "Subscribed. The channel appears shortly and its tracks download in the background."
+      "subscriptionRequested": "Subscription requested. You will see here whether it worked."
+    },
+    "subscription": {
+      "created": "Subscribed. Automatic sync is enabled.",
+      "already_present": "You are already subscribed to this.",
+      "limit_reached": "Not subscribed: your subscription limit is reached.",
+      "failed": "Not subscribed: YouTube gave no details for this link. Check it and try again.",
+      "unknown": "The subscription is taking longer than expected. Check Channels or Playlists later.",
+      "tryAgain": "Try again"
     },
     "errors": {
       "refused": "This link could not be added. Check that it opens in a browser, then try again."
@@ -2403,6 +2502,64 @@
       "hide": "Hide",
       "show": "Show export progress",
       "retryFailed": "Retry failed ({{count}})"
+    }
+  },
+  "smartRules": {
+    "fields": {
+      "title": "Title",
+      "artist": "Artist",
+      "album": "Album",
+      "genre": "Genre",
+      "channel_name": "Channel name",
+      "year": "Year",
+      "play_count": "Play count",
+      "last_played": "Last played",
+      "downloaded_date": "Date added",
+      "duration": "Duration (seconds)",
+      "rating": "Rating (stars)",
+      "is_favorite": "Is favorite"
+    },
+    "operators": {
+      "contains": "Contains",
+      "not_contains": "Does not contain",
+      "equals": "Equals",
+      "not_equals": "Does not equal",
+      "starts_with": "Starts with",
+      "ends_with": "Ends with",
+      "greater_than": "Greater than",
+      "less_than": "Less than",
+      "greater_equal": "Greater than or equal",
+      "less_equal": "Less than or equal",
+      "between": "Between",
+      "in_last_days": "In the last N days",
+      "not_in_last_days": "Not in the last N days",
+      "before_date": "Before date",
+      "after_date": "After date",
+      "is_true": "Is true",
+      "is_false": "Is false",
+      "is_set": "Is set",
+      "is_not_set": "Is not set"
+    },
+    "orderBy": {
+      "title": "Title (A-Z)",
+      "-title": "Title (Z-A)",
+      "artist": "Artist (A-Z)",
+      "-artist": "Artist (Z-A)",
+      "channel_name": "Channel (A-Z)",
+      "-channel_name": "Channel (Z-A)",
+      "downloaded_date": "Date added (oldest first)",
+      "-downloaded_date": "Date added (newest first)",
+      "play_count": "Play count (least played)",
+      "-play_count": "Play count (most played)",
+      "last_played": "Last played (oldest first)",
+      "-last_played": "Last played (most recent)",
+      "duration": "Duration (shortest first)",
+      "-duration": "Duration (longest first)",
+      "year": "Year (oldest first)",
+      "-year": "Year (newest first)",
+      "rating": "Rating (lowest first)",
+      "-rating": "Rating (highest first)",
+      "random": "Random"
     }
   }
 }

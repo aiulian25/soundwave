@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Box,
@@ -41,7 +41,8 @@ import { useTranslation } from 'react-i18next';
 import { useConfirm } from '../components/ConfirmDialog';
 import { channelAPI } from '../api/client';
 import { fetchAllChannels } from '../utils/fetchAll';
-import { useSettings } from '../context/SettingsContext';
+import { SUBSCRIPTION_SETTLED_EVENT, trackSubscription } from '../utils/subscriptionRequests';
+import { SUBSCRIPTION_ORDER } from '../utils/accountData';
 import ScrollToTop from '../components/ScrollToTop';
 import ChannelCard from '../components/ChannelCard';
 import SortableItem from '../components/SortableItem';
@@ -61,6 +62,7 @@ interface Channel {
   status_display: string;
   error_message: string;
   active: boolean;
+  auto_disabled?: boolean;
   progress_percent: number;
 }
 
@@ -68,26 +70,27 @@ export default function ChannelsPage() {
   const navigate = useNavigate();
   const { t } = useTranslation();
   const { askToConfirm, confirmDialog } = useConfirm();
-  const { getExtraSetting, updateExtraSetting } = useSettings();
   const [channels, setChannels] = useState<Channel[]>([]);
   const [loading, setLoading] = useState(true);
+  const generation = useRef(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [changing, setChanging] = useState(false);
   const [openDialog, setOpenDialog] = useState(false);
   const [channelUrl, setChannelUrl] = useState('');
   const [error, setError] = useState('');
   const [selectedChannels, setSelectedChannels] = useState<Set<string>>(new Set());
   const [selectionMode, setSelectionMode] = useState(false);
   const [subscribing, setSubscribing] = useState(false);
-  const [successMessage, setSuccessMessage] = useState('');
+  const [notice, setNotice] = useState<{ message: string; severity: 'success' | 'info' | 'error' } | null>(null);
+  const showSuccess = (message: string) => setNotice({ message, severity: 'success' });
   const [pendingTasks, setPendingTasks] = useState<string[]>([]);
 
   // Drag and drop sorting with backend persistence
   const getChannelId = useCallback((channel: Channel) => channel.channel_id, []);
-  const { sortedItems: sortedChannels, handleDragEnd, resetOrder, hasCustomOrder } = useSortableItems({
+  const { sortedItems: sortedChannels, handleDragEnd, resetOrder, hasCustomOrder, canSort } = useSortableItems({
     items: channels,
-    storageKey: 'soundwave-channel-order',
+    storageKey: SUBSCRIPTION_ORDER.channel,
     getItemId: getChannelId,
-    getExtraSetting,
-    updateExtraSetting,
   });
 
   const sensors = useSensors(
@@ -108,21 +111,32 @@ export default function ChannelsPage() {
   );
 
   const loadChannels = async () => {
+    const request = ++generation.current;
+    setLoading(true);
     try {
       const data = await fetchAllChannels();
+      if (request !== generation.current) return;
       setChannels(data);
-    } catch (err) {
-      console.error('Failed to load channels:', err);
-      setChannels([]);
+      setLoadFailed(false);
+      const present = new Set(data.map(channel => channel.channel_id));
+      setSelectedChannels(previous => new Set([...previous].filter(id => present.has(id))));
+      if (!data.length) setSelectionMode(false);
+    } catch {
+      if (request === generation.current) setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (request === generation.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadChannels();
-    // No background polling - user can pull to refresh or wait for next visit
-    // This saves mobile battery and reduces server load
+    const reload = () => void loadChannels();
+    reload();
+    window.addEventListener('online', reload);
+    window.addEventListener(SUBSCRIPTION_SETTLED_EVENT, reload);
+    return () => {
+      window.removeEventListener('online', reload);
+      window.removeEventListener(SUBSCRIPTION_SETTLED_EVENT, reload);
+    };
   }, []);
 
   const handleSubscribe = async () => {
@@ -130,13 +144,14 @@ export default function ChannelsPage() {
     setSubscribing(true);
     try {
       const response = await channelAPI.subscribe({ url: channelUrl });
+      trackSubscription({ requestId: response.data?.request_id, kind: 'channel', link: channelUrl });
       const taskId = response.data?.task_id;
       
       // Extract channel name from URL for better UX
       const urlMatch = channelUrl.match(/@([^/?]+)/);
       const channelName = urlMatch ? `@${urlMatch[1]}` : t('channels.genericChannelName');
       
-      setSuccessMessage(t('channels.messages.subscribingToChannel', { channelName }));
+      showSuccess(t('channels.messages.subscribingToChannel', { channelName }));
       setChannelUrl('');
       setOpenDialog(false);
       
@@ -163,13 +178,49 @@ export default function ChannelsPage() {
   const handleUnsubscribe = async (channelId: string) => {
     const unsubscribe = { message: t('channels.confirm.unsubscribeOne'), confirmLabel: t('channels.actions.unsubscribe') };
     if (!(await askToConfirm(unsubscribe))) return;
-    
-    try {
-      await channelAPI.unsubscribe(channelId);
-      loadChannels();
-    } catch (err) {
-      console.error('Failed to unsubscribe:', err);
+    await removeChannels([channelId]);
+  };
+
+  const removeChannels = async (ids: string[]) => {
+    setChanging(true);
+    const results = await Promise.allSettled(ids.map(async id => channelAPI.unsubscribe(id)));
+    const failed = ids.filter((_, index) => results[index].status === 'rejected');
+    if (failed.length) {
+      setNotice({ message: t('channels.errors.unsubscribeFailed'), severity: 'error' });
     }
+    if (selectionMode) {
+      setSelectedChannels(new Set(failed));
+      if (!failed.length) setSelectionMode(false);
+    }
+    await loadChannels();
+    setChanging(false);
+  };
+
+  const handleSync = async (channel: Channel) => {
+    const name = channel.channel_name;
+    try {
+      await channelAPI.sync(channel.channel_id);
+      showSuccess(t('channels.messages.syncQueued', { name }));
+    } catch (err: any) {
+      if (err.response?.status === 409) {
+        setNotice({ message: t('channels.messages.syncBusy', { name }), severity: 'info' });
+      } else {
+        setNotice({ message: t('channels.errors.syncFailed', { name }), severity: 'error' });
+      }
+    }
+    await loadChannels();
+  };
+
+  const handleResume = async (channelId: string) => {
+    setChanging(true);
+    try {
+      await channelAPI.resume(channelId);
+      showSuccess(t('channels.messages.resumed'));
+    } catch {
+      setNotice({ message: t('channels.errors.resumeFailed'), severity: 'error' });
+    }
+    await loadChannels();
+    setChanging(false);
   };
 
   const handleBulkDelete = async () => {
@@ -180,18 +231,7 @@ export default function ChannelsPage() {
       confirmLabel: t('channels.actions.unsubscribe'),
     };
     if (!(await askToConfirm(unsubscribeAll))) return;
-    
-    try {
-      // Delete all selected channels
-      await Promise.all(
-        Array.from(selectedChannels).map(channelId => channelAPI.unsubscribe(channelId))
-      );
-      setSelectedChannels(new Set());
-      setSelectionMode(false);
-      loadChannels();
-    } catch (err) {
-      console.error('Failed to bulk delete:', err);
-    }
+    await removeChannels([...selectedChannels]);
   };
 
   const toggleChannelSelection = (channelId: string) => {
@@ -225,7 +265,7 @@ export default function ChannelsPage() {
           <Typography variant="h4" fontWeight="bold">
             {t('channels.title')}
           </Typography>
-          {hasCustomOrder && (
+          {canSort && hasCustomOrder && (
             <Tooltip title={t('channels.actions.resetOrder')}>
               <IconButton size="small" onClick={resetOrder} sx={{ opacity: 0.7 }}>
                 <ResetIcon fontSize="small" />
@@ -308,11 +348,17 @@ export default function ChannelsPage() {
             size="small"
             startIcon={<DeleteSweepIcon />}
             onClick={handleBulkDelete}
-            disabled={selectedChannels.size === 0}
+            disabled={selectedChannels.size === 0 || changing || loadFailed || loading}
           >
             {t('channels.actions.deleteSelected')}
           </Button>
         </Box>
+      )}
+
+      {loadFailed && (
+        <Alert severity="error" action={<Button onClick={loadChannels} disabled={loading}>{t('activity.retry')}</Button>}>
+          {t('channels.errors.loadFailed')}
+        </Alert>
       )}
 
       {/* Channels Grid with Drag and Drop */}
@@ -325,14 +371,16 @@ export default function ChannelsPage() {
           items={sortedChannels.map(c => c.channel_id)}
           strategy={rectSortingStrategy}
         >
-          <Grid container spacing={3}>
+          <Grid container spacing={3} ref={(node: HTMLDivElement | null) => { node?.toggleAttribute('inert', changing || loadFailed || loading); }}>
             {sortedChannels.map((channel) => (
               <Grid item xs={12} sm={6} md={4} lg={3} key={channel.channel_id}>
-                <SortableItem id={channel.channel_id} disabled={selectionMode}>
+                <SortableItem id={channel.channel_id} disabled={selectionMode || !canSort}>
                   <ChannelCard
                     channel={channel}
                     selectionMode={selectionMode}
                     isSelected={selectedChannels.has(channel.channel_id)}
+                    onSync={() => handleSync(channel)}
+                    onResume={() => handleResume(channel.channel_id)}
                     onDelete={() => handleUnsubscribe(channel.channel_id)}
                     onClick={() => navigate(`/channels/${channel.channel_id}`)}
                     onToggleSelect={() => toggleChannelSelection(channel.channel_id)}
@@ -345,7 +393,7 @@ export default function ChannelsPage() {
       </DndContext>
 
       {/* Empty State */}
-      {!loading && channels.length === 0 && (
+      {!loading && !loadFailed && channels.length === 0 && (
         <Box
           sx={{
             textAlign: 'center',
@@ -402,19 +450,19 @@ export default function ChannelsPage() {
         </DialogActions>
       </Dialog>
 
-      {/* Success Snackbar */}
+      {/* Channel action feedback */}
       <Snackbar
-        open={!!successMessage}
+        open={!!notice}
         autoHideDuration={6000}
-        onClose={() => setSuccessMessage('')}
+        onClose={() => setNotice(null)}
         anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
       >
         <Alert 
-          onClose={() => setSuccessMessage('')} 
-          severity="success" 
+          onClose={() => setNotice(null)}
+          severity={notice?.severity}
           sx={{ width: '100%' }}
         >
-          {successMessage}
+          {notice?.message}
         </Alert>
       </Snackbar>
       

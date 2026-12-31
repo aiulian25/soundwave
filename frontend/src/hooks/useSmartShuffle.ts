@@ -1,3 +1,4 @@
+import { playbackKey } from '../utils/playbackKey';
 /**
  * Smart Shuffle Hook - Avoids recently played songs in shuffle mode
  * Keeps track of play history and ensures better shuffle distribution
@@ -5,60 +6,57 @@
 
 import { useState, useCallback, useEffect, useRef } from 'react';
 import type { Audio } from '../types';
+import { dataOwner, pendingLogout, PLAY_HISTORY_KEY } from '../utils/accountData';
 
 interface SmartShuffleOptions {
+  accountId: number | null;
   historySize?: number; // Number of recently played songs to avoid
   enabled?: boolean;
 }
 
 const DEFAULT_HISTORY_SIZE = 10; // Avoid last 10 songs by default
-const STORAGE_KEY = 'soundwave_play_history';
 
-export const useSmartShuffle = (options: SmartShuffleOptions = {}) => {
-  const { historySize = DEFAULT_HISTORY_SIZE, enabled = true } = options;
-  const [playHistory, setPlayHistory] = useState<number[]>([]);
-  const historyRef = useRef<number[]>([]);
+export const useSmartShuffle = ({ accountId, historySize = DEFAULT_HISTORY_SIZE, enabled = true }: SmartShuffleOptions) => {
+  const owner = accountId === null ? null : String(accountId);
+  const ownsHistory = useCallback(() =>
+    owner !== null && owner === dataOwner() && !pendingLogout(), [owner]);
+  const [playHistory, setPlayHistory] = useState<(string | number)[]>([]);
+  const historyRef = useRef<(string | number)[]>([]);
 
-  // Load history from localStorage on mount
+  // The app survives logout. Replace both copies even when the new owner has no history.
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          setPlayHistory(parsed.slice(-historySize));
-          historyRef.current = parsed.slice(-historySize);
-        }
+    let recent: (string | number)[] = [];
+    if (ownsHistory()) {
+      try {
+        const saved = JSON.parse(localStorage.getItem(PLAY_HISTORY_KEY) ?? '[]');
+        if (Array.isArray(saved)) recent = saved.slice(-historySize);
+      } catch (e) {
+        console.error('Failed to load play history:', e);
       }
-    } catch (e) {
-      console.error('Failed to load play history:', e);
     }
-  }, [historySize]);
+    historyRef.current = recent;
+    setPlayHistory(recent);
+  }, [ownsHistory, historySize]);
 
-  // Save history to localStorage when it changes
-  useEffect(() => {
+  // Only an explicit play can write history. A delayed effect must never recreate a cleared key.
+  const addToHistory = useCallback((audioId: number | string) => {
+    if (!ownsHistory()) return;
+    const recent = [...historyRef.current.filter(id => id !== audioId), audioId].slice(-historySize);
+    historyRef.current = recent;
+    setPlayHistory(recent);
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(playHistory));
-      historyRef.current = playHistory;
+      localStorage.setItem(PLAY_HISTORY_KEY, JSON.stringify(recent));
     } catch (e) {
       console.error('Failed to save play history:', e);
     }
-  }, [playHistory]);
+  }, [ownsHistory, historySize]);
 
-  // Add a song to play history
-  const addToHistory = useCallback((audioId: number) => {
-    setPlayHistory(prev => {
-      const newHistory = [...prev.filter(id => id !== audioId), audioId];
-      // Keep only the last N songs
-      return newHistory.slice(-historySize);
-    });
-  }, [historySize]);
-
-  // Clear play history
   const clearHistory = useCallback(() => {
+    if (!ownsHistory()) return;
+    historyRef.current = [];
     setPlayHistory([]);
-    localStorage.removeItem(STORAGE_KEY);
-  }, []);
+    localStorage.removeItem(PLAY_HISTORY_KEY);
+  }, [ownsHistory]);
 
   // Get smart shuffled next track from a queue
   const getSmartShuffledNext = useCallback((
@@ -81,7 +79,7 @@ export const useSmartShuffle = (options: SmartShuffleOptions = {}) => {
     if (enabled && currentHistory.length > 0) {
       // Filter out recently played tracks
       const notRecentlyPlayed = availableTracks.filter(
-        t => !currentHistory.includes(t.audio.id)
+        t => !currentHistory.includes(playbackKey(t.audio))
       );
 
       // If we have non-recently-played tracks, prefer those
@@ -112,7 +110,7 @@ export const useSmartShuffle = (options: SmartShuffleOptions = {}) => {
 
     // If we have a start audio, put it first
     if (startWithAudio) {
-      const startIndex = remaining.findIndex(a => a.id === startWithAudio.id);
+      const startIndex = remaining.findIndex(a => playbackKey(a) === playbackKey(startWithAudio));
       if (startIndex !== -1) {
         result.push(remaining.splice(startIndex, 1)[0]);
       }
@@ -126,7 +124,7 @@ export const useSmartShuffle = (options: SmartShuffleOptions = {}) => {
         // Find tracks not in recent history
         const notRecentIndices = remaining
           .map((audio, index) => ({ audio, index }))
-          .filter(t => !currentHistory.includes(t.audio.id))
+          .filter(t => !currentHistory.includes(playbackKey(t.audio)))
           .map(t => t.index);
 
         if (notRecentIndices.length > 0) {

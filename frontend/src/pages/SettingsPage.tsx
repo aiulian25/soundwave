@@ -34,12 +34,12 @@ import FastForwardIcon from '@mui/icons-material/FastForward';
 import HighQualityIcon from '@mui/icons-material/HighQuality';
 import GraphicEqIcon from '@mui/icons-material/GraphicEq';
 import CachedIcon from '@mui/icons-material/Cached';
-import DeleteSweepIcon from '@mui/icons-material/DeleteSweep';
+import StreamCacheStats from '../components/StreamCacheStats';
 import SyncIcon from '@mui/icons-material/Sync';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { userAPI } from '../api/client';
-import { audioCache, AUDIO_CACHE_CONFIG } from '../utils/audioCache';
+import { audioCache } from '../utils/audioCache';
 import { useThemeContext } from '../AppWithTheme';
 import { ThemeMode, themeNames } from '../theme/theme';
 import ThemePreview from '../components/ThemePreview';
@@ -55,10 +55,9 @@ import { useCookieHealth } from '../hooks/useCookieHealth';
 import { useSettings } from '../context/SettingsContext';
 import type { AudioQuality } from '../hooks/useUserSettings';
 import { visualizerThemes } from '../config/visualizerThemes';
+import { AUTHENTICATOR_CODE_LENGTH, BACKUP_CODE_LENGTH } from '../utils/twoFactorCode';
 import { useTranslation } from 'react-i18next';
 
-const AUTHENTICATOR_CODE_LENGTH = 6;
-const BACKUP_CODE_LENGTH = 14;
 const UNAUTHORIZED_STATUS = 401;
 const BAD_REQUEST_STATUS = 400;
 const TOO_MANY_REQUESTS_STATUS = 429;
@@ -81,8 +80,10 @@ export default function SettingsPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const { themeMode, setThemeMode } = useThemeContext();
-  const { settings, updateSetting, updateExtraSetting, getExtraSetting } = useSettings();
-  const [twoFactorStatus, setTwoFactorStatus] = useState<TwoFactorStatus>({ enabled: false, backup_codes_count: 0 });
+  const { settings, restorePending, updateSetting, updateExtraSetting, getExtraSetting } = useSettings();
+  const statusRequest = useRef(0);
+  const [factorRead, setFactorRead] = useState<TwoFactorStatus | 'loading' | 'failed'>('loading');
+  const twoFactorStatus = typeof factorRead === 'object' ? factorRead : null;
   const [setupDialogOpen, setSetupDialogOpen] = useState(false);
   const [disableDialogOpen, setDisableDialogOpen] = useState(false);
   const [setupData, setSetupData] = useState<TwoFactorSetup | null>(null);
@@ -96,7 +97,7 @@ export default function SettingsPage() {
   const [isAdmin, setIsAdmin] = useState(false);
   
   // Cache stats state
-  const [cacheStats, setCacheStats] = useState<{ count: number; totalSize: number } | null>(null);
+  const [cacheStats, setCacheStats] = useState<{ count: number; totalSize: number | null } | null>();
   const [clearingCache, setClearingCache] = useState(false);
   
   const cookieHealth = useCookieHealth();
@@ -117,12 +118,15 @@ export default function SettingsPage() {
       const stats = await audioCache.getCacheStats();
       setCacheStats(stats);
     } catch (err) {
+      setCacheStats(null);
       console.error('Failed to load cache stats:', err);
     }
   };
   
   const handleClearCache = async () => {
     setClearingCache(true);
+    setError('');
+    setSuccess('');
     try {
       await audioCache.clearCache();
       await loadCacheStats();
@@ -144,11 +148,19 @@ export default function SettingsPage() {
   };
 
   const loadTwoFactorStatus = async () => {
+    const request = ++statusRequest.current;
+    setFactorRead('loading');
     try {
-      const response = await userAPI.twoFactorStatus();
-      setTwoFactorStatus(response.data);
-    } catch (err) {
-      console.error('Failed to load 2FA status:', err);
+      const { data } = await userAPI.twoFactorStatus();
+      if (request !== statusRequest.current) return;
+      if (typeof data?.enabled !== 'boolean' || !Number.isSafeInteger(data.backup_codes_count)
+        || data.backup_codes_count < 0) {
+        setFactorRead('failed');
+        return;
+      }
+      setFactorRead(data);
+    } catch {
+      if (request === statusRequest.current) setFactorRead('failed');
     }
   };
 
@@ -266,7 +278,7 @@ export default function SettingsPage() {
       )}
 
       {/* Appearance Settings */}
-      <Card sx={{ bgcolor: 'background.paper', mb: 1.5 }}>
+      <Card component="fieldset" disabled={restorePending} sx={{ bgcolor: 'background.paper', mx: 0, mt: 0, mb: 1.5, p: 0, border: 0, minWidth: 0 }}>
         <CardContent>
           <Box sx={{ display: 'flex', alignItems: 'center', mb: 1.5 }}>
             <PaletteIcon sx={{ mr: 1, color: 'primary.main', fontSize: '1.25rem' }} />
@@ -301,7 +313,7 @@ export default function SettingsPage() {
                   name={name}
                   mode={mode as ThemeMode}
                   isSelected={themeMode === mode}
-                  onClick={() => setThemeMode(mode as ThemeMode)}
+                  onClick={() => !restorePending && setThemeMode(mode as ThemeMode)}
                 />
               </Grid>
             ))}
@@ -338,7 +350,7 @@ export default function SettingsPage() {
       </Card>
 
       {/* Visualizer Settings */}
-      <Card sx={{ bgcolor: 'background.paper', mb: 1.5 }}>
+      <Card component="fieldset" disabled={restorePending} sx={{ bgcolor: 'background.paper', mx: 0, mt: 0, mb: 1.5, p: 0, border: 0, minWidth: 0 }}>
         <CardContent>
           <Box sx={{ display: 'flex', alignItems: 'center', mb: 1.5 }}>
             <EqualizerIcon sx={{ mr: 1, color: 'primary.main', fontSize: '1.25rem' }} />
@@ -403,7 +415,7 @@ export default function SettingsPage() {
       {/* PWA Settings */}
       <PWASettingsCard />
 
-      <PasskeySettings twoFactorEnabled={twoFactorStatus.enabled} />
+      <PasskeySettings twoFactorEnabled={twoFactorStatus?.enabled ?? null} />
 
       {/* Security Settings */}
       <Card sx={{ bgcolor: 'background.paper', mb: 1.5 }}>
@@ -419,72 +431,84 @@ export default function SettingsPage() {
             {t('settings.twoFactor.description')}
           </Typography>
 
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mb: 1.5 }}>
-            <Chip
-              label={twoFactorStatus.enabled ? t('settings.twoFactor.enabled') : t('settings.twoFactor.disabled')}
-              color={twoFactorStatus.enabled ? 'success' : 'default'}
-              size="small"
-            />
-            {twoFactorStatus.enabled && (
-              <Typography variant="caption" color="text.secondary">
-                {t('settings.twoFactor.backupCodesRemaining', { count: twoFactorStatus.backup_codes_count })}
-              </Typography>
-            )}
-          </Box>
-
-          <Stack spacing={1.5}>
-            {!twoFactorStatus.enabled ? (
-              <Button
-                variant="contained"
-                size="small"
-                onClick={() => askForProof('setup')}
-                startIcon={<SecurityIcon />}
-              >
-                {t('settings.twoFactor.enableButton')}
-              </Button>
-            ) : (
-              <>
-                <Button
-                  variant="outlined"
-                  color="error"
-                  onClick={() => setDisableDialogOpen(true)}
-                >
-                  {t('settings.twoFactor.disableButton')}
-                </Button>
-                <Divider />
-                <Box>
-                  <Typography variant="subtitle2" sx={{ mb: 1 }}>
-                    {t('settings.twoFactor.backupCodesTitle')}
+          {factorRead === 'loading' && <Typography role="status">{t('settings.twoFactor.checking')}</Typography>}
+          {factorRead === 'failed' && (
+            <Alert severity="warning" action={
+              <Button color="inherit" onClick={loadTwoFactorStatus}>{t('common.retry')}</Button>
+            }>
+              {t('settings.twoFactor.statusFailed')}
+            </Alert>
+          )}
+          {twoFactorStatus && (
+            <>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mb: 1.5 }}>
+                <Chip
+                  label={twoFactorStatus.enabled ? t('settings.twoFactor.enabled') : t('settings.twoFactor.disabled')}
+                  color={twoFactorStatus.enabled ? 'success' : 'default'}
+                  size="small"
+                />
+                {twoFactorStatus.enabled && (
+                  <Typography variant="caption" color="text.secondary">
+                    {t('settings.twoFactor.backupCodesRemaining', { count: twoFactorStatus.backup_codes_count })}
                   </Typography>
-                  <Stack direction="row" spacing={1}>
+                )}
+              </Box>
+
+              <Stack spacing={1.5}>
+                {!twoFactorStatus.enabled ? (
+                  <Button
+                    variant="contained"
+                    size="small"
+                    onClick={() => askForProof('setup')}
+                    startIcon={<SecurityIcon />}
+                  >
+                    {t('settings.twoFactor.enableButton')}
+                  </Button>
+                ) : (
+                  <>
                     <Button
                       variant="outlined"
-                      size="small"
-                      startIcon={<DownloadIcon />}
-                      onClick={handleDownloadCodes}
+                      color="error"
+                      onClick={() => setDisableDialogOpen(true)}
                     >
-                      {t('settings.twoFactor.downloadCodesButton')}
+                      {t('settings.twoFactor.disableButton')}
                     </Button>
-                    <Button
-                      variant="outlined"
-                      size="small"
-                      startIcon={<RefreshIcon />}
-                      onClick={() => askForProof('regenerate')}
-                    >
-                      {t('settings.twoFactor.regenerateCodesButton')}
-                    </Button>
-                  </Stack>
-                </Box>
-              </>
-            )}
-          </Stack>
+                    <Divider />
+                    <Box>
+                      <Typography variant="subtitle2" sx={{ mb: 1 }}>
+                        {t('settings.twoFactor.backupCodesTitle')}
+                      </Typography>
+                      <Stack direction="row" spacing={1}>
+                        <Button
+                          variant="outlined"
+                          size="small"
+                          startIcon={<DownloadIcon />}
+                          onClick={handleDownloadCodes}
+                        >
+                          {t('settings.twoFactor.downloadCodesButton')}
+                        </Button>
+                        <Button
+                          variant="outlined"
+                          size="small"
+                          startIcon={<RefreshIcon />}
+                          onClick={() => askForProof('regenerate')}
+                        >
+                          {t('settings.twoFactor.regenerateCodesButton')}
+                        </Button>
+                      </Stack>
+                    </Box>
+                  </>
+                )}
+              </Stack>
+            </>
+          )}
         </CardContent>
       </Card>
 
       <ApiKeysCard onSuccess={showSuccessFor} onError={setError} />
 
       {/* Playback Settings */}
-      <Card sx={{ bgcolor: 'background.paper', mb: 1.5 }}>
+      <Card component="fieldset" disabled={restorePending} sx={{ bgcolor: 'background.paper', mx: 0, mt: 0, mb: 1.5, p: 0, border: 0, minWidth: 0 }}>
         <CardContent>
           <Box sx={{ display: 'flex', alignItems: 'center', mb: 1.5 }}>
             <SpeedIcon sx={{ mr: 1, color: 'primary.main', fontSize: '1.25rem' }} />
@@ -709,58 +733,7 @@ export default function SettingsPage() {
               sx={{ mb: 1, display: 'block' }}
             />
             
-            {/* Cache Statistics */}
-            {cacheStats && (
-              <Box sx={{ 
-                mt: 2, 
-                p: 2, 
-                bgcolor: 'rgba(255,255,255,0.03)', 
-                borderRadius: 2,
-                border: '1px solid',
-                borderColor: 'divider'
-              }}>
-                <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1 }}>
-                  {t('settings.playback.cacheStats.title')}
-                </Typography>
-                <Box sx={{ display: 'flex', gap: 3, mb: 1.5 }}>
-                  <Box>
-                    <Typography variant="h6" fontWeight={600} color="primary.main">
-                      {cacheStats.count}
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      {t('settings.playback.cacheStats.cachedTracks')}
-                    </Typography>
-                  </Box>
-                  <Box>
-                    <Typography variant="h6" fontWeight={600} color="primary.main">
-                      {(cacheStats.totalSize / 1024 / 1024).toFixed(1)} MB
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      {t('settings.playback.cacheStats.cacheSize')}
-                    </Typography>
-                  </Box>
-                  <Box>
-                    <Typography variant="h6" fontWeight={600} color="text.secondary">
-                      {(AUDIO_CACHE_CONFIG.maxCacheSize / 1024 / 1024).toFixed(0)} MB
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      {t('settings.playback.cacheStats.maxSize')}
-                    </Typography>
-                  </Box>
-                </Box>
-                <Button
-                  variant="outlined"
-                  size="small"
-                  color="error"
-                  startIcon={<DeleteSweepIcon />}
-                  onClick={handleClearCache}
-                  disabled={clearingCache || cacheStats.count === 0}
-                  sx={{ mt: 1 }}
-                >
-                  {clearingCache ? t('settings.playback.cacheStats.clearing') : t('settings.playback.cacheStats.clearButton')}
-                </Button>
-              </Box>
-            )}
+            <StreamCacheStats cacheStats={cacheStats} clearingCache={clearingCache} handleClearCache={handleClearCache} />
           </Box>
         </CardContent>
       </Card>
@@ -791,7 +764,7 @@ export default function SettingsPage() {
       {/* Setup 2FA Dialog */}
       <Dialog open={setupDialogOpen} onClose={() => setSetupDialogOpen(false)} maxWidth="sm" fullWidth>
         <DialogTitle>
-          {t(twoFactorStatus.enabled ? 'settings.twoFactor.backupCodesTitle' : 'settings.twoFactor.setupDialog.title')}
+          {t(setupData?.secret === '' ? 'settings.twoFactor.backupCodesTitle' : 'settings.twoFactor.setupDialog.title')}
         </DialogTitle>
         <DialogContent>
           {setupData && (
@@ -874,7 +847,7 @@ export default function SettingsPage() {
                     {t('settings.twoFactor.downloadCodesButton')}
                   </Button>
 
-                  {!twoFactorStatus.enabled && (
+                  {setupData.secret !== '' && (
                     <Button
                       fullWidth
                       variant="text"
@@ -890,7 +863,7 @@ export default function SettingsPage() {
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setSetupDialogOpen(false)}>
-            {t(twoFactorStatus.enabled ? 'common.close' : 'common.cancel')}
+            {t(setupData?.secret === '' ? 'common.close' : 'common.cancel')}
           </Button>
           {!showBackupCodes && (
             <Button onClick={handleVerify2FA} variant="contained" disabled={verificationCode.length !== 6}>
@@ -961,7 +934,7 @@ export default function SettingsPage() {
             <Button
               variant="contained"
               startIcon={<GroupIcon />}
-              onClick={() => navigate('/admin/users')}
+              onClick={() => navigate('/settings/users')}
               fullWidth
               sx={{
                 minHeight: { xs: '44px', sm: '48px' },

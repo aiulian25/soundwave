@@ -1,14 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { DATA_OWNER_KEY, retireAccountRequests } from './accountRequests';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fakes = vi.hoisted(() => ({
   stored: new Map<string, any>(),
   send: vi.fn(),
-  owner: '7' as string | null,
   saveFails: false,
 }));
 
 vi.mock('../api/client', () => ({ statsAPI: { recordListening: fakes.send } }));
-vi.mock('./accountData', () => ({ dataOwner: () => fakes.owner }));
 vi.mock('./offlineStorage', () => ({
   offlineStorage: {
     saveListeningEvent: async (event: any) => {
@@ -34,9 +33,11 @@ beforeEach(() => {
   fakes.stored.clear();
   fakes.send.mockReset();
   fakes.send.mockResolvedValue({ data: {} });
-  fakes.owner = '7';
+  localStorage.setItem(DATA_OWNER_KEY, '7');
   fakes.saveFails = false;
 });
+
+afterEach(() => localStorage.removeItem(DATA_OWNER_KEY));
 
 describe('listening outbox', () => {
   it('removes an event once the server has it', async () => {
@@ -46,6 +47,19 @@ describe('listening outbox', () => {
     expect(sentBodies()[0]).toMatchObject(PLAY);
     expect(sentBodies()[0].event_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(sentBodies()[0]).not.toHaveProperty('owner');
+    expect(fakes.stored.size).toBe(0);
+  });
+
+  it('retires a lost reply after history was cleared without replaying awards', async () => {
+    const notify = vi.fn();
+    fakes.send.mockRejectedValueOnce(networkDown()).mockResolvedValueOnce({ data: { cleared: true } });
+    await recordListeningEvent(PLAY, notify);
+    expect(fakes.stored.size).toBe(1);
+    await flushListeningEvents(notify);
+    await flushListeningEvents(notify);
+    expect(fakes.send).toHaveBeenCalledTimes(2);
+    expect(sentBodies()[1]).toEqual(sentBodies()[0]);
+    expect(notify).not.toHaveBeenCalled();
     expect(fakes.stored.size).toBe(0);
   });
 
@@ -110,7 +124,7 @@ describe('listening outbox', () => {
     waiting('first', '2026-01-01T00:00:00Z');
     waiting('second', '2026-01-02T00:00:00Z');
     fakes.send.mockImplementationOnce(async () => {
-      fakes.owner = '8';
+      localStorage.setItem(DATA_OWNER_KEY, '8');
       throw answered(500);
     });
     await flushListeningEvents();
@@ -148,6 +162,26 @@ describe('listening outbox', () => {
     await recordListeningEvent(PLAY);
 
     expect(fakes.send).toHaveBeenCalledOnce();
+  });
+
+  it('ignores awards returned after an account change', async () => {
+    const notify = vi.fn();
+    fakes.send.mockImplementationOnce(async () => {
+      localStorage.setItem(DATA_OWNER_KEY, '8');
+      return { data: { new_achievements: [{ id: 1 }] } };
+    });
+    await recordListeningEvent(PLAY, notify);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('drops a response from an earlier session of the same listener', async () => {
+    const notify = vi.fn();
+    fakes.send.mockImplementationOnce(async () => {
+      retireAccountRequests();
+      return { data: { new_achievements: [{ id: 1 }] } };
+    });
+    await recordListeningEvent(PLAY, notify);
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it('passes new achievements on', async () => {

@@ -13,6 +13,7 @@ export interface Audio {
   channel_name?: string;
   duration: number;
   file_path?: string;
+  downloaded?: boolean;
   file_size: number;
   thumbnail_url?: string;
   published_date?: string;
@@ -116,7 +117,7 @@ export interface User {
   username: string;
   email: string;
   date_joined: string;
-  last_login: string;
+  last_login: string | null;
   password_change_required?: boolean;
 }
 

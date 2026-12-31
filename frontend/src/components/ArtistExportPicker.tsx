@@ -25,6 +25,7 @@ import { formatDuration } from '../utils/formatDuration';
 import type { ExportableTrack, TrackExportOptions } from '../utils/trackExport';
 import BulkExportOptionsDialog from './BulkExportOptionsDialog';
 
+const DISPLAY_BATCH = 50;
 const BYTES_PER_MEGABYTE = 1024 * 1024;
 
 interface ArtistTrack extends ExportableTrack {
@@ -44,23 +45,43 @@ export default function ArtistExportPicker({ artistName, onBack }: ArtistExportP
   const [tracks, setTracks] = useState<ArtistTrack[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [visible, setVisible] = useState(DISPLAY_BATCH);
   const [filter, setFilter] = useState('');
   const [choosingOptions, setChoosingOptions] = useState(false);
 
   useEffect(() => {
-    let current = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     setTracks(null);
     setLoadFailed(false);
-    artistAPI
-      .tracks(artistName)
-      .then((response) => {
-        if (!current) return;
-        const loaded: ArtistTrack[] = response.data.data;
-        setTracks(loaded);
-        setSelectedIds(new Set(loaded.map((track) => track.youtube_id)));
-      })
-      .catch(() => current && setLoadFailed(true));
-    return () => { current = false; };
+    setFilter('');
+    setVisible(DISPLAY_BATCH);
+    setChoosingOptions(false);
+
+    async function load() {
+      const loaded = new Map<string, ArtistTrack>();
+      let total: number | undefined;
+      for (let page = 1; !signal.aborted; page++) {
+        const { data } = await artistAPI.tracks(artistName, page, signal);
+        if (signal.aborted) return;
+        total ??= data.count;
+        for (const track of data.data as ArtistTrack[]) loaded.set(track.youtube_id, track);
+        if (total !== data.count || (data.page != null && data.page !== page)) {
+          throw new Error('Artist list changed');
+        }
+        if (data.next == null) {
+          if (total != null && loaded.size !== total) throw new Error('Incomplete artist list');
+          setTracks([...loaded.values()]);
+          setSelectedIds(new Set(loaded.keys()));
+          return;
+        }
+        if (data.next !== page + 1 || !data.data.length || total == null || page >= total) {
+          throw new Error('Invalid artist continuation');
+        }
+      }
+    }
+    load().catch(() => { if (!signal.aborted) setLoadFailed(true); });
+    return () => controller.abort();
   }, [artistName]);
 
   const shownTracks = useMemo(() => {
@@ -101,7 +122,7 @@ export default function ArtistExportPicker({ artistName, onBack }: ArtistExportP
         <TextField
           size="small"
           value={filter}
-          onChange={(event) => setFilter(event.target.value)}
+          onChange={(event) => { setFilter(event.target.value); setVisible(DISPLAY_BATCH); }}
           placeholder={t('bulkExport.picker.filter')}
           inputProps={{ 'aria-label': t('bulkExport.picker.filter') }}
           InputProps={{ startAdornment: <InputAdornment position="start"><FilterListIcon fontSize="small" /></InputAdornment> }}
@@ -132,7 +153,7 @@ export default function ArtistExportPicker({ artistName, onBack }: ArtistExportP
                   primaryTypographyProps={{ fontWeight: 600 }}
                 />
               </ListItemButton>
-              {shownTracks.map((track) => (
+              {shownTracks.slice(0, visible).map((track) => (
                 <ListItemButton key={track.youtube_id} onClick={() => toggle(track.youtube_id)}>
                   <ListItemIcon sx={{ minWidth: 40 }}>
                     <Checkbox edge="start" tabIndex={-1} disableRipple checked={selectedIds.has(track.youtube_id)} />
@@ -144,6 +165,9 @@ export default function ArtistExportPicker({ artistName, onBack }: ArtistExportP
                 </ListItemButton>
               ))}
             </List>
+            {visible < shownTracks.length && (
+              <Button onClick={() => setVisible(visible + DISPLAY_BATCH)}>{t('search.loadMore')}</Button>
+            )}
           </Paper>
 
           <Paper

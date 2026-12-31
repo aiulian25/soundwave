@@ -4,6 +4,10 @@ import LanguageDetector from 'i18next-browser-languagedetector';
 import { initReactI18next } from 'react-i18next';
 import { APP_VERSION } from './version';
 
+i18n.on('languageChanged', language => {
+  document.documentElement.lang = language.split('-')[0] === 'ro' ? 'ro' : 'en';
+});
+
 i18n
   .use(HttpBackend)
   .use(LanguageDetector)

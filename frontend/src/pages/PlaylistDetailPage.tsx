@@ -1,3 +1,4 @@
+import { useTrackEdits } from '../hooks/useFavoriteEdits';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Box,
@@ -29,13 +30,15 @@ import {
 import { useTranslation } from 'react-i18next';
 import { formatDuration } from '../utils/formatDuration';
 import { useParams, useNavigate } from 'react-router-dom';
-import { playlistAPI, audioAPI } from '../api/client';
+import { playlistAPI } from '../api/client';
+import { downloadOriginalTracks } from '../utils/trackExport';
 import { fetchPlaylistItems } from '../utils/fetchAll';
 import PlaylistExportDialog from '../components/PlaylistExportDialog';
 import DownloadDialog from '../components/DownloadDialog';
 import { usePWA, CacheProgress } from '../context/PWAContext';
 import { offlineStorage } from '../utils/offlineStorage';
-import { offlineAudioUrl, removeOfflinePlaylist, saveOfflinePlaylist, verifiedOfflinePlaylist, withPlaylistSave } from '../utils/offlineLibrary';
+import { captureAccountRequest } from '../utils/accountRequests';
+import { PlaylistRemovalBlocked, offlineAudioUrl, removeOfflinePlaylist, saveOfflinePlaylist, verifiedOfflinePlaylist, withPlaylistSave } from '../utils/offlineLibrary';
 import { audioCache } from '../utils/audioCache';
 import TrackActionsMenu from '../components/TrackActionsMenu';
 import TrackTable from '../components/TrackTable';
@@ -46,7 +49,11 @@ interface PlaylistItem {
   position: number;
   added_date: string;
   audio: Audio;
+  file_available?: boolean;
 }
+
+// Older servers and verified offline manifests predate the per-item flag.
+const available = (item: PlaylistItem) => item.file_available ?? Boolean(item.audio.file_path);
 
 // A playlist the user builds by hand; a subscribed one mirrors YouTube and would be refilled by sync.
 const CUSTOM_PLAYLIST_TYPE = 'custom';
@@ -59,6 +66,7 @@ interface PlaylistDetail {
   channel_name: string;
   thumbnail_url: string;
   subscribed: boolean;
+  offline?: boolean;
   playlist_type?: 'youtube' | 'custom';
   item_count: number;
   remote_total?: number | null;
@@ -83,12 +91,14 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
   const { playlistId } = useParams<{ playlistId: string }>();
   const navigate = useNavigate();
   const { t, i18n } = useTranslation();
-  const { isOnline, cachePlaylist, cancelPlaylistCache, removePlaylistCache, cacheSize } = usePWA();
+  const { offlineSupport, isOnline, cachePlaylist, cancelPlaylistCache, removePlaylistCache, cacheSize } = usePWA();
   const [playlist, setPlaylist] = useState<PlaylistDetail | null>(null);
   const [loading, setLoading] = useState(true);
   // A long playlist shows its first tracks at once; what needs every track waits for this.
   const [itemsComplete, setItemsComplete] = useState(false);
-  const latestLoad = useRef(0);
+  const latestLoad = useRef<symbol>();
+  const activeId = useRef(playlistId);
+  const recheckTimer = useRef<number>();
   const [error, setError] = useState('');
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState('');
@@ -96,6 +106,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
   const [exportTrackId, setExportTrackId] = useState<string | null>(null);
   const [isOfflineAvailable, setIsOfflineAvailable] = useState(false);
   const [isDownloadingOffline, setIsDownloadingOffline] = useState(false);
+  const [account] = useState(captureAccountRequest);
   const [offlineProgress, setOfflineProgress] = useState<CacheProgress | null>(null);
   const [offlineTracks, setOfflineTracks] = useState<Set<string>>(new Set());
   const [offlineCounts, setOfflineCounts] = useState({ available: 0, missing: 0 });
@@ -104,6 +115,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
   const checkOfflineTracks = useCallback(async () => {
     if (!playlist?.items) return;
     
+    const request = latestLoad.current;
     const offlineSet = new Set<string>();
     for (const item of playlist.items) {
       if (item.audio.youtube_id) {
@@ -113,15 +125,21 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
         }
       }
     }
-    setOfflineTracks(offlineSet);
+    if (request === latestLoad.current) setOfflineTracks(offlineSet);
   }, [playlist?.items]);
 
   useEffect(() => {
+    activeId.current = playlistId;
     if (playlistId) {
       loadPlaylist();
       checkOfflineAvailability();
     }
-  }, [playlistId]);
+    return () => {
+      activeId.current = undefined;
+      latestLoad.current = undefined;
+      window.clearTimeout(recheckTimer.current);
+    };
+  }, [playlistId, isOnline]);
 
   // Check offline tracks when playlist loads or offline status changes
   useEffect(() => {
@@ -138,9 +156,10 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
 
   const checkOfflineAvailability = async () => {
     if (!playlistId) return;
+    const request = latestLoad.current;
     try {
       const cachedPlaylist = await verifiedOfflinePlaylist(playlistId);
-      showOfflineCounts(cachedPlaylist);
+      if (request === latestLoad.current) showOfflineCounts(cachedPlaylist);
     } catch (err) {
       console.error('Failed to check offline status:', err);
     }
@@ -151,21 +170,25 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
     setItemsComplete(true);
   };
 
-  const loadPlaylist = async () => {
-    const thisLoad = ++latestLoad.current;
+  const loadPlaylist = async (afterRemoval = false) => {
+    if (activeId.current !== playlistId) return;
+    const thisLoad = Symbol();
+    latestLoad.current = thisLoad;
     const isLatestLoad = () => latestLoad.current === thisLoad;
     try {
       setLoading(true);
+      setItemsComplete(false);
       
       // If offline, try to load from IndexedDB first
-      if (!isOnline) {
+      if (!isOnline && !afterRemoval) {
         const cachedPlaylist = await verifiedOfflinePlaylist(playlistId!);
+        if (!isLatestLoad()) return;
         if (cachedPlaylist && cachedPlaylist.items) {
           showCachedPlaylist({
             ...cachedPlaylist,
             sync_status: 'success',
             status_display: t('playlistDetail.status.offline'),
-            progress_percent: 100,
+            offline: true,
           } as PlaylistDetail);
           showOfflineCounts(cachedPlaylist);
           setError('');
@@ -178,7 +201,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
       
       // Online: the playlist first, then its tracks a page at a time
       const response = await playlistAPI.get(playlistId!);
-      setItemsComplete(false);
+      if (!isLatestLoad()) return;
       await fetchPlaylistItems(playlistId!, undefined, (itemsSoFar) => {
         if (!isLatestLoad()) return;
         setPlaylist({ ...response.data, items: [...itemsSoFar] });
@@ -188,17 +211,24 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
       setItemsComplete(true);
       setError('');
     } catch (err: any) {
+      if (!isLatestLoad()) return;
+      // The saved offline copy can still contain the removed membership.
+      if (afterRemoval) {
+        setError(t('playlistDetail.errors.loadFailed'));
+        return;
+      }
       console.error('Failed to load playlist:', err);
       
       // If online request fails, try offline cache as fallback
       try {
         const cachedPlaylist = await verifiedOfflinePlaylist(playlistId!);
+        if (!isLatestLoad()) return;
         if (cachedPlaylist && cachedPlaylist.items) {
           showCachedPlaylist({
             ...cachedPlaylist,
             sync_status: 'success',
             status_display: t('playlistDetail.status.cached'),
-            progress_percent: 100,
+            offline: true,
           } as PlaylistDetail);
           showOfflineCounts(cachedPlaylist);
           setError('');
@@ -208,15 +238,16 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
         console.error('Failed to load from cache:', cacheErr);
       }
       
+      if (!isLatestLoad()) return;
       setError(err.response?.data?.detail || t('playlistDetail.errors.loadFailed'));
     } finally {
-      setLoading(false);
+      if (isLatestLoad()) setLoading(false);
     }
   };
 
   const handleDownloadPlaylist = async () => {
-    if (!playlist?.items) return;
-    const downloadedTracks = playlist.items.filter(item => item.audio.file_path && item.audio.youtube_id);
+    if (!playlist?.items || !account?.isCurrent()) return;
+    const downloadedTracks = playlist.items.filter(item => available(item) && item.audio.youtube_id);
     
     if (downloadedTracks.length === 0) {
       setSnackbarMessage(t('playlistDetail.errors.noDownloadedTracksToSave'));
@@ -227,26 +258,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
     setSnackbarMessage(t('playlistDetail.messages.downloadingTracks', { count: downloadedTracks.length }));
     setSnackbarOpen(true);
     
-    // Download each track with authentication
-    for (const item of downloadedTracks) {
-      try {
-        const blob = await audioAPI.downloadFile(item.audio.youtube_id!);
-        const url = window.URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = item.audio.title || 'audio';
-        link.style.display = 'none';
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        window.URL.revokeObjectURL(url);
-        
-        // Stagger downloads to prevent browser blocking
-        await new Promise(resolve => setTimeout(resolve, 500));
-      } catch (err) {
-        console.error(`Failed to download ${item.audio.title}:`, err);
-      }
-    }
+    await downloadOriginalTracks(downloadedTracks.map(item => item.audio), 'audio', account);
   };
 
   const handleForceRecheck = async () => {
@@ -256,7 +268,9 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
       setSnackbarMessage(t('playlistDetail.messages.forceRecheckStarted'));
       setSnackbarOpen(true);
       // Reload after delay to pick up new status
-      setTimeout(() => loadPlaylist(), 30000);
+      if (activeId.current !== playlistId) return;
+      window.clearTimeout(recheckTimer.current);
+      recheckTimer.current = window.setTimeout(() => loadPlaylist(), 30000);
     } catch (err: any) {
       setSnackbarMessage(t('playlistDetail.messages.forceRecheckFailed', { error: err.response?.data?.detail || err.message || t('common.unknownError') }));
       setSnackbarOpen(true);
@@ -264,15 +278,20 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
   };
 
   /** The track left this list: it was deleted from the library or removed from the playlist. */
-  const handleTrackGone = (goneTrack: Audio) => {
-    setPlaylist(prev => {
-      if (!prev?.items) return prev;
-      return { ...prev, items: prev.items.filter(item => item.audio.id !== goneTrack.id) };
-    });
+  const handleTrackGone = () => {
+    if (activeId.current !== playlistId) return;
+    // Invalidate any older page immediately and read both counts and membership.
+    setExportTrackId(null);
+    setExportDialogOpen(false);
+    void loadPlaylist(true);
   };
 
+
+  useTrackEdits(update => setPlaylist(prev => prev?.items ? {
+    ...prev, items: prev.items.map(item => ({ ...item, audio: update(item.audio) })),
+  } : prev));
   const handleTrackUpdate = (updatedTrack: Audio) => {
-    // Update the local state when a track is updated (e.g., favorite toggled)
+    // Update the local state when a track is updated
     setPlaylist(prev => {
       if (!prev?.items) return prev;
       return {
@@ -286,6 +305,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
     });
   };
 
+  const workerUnavailable = offlineSupport === 'unsupported' || offlineSupport === 'unavailable';
   const handleCacheForOffline = async () => {
     if (!playlist?.items || !isOnline) {
       setSnackbarMessage(isOnline ? t('playlistDetail.errors.noTracksToCache') : t('playlistDetail.errors.mustBeOnline'));
@@ -293,7 +313,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
       return;
     }
 
-    const downloadedTracks = playlist.items.filter(item => item.audio.file_path);
+    const downloadedTracks = playlist.items.filter(available);
     if (downloadedTracks.length === 0) {
       setSnackbarMessage(t('playlistDetail.errors.noTracksDownloadedYet'));
       setSnackbarOpen(true);
@@ -310,6 +330,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
       const manifest = {
         id: playlist.id,
         playlist_id: playlist.playlist_id,
+        playlist_type: playlist.playlist_type,
         title: playlist.title,
         description: playlist.description,
         channel_name: playlist.channel_name,
@@ -325,10 +346,15 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
       };
       const { result, saved } = await withPlaylistSave(async () => {
         const result = await cachePlaylist(manifest.playlist_id, audioUrls, setOfflineProgress);
+        if (result.notStarted) return { result, saved: null };
         // Record only what actually arrived, including a partially completed fill.
         const saved = await saveOfflinePlaylist({ ...manifest, lastSync: Date.now() });
         return { result, saved };
       });
+      if (!saved) {
+        setSnackbarMessage(t(result.canceled ? 'playlistDetail.messages.cacheCanceled' : 'playlistDetail.errors.cacheFailed'));
+        return;
+      }
       showOfflineCounts(saved.items.length > 0 ? saved : null);
       await checkOfflineTracks();
 
@@ -340,14 +366,17 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
       if (!result.canceled) {
         // Lyrics are optional, so a track without them still counts as available.
         for (const item of saved.items) {
+          if (!account?.isCurrent()) break;
           try {
             const lyricsResponse = await fetch(`/api/audio/${item.audio.youtube_id}/lyrics/`, {
-              credentials: 'include',
+              credentials: 'include', signal: account.signal,
             });
-            if (lyricsResponse.ok) {
-              await offlineStorage.saveLyrics(item.audio.youtube_id, await lyricsResponse.json());
+            if (lyricsResponse.ok && account.isCurrent()) {
+              const data = await lyricsResponse.json();
+              if (account.isCurrent()) await offlineStorage.saveLyrics(item.audio.youtube_id, data, account);
             }
           } catch (err) {
+            if (!account.isCurrent()) break;
             console.log('[Offline] Could not cache lyrics for:', item.audio.title);
           }
         }
@@ -381,7 +410,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
       setSnackbarOpen(true);
     } catch (err) {
       console.error('Failed to remove offline data:', err);
-      setSnackbarMessage(t('playlistDetail.errors.removeOfflineFailed'));
+      setSnackbarMessage(err instanceof PlaylistRemovalBlocked ? t(`offlineManager.removal.${err.reason}`) : t('playlistDetail.errors.removeOfflineFailed'));
       setSnackbarOpen(true);
     }
   };
@@ -389,7 +418,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
   const handlePlayAll = () => {
     if (!playlist?.items) return;
     const downloadedTracks = playlist.items
-      .filter(item => item.audio.file_path)
+      .filter(available)
       .map(item => item.audio);
     
     if (downloadedTracks.length > 0) {
@@ -405,7 +434,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
   const handleShuffle = () => {
     if (!playlist?.items) return;
     const downloadedTracks = playlist.items
-      .filter(item => item.audio.file_path)
+      .filter(available)
       .map(item => item.audio);
     
     if (downloadedTracks.length > 0) {
@@ -480,6 +509,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
   };
   const { title: offlineCardTitle, description: offlineCardDescription } = offlineCardCopy();
 
+  const live = isOnline && !playlist.offline;
   const trackTotal = playlist.remote_total ?? playlist.item_count;
   const outstandingStats = [
     { key: 'pending', count: playlist.pending ?? 0 },
@@ -488,8 +518,13 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
   ].filter(({ count }) => count > 0);
 
   const playlistItems = playlist.items ?? [];
-  const hasEveryDownloadedTrack = itemsComplete && Boolean(playlist.downloaded_count);
-  const playableQueue = playlistItems.filter((item) => item.audio.file_path).map((item) => item.audio);
+  const playableQueue = playlistItems.filter(available).map(item => item.audio);
+  const hasEveryDownloadedTrack = itemsComplete && playableQueue.length > 0;
+  const downloaded = itemsComplete && playlistItems.length === playlist.item_count
+    ? playableQueue.length : playlist.downloaded_count;
+  const obtainable = trackTotal - (playlist.remote_unavailable_count ?? 0);
+  const progress = downloaded === playlist.downloaded_count ? playlist.progress_percent
+    : obtainable > 0 ? Math.min(100, Math.floor(downloaded * 100 / obtainable)) : 0;
 
   return (
     <Box>
@@ -582,7 +617,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
           variant="outlined"
           startIcon={<CloudDownloadIcon />}
           onClick={handleDownloadPlaylist}
-          disabled={!hasEveryDownloadedTrack}
+          disabled={!live || !hasEveryDownloadedTrack}
           sx={{
             minWidth: { xs: '48px', sm: '150px' },
             borderColor: 'primary.main',
@@ -601,6 +636,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
         >
           <Box sx={{ display: { xs: 'none', sm: 'block' } }}>{t('playlistDetail.actions.saveAll')}</Box>
         </Button>
+        {live && playlist.playlist_type === 'youtube' && (
         <Button
           variant="outlined"
           startIcon={<SyncIcon />}
@@ -619,11 +655,12 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
         >
           <Box sx={{ display: { xs: 'none', sm: 'block' } }}>{t('playlistDetail.actions.forceRecheck')}</Box>
         </Button>
+        )}
         <Button
           variant="outlined"
           startIcon={<FolderZipIcon />}
           onClick={() => setExportDialogOpen(true)}
-          disabled={!hasEveryDownloadedTrack}
+          disabled={!live || !hasEveryDownloadedTrack}
           sx={{
             minWidth: { xs: '48px', sm: '150px' },
             borderColor: 'primary.main',
@@ -653,7 +690,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
         onClose={() => setExportDialogOpen(false)}
         playlistId={playlist.playlist_id}
         playlistTitle={playlist.title}
-        trackCount={playlist.downloaded_count}
+        trackCount={playableQueue.length}
         onExported={() => {
           setSnackbarMessage(t('playlistDetail.export.done'));
           setSnackbarOpen(true);
@@ -684,6 +721,9 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
           </Box>
 
           <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap' }}>
+            {workerUnavailable && (
+              <Typography role="status" variant="body2">{t('playlistDetail.errors.workerUnavailable')}</Typography>
+            )}
             {isDownloadingOffline && (
               <Button variant="outlined" size="small" onClick={() => cancelPlaylistCache(playlist.playlist_id)}>
                 {t('playlistDetail.actions.cancelCaching')}
@@ -694,7 +734,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
                 variant="contained"
                 startIcon={<CloudDownloadIcon />}
                 onClick={handleCacheForOffline}
-                disabled={!isOnline || isDownloadingOffline || !itemsComplete}
+                disabled={!live || !offlineSupport || workerUnavailable || isDownloadingOffline || !itemsComplete}
                 size="small"
               >
                 {t('playlistDetail.actions.downloadMissing')}
@@ -705,7 +745,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
                 variant="contained"
                 startIcon={<CloudDownloadIcon />}
                 onClick={handleCacheForOffline}
-                disabled={!isOnline || isDownloadingOffline || !hasEveryDownloadedTrack}
+                disabled={!live || !offlineSupport || workerUnavailable || isDownloadingOffline || !hasEveryDownloadedTrack}
                 size="small"
                 sx={{
                   bgcolor: 'info.main',
@@ -762,19 +802,19 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
       </Card>
 
       {/* Progress Bar */}
-      {trackTotal > 0 && playlist.progress_percent < 100 && (
+      {trackTotal > 0 && progress < 100 && (
         <Box sx={{ mb: 3 }}>
           <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 1 }}>
             <Typography variant="caption" color="text.secondary">
               {t('playlistDetail.progress.title')}
             </Typography>
             <Typography variant="caption" color="text.secondary">
-              {t('playlistDetail.progress.count', { downloaded: playlist.downloaded_count, total: trackTotal })}
+              {t('playlistDetail.progress.count', { downloaded, total: trackTotal })}
             </Typography>
           </Box>
           <LinearProgress
             variant="determinate"
-            value={playlist.progress_percent}
+            value={progress}
             sx={{ height: 6, borderRadius: 1 }}
           />
         </Box>
@@ -795,7 +835,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
             {t('playlistDetail.stats.downloaded')}
           </Typography>
           <Typography variant="h6" sx={{ fontWeight: 600, color: 'primary.main' }}>
-            {playlist.downloaded_count}
+            {downloaded}
           </Typography>
         </Box>
         {outstandingStats.map(({ key, count }) => (
@@ -836,7 +876,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
           subtitle: item.audio.artist || item.audio.channel_name,
           artworkUrl: item.audio.thumbnail_url,
           duration: formatDuration(item.audio.duration),
-          playable: Boolean(item.audio.file_path),
+          playable: available(item),
         })}
         onPlay={(item) => setCurrentAudio(item.audio, playableQueue)}
         renderTitleExtras={(item) => (
@@ -846,7 +886,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
                 <OfflinePinIcon sx={{ fontSize: 14, color: 'success.main', flexShrink: 0 }} />
               </Tooltip>
             )}
-            {!item.audio.file_path && (
+            {!available(item) && (
               <Chip
                 label={t('playlistDetail.status.notDownloaded')}
                 size="small"
@@ -862,7 +902,7 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
         actionsWidth={96}
         renderActions={(item) => (
           <>
-            {item.audio.file_path && item.audio.youtube_id && (
+            {live && available(item) && item.audio.youtube_id && (
               <IconButton
                 size="small"
                 aria-label={t('playlistDetail.actions.downloadToDevice')}
@@ -874,10 +914,10 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
               </IconButton>
             )}
             <TrackActionsMenu
-              track={item.audio}
+              track={live && available(item) ? item.audio : { ...item.audio, file_path: '' }}
               onTrackUpdate={handleTrackUpdate}
-              onTrackDeleted={handleTrackGone}
-              editablePlaylistId={playlist.playlist_type === CUSTOM_PLAYLIST_TYPE ? playlist.playlist_id : undefined}
+              onTrackDeleted={live ? handleTrackGone : undefined}
+              editablePlaylistId={live && playlist.playlist_type === CUSTOM_PLAYLIST_TYPE ? playlist.playlist_id : undefined}
               onRemovedFromPlaylist={handleTrackGone}
             />
           </>
@@ -909,7 +949,13 @@ export default function PlaylistDetailPage({ setCurrentAudio }: PlaylistDetailPa
             {offlineProgress && (
               <Box sx={{ mt: 0.5 }}>
                 <Typography variant="caption" color="text.secondary">
-                  {offlineProgress.currentItem} ({offlineProgress.current}/{offlineProgress.total})
+                  {offlineProgress.itemCode === 'metadata'
+                    ? t('playlistDetail.messages.metadataProgress')
+                    : offlineProgress.itemCode === 'track'
+                      ? t('playlistDetail.messages.trackProgress', {
+                        number: offlineProgress.trackNumber, total: offlineProgress.trackTotal,
+                      })
+                      : offlineProgress.currentItem} ({offlineProgress.current}/{offlineProgress.total})
                 </Typography>
                 <LinearProgress 
                   variant="determinate" 

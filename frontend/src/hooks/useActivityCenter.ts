@@ -16,14 +16,54 @@ export interface DownloadItem {
   completed_date?: string;
 }
 
+/** Statuses that need the user or a worker; the server's totals for them drive the badge and the polling. */
+export const ACTIONABLE_STATUSES = ['downloading', 'pending', 'failed'] as const;
+export type ActionableStatus = (typeof ACTIONABLE_STATUSES)[number];
+export type ActivityCounts = Record<ActionableStatus | 'completed', number>;
+
+const NO_COUNTS: ActivityCounts = { downloading: 0, pending: 0, failed: 0, completed: 0 };
+const FIRST_PAGE_ONLY: Record<ActionableStatus, number> = { downloading: 1, pending: 1, failed: 1 };
+const WHOLE_FEED = 'all';
 const BASE_POLL_INTERVAL_MS = 3000;
 const ACTIVITY_CHANGED_EVENT = 'soundwave:activity-changed';
 
 /** Call after starting work somewhere else (adding a link), so the badge shows it without being opened. */
 export const notifyActivityChanged = () => window.dispatchEvent(new Event(ACTIVITY_CHANGED_EVENT));
 
-const isActiveStatus = (item: DownloadItem) => item.status === 'pending' || item.status === 'downloading';
+const hasRunningWork = (counts: ActivityCounts) => counts.pending + counts.downloading > 0;
 const canPollNow = () => !document.hidden && navigator.onLine;
+
+async function fetchCounts(): Promise<ActivityCounts> {
+  const response = await downloadAPI.status();
+  return { ...NO_COUNTS, ...response.data?.counts };
+}
+
+/** The first `pageCount` pages of one status, oldest queued first. */
+async function fetchStatusRows(status: ActionableStatus, pageCount: number): Promise<DownloadItem[]> {
+  const rows: DownloadItem[] = [];
+  let offset: number | null = 0;
+  for (let page = 0; page < pageCount && offset !== null; page += 1) {
+    const response = await downloadAPI.list(status, offset);
+    rows.push(...(response.data?.data ?? []));
+    offset = response.data?.next_offset ?? null;
+  }
+  return rows;
+}
+
+/**
+ * The newest page of the feed, with every actionable status it cuts short replaced by that
+ * status's own pages. A queue that fits the feed costs no request beyond the feed and the totals.
+ */
+async function fetchActivity(pagesWanted: Record<ActionableStatus, number>) {
+  const [counts, feedResponse] = await Promise.all([fetchCounts(), downloadAPI.list(WHOLE_FEED)]);
+  const feed: DownloadItem[] = feedResponse.data?.data ?? [];
+  const cutShort = ACTIONABLE_STATUSES.filter(
+    (status) => feed.filter((item) => item.status === status).length < counts[status],
+  );
+  const ownPages = await Promise.all(cutShort.map((status) => fetchStatusRows(status, pagesWanted[status])));
+  const restOfFeed = feed.filter((item) => !cutShort.some((status) => status === item.status));
+  return { counts, items: [...ownPages.flat(), ...restOfFeed] };
+}
 
 /**
  * Polls the download queue only while `active` (the popover is open) AND there are
@@ -32,8 +72,13 @@ const canPollNow = () => !document.hidden && navigator.onLine;
  */
 export function useActivityCenter(active: boolean) {
   const [items, setItems] = useState<DownloadItem[]>([]);
+  const [counts, setCounts] = useState<ActivityCounts>(NO_COUNTS);
+  const pagesWantedRef = useRef({ ...FIRST_PAGE_ONLY });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
+  const [actionError, setActionError] = useState(false);
+  const [acting, setActing] = useState(false);
+  const generation = useRef(0);
   const [cookieHealth, setCookieHealth] = useState<CookieHealth | null>(null);
   const timerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
@@ -49,33 +94,35 @@ export function useActivityCenter(active: boolean) {
 
   const tick = useCallback(async () => {
     stop();
+    const request = ++generation.current;
     if (!activeRef.current || !canPollNow()) {
+      setLoading(false);
+      setError(true);
       return;
     }
-    let latest: DownloadItem[] = [];
-    let failed = false;
+    let latest: Awaited<ReturnType<typeof fetchActivity>> | null = null;
     const latestCookieHealth = fetchCookieHealth();
     try {
-      const response = await downloadAPI.list('all');
-      latest = response.data?.data ?? [];
+      latest = await fetchActivity(pagesWantedRef.current);
     } catch {
-      failed = true;
+      latest = null;
     }
     const cookieState = await latestCookieHealth;
     // Bail if the component unmounted during the request — never setState or reschedule.
-    if (!mountedRef.current) {
+    if (!mountedRef.current || request !== generation.current) {
       return;
     }
-    setError(failed);
+    setError(latest === null);
     if (cookieState !== null) {
       setCookieHealth(cookieState);
     }
-    if (!failed) {
-      setItems(latest);
+    if (latest !== null) {
+      setItems(latest.items);
+      setCounts(latest.counts);
     }
     setLoading(false);
     // Keep the loop alive only while it is worth polling.
-    if (activeRef.current && canPollNow() && latest.some(isActiveStatus)) {
+    if (activeRef.current && canPollNow() && latest !== null && hasRunningWork(latest.counts)) {
       timerRef.current = window.setTimeout(tick, getPollingInterval(BASE_POLL_INTERVAL_MS));
     }
   }, [stop]);
@@ -101,11 +148,10 @@ export function useActivityCenter(active: boolean) {
       if (!canPollNow()) {
         return;
       }
-      downloadAPI
-        .list('all')
-        .then((response) => {
+      fetchCounts()
+        .then((latestCounts) => {
           if (mountedRef.current) {
-            setItems(response.data?.data ?? []);
+            setCounts(latestCounts);
           }
         })
         .catch(() => undefined);
@@ -126,6 +172,7 @@ export function useActivityCenter(active: boolean) {
       start();
     } else {
       stop();
+      pagesWantedRef.current = { ...FIRST_PAGE_ONLY };
     }
     return stop;
   }, [active, start, stop]);
@@ -139,39 +186,49 @@ export function useActivityCenter(active: boolean) {
     };
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('online', resume);
-    window.addEventListener('offline', stop);
+    const offline = () => {
+      stop();
+      generation.current++;
+      setLoading(false);
+      setError(true);
+    };
+    window.addEventListener('offline', offline);
     return () => {
       document.removeEventListener('visibilitychange', resume);
       window.removeEventListener('online', resume);
-      window.removeEventListener('offline', stop);
+      window.removeEventListener('offline', offline);
     };
   }, [start, stop]);
 
-  const retry = useCallback(
-    async (id: number) => {
-      await downloadAPI.retry(id);
-      start(); // the retried item flips to pending -> resume polling
+  const mutate = useCallback(async (action: () => Promise<unknown>) => {
+    setActing(true);
+    setActionError(false);
+    try {
+      await action();
+    } catch {
+      if (mountedRef.current) setActionError(true);
+    } finally {
+      if (mountedRef.current) {
+        setActing(false);
+        // A failed response can still mean some rows changed.
+        if (activeRef.current) start();
+        else notifyActivityChanged();
+      }
+    }
+  }, [start]);
+
+  const retry = (id: number) => mutate(() => downloadAPI.retry(id));
+  const retryAll = () => mutate(() => downloadAPI.retry());
+  const ignore = (id: number) => mutate(() => downloadAPI.ignore(id));
+  const ignoreAll = () => mutate(() => downloadAPI.ignore());
+
+  const showMore = useCallback(
+    (status: ActionableStatus) => {
+      pagesWantedRef.current[status] += 1;
+      start();
     },
     [start],
   );
 
-  const retryAll = useCallback(async () => {
-    await downloadAPI.retry();
-    start();
-  }, [start]);
-
-  const ignore = useCallback(
-    async (id: number) => {
-      await downloadAPI.ignore(id);
-      start(); // the item flips to 'ignored' and drops out of the failed group
-    },
-    [start],
-  );
-
-  const ignoreAll = useCallback(async () => {
-    await downloadAPI.ignore();
-    start();
-  }, [start]);
-
-  return { items, loading, error, cookieHealth, refresh: start, retry, retryAll, ignore, ignoreAll };
+  return { items, counts, loading, error, actionError, acting, cookieHealth, refresh: start, retry, retryAll, ignore, ignoreAll, showMore };
 }

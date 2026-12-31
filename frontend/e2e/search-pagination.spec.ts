@@ -127,3 +127,99 @@ test('a failed search says so instead of looking like no results', async ({ brow
 
   await context.close();
 });
+
+test('Enter cancels debounce, double click consumes one page, failed replacement retires the cursor', async ({ browser }) => {
+  const { context, page, searchBox, stubs } = await openSearch(browser);
+  try {
+    await searchBox.fill(FIRST_QUERY);
+    await searchBox.press('Enter');
+    await page.getByRole('tab', { name: 'Songs (120)' }).click();
+    await page.waitForTimeout(650);
+    expect(stubs.audioRequests).toHaveLength(1);
+    stubs.holding = true;
+    const more = page.getByRole('button', { name: 'Load more' });
+    await more.evaluate(button => {
+      if (!(button instanceof HTMLElement)) throw new Error("Expected an HTML load-more button");
+      button.click();
+      button.click();
+    });
+    await expect.poll(() => stubs.held.length).toBe(1);
+    await stubs.held[0].fulfill({ json: audioPage(FIRST_QUERY, 2) });
+    await expect(page.getByText('alpha track 50', { exact: true })).toHaveCount(1);
+    expect(stubs.audioRequests).toHaveLength(2);
+    stubs.holding = false;
+    stubs.failing = true;
+    await searchBox.fill(SECOND_QUERY);
+    await expect(page.getByRole('alert')).toContainText('Search failed');
+    await expect(page.getByText('alpha track 0', { exact: true })).toHaveCount(0);
+    await expect(more).toHaveCount(0);
+  } finally {
+    await context.close();
+  }
+});
+
+test('clearing a held search aborts it immediately', async ({ browser }) => {
+  const { context, page, searchBox, stubs, aborted } = await openSearch(browser);
+  try {
+    stubs.holding = true;
+    await searchBox.fill(FIRST_QUERY);
+    await expect.poll(() => stubs.held.length).toBe(1);
+    await searchBox.clear();
+    await expect.poll(() => aborted.filter(url => url.includes('/api/audio/list/')).length).toBe(1);
+    await expect(page.getByRole('button', { name: 'Load more' })).toHaveCount(0);
+  } finally {
+    await context.close();
+  }
+});
+
+test('deleting on page one refills the shifted row and updates the count', async ({ browser }) => {
+  const { context, page, searchBox } = await openSearch(browser);
+  try {
+    const tracks = Array.from({ length: 52 }, (_, index) => audioRow(FIRST_QUERY, index));
+    await page.route('**/api/audio/alpha0/', route => {
+      expect(route.request().method()).toBe('DELETE');
+      tracks.shift();
+      return route.fulfill({ status: 204 });
+    });
+    await page.route('**/api/audio/list/**', route => {
+      const number = Number(new URL(route.request().url()).searchParams.get('page'));
+      return route.fulfill({ json: { count: tracks.length, next: number === 1 ? 2 : null,
+        data: tracks.slice((number - 1) * PAGE_SIZE, number * PAGE_SIZE) } });
+    });
+    await searchBox.fill(FIRST_QUERY);
+    await page.getByRole('tab', { name: 'Songs (52)' }).click();
+    await page.getByRole('button', { name: 'More actions' }).first().click();
+    await page.getByTestId('track-delete').click();
+    await page.getByTestId('confirm-dialog-confirm').click();
+    await expect(page.getByRole('tab', { name: 'Songs (51)' })).toBeVisible();
+    await expect(page.getByText('alpha track 50', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await expect(page.getByText('alpha track 51', { exact: true })).toBeVisible();
+    await expect(page.getByText(/^alpha track \d+$/)).toHaveCount(51);
+  } finally {
+    await context.close();
+  }
+});
+
+test('search renders while translations are pending and updates when they arrive', async ({ browser }) => {
+  const context = await browser.newContext({ serviceWorkers: 'block', locale: 'en' });
+  let resume!: () => void;
+  const pending = new Promise<void>(resolve => { resume = resolve; });
+  try {
+    const page = await context.newPage();
+    await stubApi(page);
+    await page.route('**/locales/en/translation.json*', async route => {
+      await pending;
+      await route.continue();
+    });
+    await page.goto('/search', { waitUntil: 'domcontentloaded' });
+    await expect(page.getByPlaceholder('search.placeholder')).toBeVisible();
+    resume();
+    const input = page.getByPlaceholder(/Search for songs/);
+    await input.click();
+    await expect(page.getByText('hip hop', { exact: true })).toBeVisible();
+  } finally {
+    resume();
+    await context.close();
+  }
+});

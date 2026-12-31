@@ -1,3 +1,4 @@
+import { playbackKey } from '../utils/playbackKey';
 import {
   Box,
   Typography,
@@ -13,27 +14,28 @@ import {
 } from '@mui/material';
 import CachedIcon from '@mui/icons-material/Cached';
 import QueueMusicIcon from '@mui/icons-material/QueueMusic';
-import { useState, useRef, useEffect, useCallback, useMemo, lazy, Suspense } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import type { Audio, Chapter } from '../types';
 import { useSettings } from '../context/SettingsContext';
 import { useSleepTimer } from '../context/SleepTimerContext';
 import { useAchievementNotification } from '../context/AchievementNotificationContext';
 import { useSwipeGesture } from '../hooks/useSwipeGesture';
 import { useStreamUrl } from '../hooks/useStreamUrl';
+import { useVolumeSave } from '../hooks/useVolumeSave';
 import PlayerActionButtons from './player/PlayerActionButtons';
 import PlayerArtwork from './player/PlayerArtwork';
 import RelatedTracksOverlay from './player/RelatedTracksOverlay';
 import PlayerTransportControls from './player/PlayerTransportControls';
-import { usePlayerAudioGraph } from '../hooks/usePlayerAudioGraph';
+import { currentTrackLoudness, usePlayerAudioGraph } from '../hooks/usePlayerAudioGraph';
 import { usePlaybackProgressSaving } from '../hooks/usePlaybackProgressSaving';
 import { usePlayerMediaSession } from '../hooks/usePlayerMediaSession';
+import { saveFavorite } from '../hooks/useFavoriteEdits';
 import { useTrackRating } from '../hooks/useTrackRating';
 import { useLatestTrackEdit } from '../hooks/useLatestTrackEdit';
 import { audioAPI } from '../api/client';
-import { ListeningTracker } from '../utils/listeningTracker';
+import { ListeningTracker, type ListeningSample } from '../utils/listeningTracker';
 import { recordListeningEvent } from '../utils/listeningOutbox';
-// Code-split: the visualizer (17 theme renderers) loads only when the player is shown.
-const AudioVisualizer = lazy(() => import('./AudioVisualizer'));
+import AudioVisualizer from './AudioVisualizer';
 import WaveformSeekBar from './WaveformSeekBar';
 import { visualizerThemes } from '../config/visualizerThemes';
 import MetadataEditor from './MetadataEditor';
@@ -57,9 +59,9 @@ interface PlayerProps {
   setIsPlaying: (playing: boolean) => void;
   onClose?: () => void;
   onMinimize?: () => void;
-  onNext?: () => void;
+  onNext?: (sample: ListeningSample | null) => void;
   /** Advance after a natural end. Call replay if the next queue entry uses this stream. */
-  onTrackEnded?: (replay: () => void) => void;
+  onTrackEnded?: (replay: () => void, sample: ListeningSample | null) => void;
   /** The track cannot be played: its file failed to load, or no address for it could be found. */
   onPlaybackError?: () => void;
   onPrevious?: () => void;
@@ -80,7 +82,7 @@ interface PlayerProps {
   onClearQueue?: () => void;
 }
 
-export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMinimize, onNext, onTrackEnded, onPlaybackError, onPrevious, hasNext = false, hasPrevious = false, onFavoriteToggle, onRatingChange, onTrackSelect, onTimeUpdate, initialSeek, queue = [], currentQueueIndex = 0, onQueueReorder, onRemoveFromQueue, onPlayQueueTrack, onClearQueue }: PlayerProps) {
+export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMinimize, onNext: skip, onTrackEnded, onPlaybackError, onPrevious, hasNext = false, hasPrevious = false, onFavoriteToggle, onRatingChange, onTrackSelect, onTimeUpdate, initialSeek, queue = [], currentQueueIndex = 0, onQueueReorder, onRemoveFromQueue, onPlayQueueTrack, onClearQueue }: PlayerProps) {
   const { t } = useTranslation();
   const { settings, updateSetting } = useSettings();
   const { timerState: sleepTimerState, getFadeVolume, shouldStop: shouldSleepStop, onSongEnded } = useSleepTimer();
@@ -95,15 +97,18 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   // for a new failure.
   const reportPlaybackError = useRef(onPlaybackError);
   reportPlaybackError.current = onPlaybackError;
+  const trackKey = playbackKey(audio);
   const hasNoStream = !loadingStream && !streamUrl;
   useEffect(() => {
     if (hasNoStream) reportPlaybackError.current?.();
-  }, [hasNoStream, audio.id]);
+  }, [hasNoStream, trackKey]);
   const [currentTime, setCurrentTime] = useState(0);
   const [volume, setVolume] = useState(settings.volume);
   const [repeatMode, setRepeatMode] = useState<'none' | 'one' | 'all'>(settings.repeat_mode);
   const [shuffleEnabled, setShuffleEnabled] = useState(settings.shuffle_enabled);
-  const [isMuted, setIsMuted] = useState(false);
+  const [explicitMute, setExplicitMute] = useState(false);
+  const isMuted = explicitMute || volume === 0;
+  const lastAudible = useRef(settings.volume || 80);
   const [showLyrics, setShowLyrics] = useState(false);
   const [showRelatedTracks, setShowRelatedTracks] = useState(false);
   const [showMetadataEditor, setShowMetadataEditor] = useState(false);
@@ -124,16 +129,31 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   const playerContainerRef = useRef<HTMLDivElement>(null);
   const isPlayingRef = useRef(isPlaying);
   const isSeeking = useRef(false);
-  const currentAudioId = useRef(audio.id);
-  const volumeDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const currentTrackKey = useRef(trackKey);
   const listeningTracker = useRef(new ListeningTracker());
-  const initialSeekApplied = useRef<boolean>(false);  // Track if initial seek was applied
-  const advanceAfterEnd = onTrackEnded ?? onNext;
+  const pendingSeek = useRef<{ audioId: number | string; source: string; time: number } | null>(null);
+  const [streamFailed, setStreamFailed] = useState(false);
+  const skipTrack = useCallback(() => {
+    skip?.(listeningTracker.current.sample(audioRef.current?.played));
+  }, [skip]);
+  const onNext = skip ? skipTrack : undefined;
 
-  const { rating, rate } = useTrackRating(audio.youtube_id, currentAudioData.rating, (stars) => {
-    if (currentAudioId.current === audio.id) setDetails(previous => ({ ...previous, rating: stars }));
+  const { rating, rate } = useTrackRating(audio.youtube_id, audio.rating ?? currentAudioData.rating, (stars) => {
+    if (currentTrackKey.current === trackKey) setDetails(previous => ({ ...previous, rating: stars }));
     onRatingChange?.(audio.id, stars);
   });
+
+  useEffect(() => {
+    if (!audio.youtube_id) return;
+    const onSplit = (event: Event) => {
+      const updated = (event as CustomEvent<Audio>).detail;
+      if (playbackKey(updated) === trackKey && updated.youtube_id === audio.youtube_id && Array.isArray(updated.chapters)) {
+        setDetails(previous => ({ ...previous, chapters: updated.chapters }));
+      }
+    };
+    window.addEventListener('soundwave:track-split', onSplit);
+    return () => window.removeEventListener('soundwave:track-split', onSplit);
+  }, [trackKey, audio.youtube_id]);
 
   // Lists hand the player whatever copy of a track they hold: the homepage sections build
   // lean objects without the details fields (description, counts, published_date) or
@@ -157,41 +177,29 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
     return () => {
       cancelled = true;
     };
-  }, [audio.id, audio.youtube_id]);
+  }, [trackKey, audio.youtube_id]);
 
-  // Handle initial seek for cross-device resume
-  useEffect(() => {
-    if (initialSeek && initialSeek > 0 && !initialSeekApplied.current && audioRef.current && streamUrl) {
-      const applyInitialSeek = () => {
-        if (audioRef.current && audioRef.current.readyState >= 2) {
-          if (import.meta.env.DEV) console.log(`[Player] Resuming playback at ${initialSeek}s`);
-          audioRef.current.currentTime = initialSeek;
-          setCurrentTime(initialSeek);
-          initialSeekApplied.current = true;
-        }
-      };
-      
-      // Try immediately if audio is ready
-      if (audioRef.current.readyState >= 2) {
-        applyInitialSeek();
-      } else {
-        // Wait for audio to be ready
-        const handleCanPlay = () => {
-          applyInitialSeek();
-          audioRef.current?.removeEventListener('canplay', handleCanPlay);
-        };
-        audioRef.current.addEventListener('canplay', handleCanPlay);
-        return () => {
-          audioRef.current?.removeEventListener('canplay', handleCanPlay);
-        };
-      }
+  // Only a committed seek can move playback. A seek never owns play/pause intent.
+  const seekTo = useCallback((time: number) => {
+    const element = audioRef.current;
+    if (!element || !streamUrl || loadingStream || element.error || element.getAttribute('src') !== streamUrl) return;
+    if (element.readyState === HTMLMediaElement.HAVE_NOTHING) {
+      // Keep only the last request while this source is waiting for metadata.
+      pendingSeek.current = { audioId: trackKey, source: streamUrl, time };
+      return;
     }
-  }, [initialSeek, streamUrl]);
 
-  // Reset initial seek flag when audio changes
+    pendingSeek.current = null;
+    element.currentTime = time;
+    currentTimeRef.current = element.currentTime;
+    listeningTracker.current.observeSeek(element.currentTime, element.played);
+    setCurrentTime(element.currentTime);
+  }, [trackKey, streamUrl, loadingStream]);
+
   useEffect(() => {
-    initialSeekApplied.current = false;
-  }, [audio.id]);
+    // Opened for the previous track: left open, its choice would add whatever plays next.
+    setShowAddToPlaylistDialog(false);
+  }, [trackKey]);
 
   // Swipe gestures for mobile navigation
   useSwipeGesture(playerContainerRef, {
@@ -217,32 +225,30 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
         setIsPlaying(!isPlaying);
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
-        // Keyboard seeks commit immediately. A drag flag here would swallow the next Space.
         const step = settings.seek_duration || 3;
-        element.currentTime = e.key === 'ArrowLeft'
-          ? Math.max(0, element.currentTime - step)
-          : Math.min(audio.duration, element.currentTime + step);
-        currentTimeRef.current = element.currentTime;
-        listeningTracker.current.observeSeek(element.currentTime);
-        setCurrentTime(element.currentTime);
+        const position = pendingSeek.current?.time ?? element.currentTime;
+        seekTo(e.key === 'ArrowLeft'
+          ? Math.max(0, position - step)
+          : Math.min(audio.duration, position + step));
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [audio.duration, streamUrl, loadingStream, isPlaying, setIsPlaying, settings.seek_duration]);
+  }, [audio.duration, streamUrl, loadingStream, isPlaying, setIsPlaying, settings.seek_duration, seekTo]);
+
+  useEffect(() => setVolume(settings.volume), [settings.volume]);
 
   // Sync settings from context when they change (volume, repeat, shuffle)
   useEffect(() => {
     if (import.meta.env.DEV) console.log('[Player] Settings sync triggered - volume:', settings.volume, 'repeat:', settings.repeat_mode, 'shuffle:', settings.shuffle_enabled);
-    setVolume(settings.volume);
     setRepeatMode(settings.repeat_mode);
     setShuffleEnabled(settings.shuffle_enabled);
   }, [settings.volume, settings.repeat_mode, settings.shuffle_enabled]);
 
   // Reset stream when audio changes
-  if (currentAudioId.current !== audio.id) {
-    currentAudioId.current = audio.id;
+  if (currentTrackKey.current !== trackKey) {
+    currentTrackKey.current = trackKey;
     setDetails(null);
   }
 
@@ -272,7 +278,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
       window.removeEventListener('pagehide', finishOnPageHide);
       finishPlay(false);
     };
-  }, [audio.id, audio.youtube_id, finishPlay]);
+  }, [trackKey, audio.youtube_id, finishPlay]);
 
   const saveProgress = usePlaybackProgressSaving({ audio, isPlaying, audioRef, currentTimeRef });
 
@@ -289,7 +295,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
     onTimeUpdate?.(0);
     element.play().catch(() => {
       // A late rejection must not stop a replacement track or a successful retry.
-      if (audioRef.current !== element || currentAudioId.current !== audio.id || !element.paused) return;
+      if (audioRef.current !== element || currentTrackKey.current !== trackKey || !element.paused) return;
       isPlayingRef.current = false;
       setIsPlaying(false);
       setIsBuffering(false);
@@ -302,26 +308,18 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   });
 
   useEffect(() => {
-    if (audioRef.current) {
-      // Apply both user volume and sleep timer fade
-      const fadeMultiplier = getFadeVolume();
-      audioRef.current.volume = (volume / 100) * fadeMultiplier;
-    }
-  }, [volume, getFadeVolume]);
-
-  // Sleep timer fade effect - update volume during fade
-  useEffect(() => {
-    if (!sleepTimerState.isFading || !audioRef.current) return;
-    
-    const fadeInterval = setInterval(() => {
-      if (audioRef.current) {
-        const fadeMultiplier = getFadeVolume();
-        audioRef.current.volume = (volume / 100) * fadeMultiplier;
-      }
-    }, 500); // Update every 500ms - sufficient for smooth fade with less CPU overhead
-    
-    return () => clearInterval(fadeInterval);
-  }, [sleepTimerState.isFading, volume, getFadeVolume]);
+    if (volume > 0) lastAudible.current = volume;
+    const element = audioRef.current;
+    if (!element) return;
+    const applyVolume = () => {
+      element.volume = (volume / 100) * getFadeVolume();
+      element.muted = isMuted;
+    };
+    applyVolume();
+    if (!sleepTimerState.isFading) return;
+    const interval = setInterval(applyVolume, 500);
+    return () => clearInterval(interval);
+  }, [streamUrl, isMuted, volume, getFadeVolume, sleepTimerState.isFading]);
 
   // Sleep timer stop check
   useEffect(() => {
@@ -332,23 +330,16 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   }, [shouldSleepStop, setIsPlaying]);
 
   const { getBars, handleVizIntensity } = usePlayerAudioGraph({
-    audioRef, playerContainerRef, audio, streamUrl, loadingStream, isPlaying,
+    audioRef, playerContainerRef, audio, streamUrl, loadingStream, isPlaying, loudnessLufs: currentTrackLoudness(audio, details),
   });
 
-  // Handlers for settings changes with debouncing
+  const saveVolume = useVolumeSave();
   const handleVolumeChange = useCallback((_: Event, value: number | number[]) => {
     const vol = value as number;
     setVolume(vol);
-    setIsMuted(vol === 0);
-    
-    // Debounce API call
-    if (volumeDebounceRef.current) {
-      clearTimeout(volumeDebounceRef.current);
-    }
-    volumeDebounceRef.current = setTimeout(() => {
-      updateSetting('volume', vol);
-    }, 300);
-  }, [updateSetting]);
+    setExplicitMute(false);
+    saveVolume(vol);
+  }, [saveVolume]);
 
   const handleRepeatToggle = useCallback(() => {
     const modes: Array<'none' | 'one' | 'all'> = ['none', 'one', 'all'];
@@ -366,6 +357,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
 
   // Handle audio source changes
   useEffect(() => {
+    setStreamFailed(false);
     if (audioRef.current && streamUrl) {
       // Pause current playback before loading new source
       audioRef.current.pause();
@@ -377,6 +369,12 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
       isPlayingRef.current = false;
     }
   }, [streamUrl]);
+
+  // Resume uses the same pending position as a manual seek, so a newer choice wins.
+  useEffect(() => {
+    if (initialSeek && initialSeek > 0) seekTo(initialSeek);
+    return () => { pendingSeek.current = null; };
+  }, [initialSeek, seekTo]);
 
   // Publish the position to the OS media controller. Called on state changes only —
   // seek, play, pause and canplay — because the Media Session spec interpolates between
@@ -393,10 +391,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
 
   // Handle play/pause state
   useEffect(() => {
-    // Skip if we're currently seeking or loading
-    if (isSeeking.current || loadingStream) {
-      return;
-    }
+    if (loadingStream) return;
 
     if (audioRef.current && streamUrl) {
       // Check if the playing state actually changed
@@ -412,13 +407,14 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
             if (playPromise !== undefined) {
               playPromise
                 .then(() => {
+                  if (audioRef.current !== element || element.getAttribute('src') !== streamUrl || !isPlayingRef.current) return;
                   setPlaybackState('playing');
                   publishPositionState();
                 })
                 .catch(err => {
                   // A new media error already triggered onError's skip/stop decision.
                   // A retry of a failed file can reject without a new error event.
-                  if (audioRef.current !== element || element.getAttribute('src') !== streamUrl) return;
+                  if (audioRef.current !== element || element.getAttribute('src') !== streamUrl || !isPlayingRef.current) return;
                   if (element.error && element.error !== previousError && reportPlaybackError.current) return;
                   console.error('Playback failed:', err);
                   setIsPlaying(false);
@@ -427,19 +423,16 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
             }
           }
         } else {
-          // Only pause if audio is actually playing
-          if (!audioRef.current.paused) {
-            audioRef.current.pause();
-            setPlaybackState('paused');
-            publishPositionState();
-          }
+          // Natural completion already paused the element, but the OS still needs the transition.
+          if (!audioRef.current.paused) audioRef.current.pause();
+          setPlaybackState('paused');
+          publishPositionState();
         }
       }
     }
   }, [isPlaying, setIsPlaying, loadingStream, streamUrl, publishPositionState]);
 
   const handleTimeUpdate = useCallback(() => {
-    // Don't update time display while user is seeking
     if (audioRef.current && !isSeeking.current) {
       const time = audioRef.current.currentTime;
       currentTimeRef.current = time;
@@ -453,47 +446,10 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   }, [onTimeUpdate]);
 
   const handleCanPlay = useCallback(() => {
+    setStreamFailed(false);
     setIsBuffering(false);
     publishPositionState();
   }, [publishPositionState]);
-
-  const handleSeekChange = useCallback((_: Event | null, value: number | number[]) => {
-    // Block time updates during drag
-    isSeeking.current = true;
-    // Update visual position while dragging (no actual seek yet)
-    const time = value as number;
-    setCurrentTime(time);
-  }, []);
-
-  const handleSeekCommitted = useCallback((_: Event | React.SyntheticEvent | null, value: number | number[]) => {
-    // Actually seek when user releases slider
-    const time = value as number;
-    if (audioRef.current && !loadingStream) {
-      // Ensure flag is still set
-      isSeeking.current = true;
-      
-      const wasPlaying = !audioRef.current.paused;
-      
-      // On iOS, don't pause before seeking - it causes more buffering
-      // Just seek directly
-      audioRef.current.currentTime = time;
-      
-      // If audio wasn't ready, wait for canplay
-      if (audioRef.current.readyState < 2) {
-        const handleCanPlay = () => {
-          if (audioRef.current) {
-            // Seek again to ensure we're at the right position
-            audioRef.current.currentTime = time;
-            if (wasPlaying) {
-              audioRef.current.play().catch(console.error);
-            }
-            audioRef.current.removeEventListener('canplay', handleCanPlay);
-          }
-        };
-        audioRef.current.addEventListener('canplay', handleCanPlay);
-      }
-    }
-  }, [audio.duration, loadingStream]);
 
   const handleSeeked = useCallback(() => {
     // Called when the audio element completes seeking - now it's safe to update from time events
@@ -529,18 +485,14 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
     return idx;
   }, [chapters, currentTime]);
   const currentChapter = currentChapterIndex >= 0 ? chapters[currentChapterIndex] : null;
-  // Jump playback to a specific time (mirrors the seek-bar's onSeek + onSeekCommitted).
-  const seekTo = useCallback((time: number) => {
-    handleSeekChange(null, time);
-    handleSeekCommitted(null, time);
-  }, [handleSeekChange, handleSeekCommitted]);
 
   const toggleMute = useCallback(() => {
-    setIsMuted(!isMuted);
-    if (audioRef.current) {
-      audioRef.current.muted = !isMuted;
+    if (volume === 0) {
+      setVolume(lastAudible.current);
+      saveVolume(lastAudible.current);
     }
-  }, [isMuted]);
+    setExplicitMute(!isMuted);
+  }, [isMuted, volume, saveVolume]);
 
   // Both the player and the related lists must wait for the saved value.
   const toggleFavorite = useCallback(async (track: Audio) => {
@@ -552,8 +504,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
     const finish = beginFavoriteEdit(track.youtube_id);
     let isFavorite: boolean;
     try {
-      const response = await audioAPI.toggleFavorite(track.youtube_id);
-      isFavorite = response.data.is_favorite;
+      isFavorite = await saveFavorite(track.youtube_id);
     } catch (error) {
       if (finish()) console.error('Failed to toggle favorite:', error);
       return;
@@ -571,9 +522,6 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
 
   // Handed to memoized children: an inline arrow would be a fresh identity on every
   // render, so their shallow prop comparison could never bail out.
-  const handleWaveformSeek = useCallback((time: number) => handleSeekChange(null, time), [handleSeekChange]);
-  const handleWaveformSeekCommitted = useCallback((time: number) => handleSeekCommitted(null, time), [handleSeekCommitted]);
-
   const handleQueueDrawerClose = useCallback(() => setShowQueueDrawer(false), []);
   const handleQueuePlayTrack = useCallback((index: number) => {
     onPlayQueueTrack?.(index);
@@ -587,14 +535,6 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
   }, [onClearQueue]);
 
   const handleLyricsClose = useCallback(() => setShowLyrics(false), []);
-  const handleLyricsSeek = useCallback((time: number) => {
-    if (audioRef.current) {
-      audioRef.current.currentTime = time;
-      // Keep the ref aligned with the element so a save landing after this seek is accurate.
-      currentTimeRef.current = time;
-      setCurrentTime(time);
-    }
-  }, []);
 
   // Visualizer component with AudioVisualizer and theme support
   const VisualizerComponent = useMemo(() => {
@@ -616,21 +556,19 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
           themeName: visualizerThemes.find((theme) => theme.id === settings.visualizer_theme)?.name || t('player.classicBars'),
         })}
       >
-        <Suspense fallback={null}>
-          <AudioVisualizer
-            getData={getBars}
-            onIntensity={handleVizIntensity}
-            isPlaying={isPlaying}
-            themeId={settings.visualizer_theme}
-            height={120}
-            // Canvas shadow blur is a Gaussian pass per stroke and disproportionately
-            // expensive on phone GPUs, so the glow is skipped on small screens.
-            showGlow={settings.visualizer_glow && !isMobile}
-          />
-        </Suspense>
+        <AudioVisualizer
+          getData={getBars}
+          onIntensity={handleVizIntensity}
+          isPlaying={isPlaying}
+          themeId={settings.visualizer_theme}
+          height={120}
+          // Canvas shadow blur is a Gaussian pass per stroke and disproportionately
+          // expensive on phone GPUs, so the glow is skipped on small screens.
+          showGlow={settings.visualizer_glow && !isMobile}
+        />
       </Box>
     );
-  }, [getBars, handleVizIntensity, isPlaying, settings.visualizer_theme, settings.visualizer_enabled, settings.visualizer_glow, handleVisualizerClick]);
+  }, [t, isMobile, getBars, handleVizIntensity, isPlaying, settings.visualizer_theme, settings.visualizer_enabled, settings.visualizer_glow, handleVisualizerClick]);
 
   return (
     <Box
@@ -667,7 +605,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
         />
         {/* Audio-reactive glow. Opacity is driven by the --sw-viz-intensity CSS
             variable that the visualizer updates each frame (no React re-render). */}
-        <Box
+        {settings.visualizer_enabled && settings.visualizer_glow && !isMobile && <Box
           sx={(theme) => ({
             position: 'absolute',
             inset: 0,
@@ -680,7 +618,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
             transition: 'opacity 0.15s ease',
             pointerEvents: 'none',
           })}
-        />
+        />}
         <Box
           sx={{
             width: '100%',
@@ -722,6 +660,10 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
             preload="auto"
             playsInline
             x-webkit-airplay="allow"
+            onLoadedMetadata={() => {
+              const pending = pendingSeek.current;
+              if (pending?.audioId === trackKey && pending.source === streamUrl) seekTo(pending.time);
+            }}
             onTimeUpdate={handleTimeUpdate}
             onSeeking={({ currentTarget }) => listeningTracker.current.observeSeek(currentTarget.currentTime, currentTarget.played)}
             onSeeked={handleSeeked}
@@ -735,6 +677,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
               // Just wait for the browser to recover
             }}
             onEnded={() => {
+              const sample = listeningTracker.current.sample(audioRef.current?.played);
               finishPlay(true);
               // Mark progress as completed
               saveProgress(true);
@@ -751,13 +694,18 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
               
               if (repeatMode === 'one') {
                 restartTrack();
-              } else if ((hasNext || repeatMode === 'all') && advanceAfterEnd) {
-                advanceAfterEnd(restartTrack);
+              } else if ((hasNext || repeatMode === 'all') && (onTrackEnded || skip)) {
+                if (onTrackEnded) onTrackEnded(restartTrack, sample);
+                else skip?.(sample);
               } else {
                 setIsPlaying(false);
               }
             }}
-            onError={() => onPlaybackError?.()}
+            onError={() => {
+              pendingSeek.current = null;
+              setStreamFailed(true);
+              onPlaybackError?.();
+            }}
           />
         ) : (
           <audio ref={audioRef} />
@@ -769,7 +717,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
         {/* Middle: Album Art & Song Info */}
         <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', py: 4 }}>
           <PlayerArtwork
-            key={audio.id}
+            key={trackKey}
             audio={audio}
             isPlaying={isPlaying}
             isBuffering={isBuffering}
@@ -804,7 +752,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
           </Box>
           <PlayerActionButtons
             audio={audio}
-            isFavorite={Boolean(audio.is_favorite)}
+            isFavorite={Boolean(audio.is_favorite ?? details?.is_favorite)}
             relatedTracksAvailable={Boolean(onTrackSelect)}
             showRelatedTracks={showRelatedTracks}
             queueLength={queue.length}
@@ -825,10 +773,11 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
         <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
           {/* Waveform Progress Bar */}
           <WaveformSeekBar
+            key={trackKey}
             currentTime={currentTime}
             duration={audio.duration}
-            onSeek={handleWaveformSeek}
-            onSeekCommitted={handleWaveformSeekCommitted}
+            disabled={loadingStream || !streamUrl || streamFailed}
+            onSeekCommitted={seekTo}
             streamUrl={streamUrl}
             chapters={chapters}
           />
@@ -926,7 +875,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
               publishedDate={currentAudioData.published_date}
               rating={rating}
               onRate={rate}
-              onSeek={handleLyricsSeek}
+              onSeek={seekTo}
             />
           </Box>
         </Fade>
@@ -939,7 +888,7 @@ export default function Player({ audio, isPlaying, setIsPlaying, onClose, onMini
           open={showMetadataEditor}
           onClose={() => setShowMetadataEditor(false)}
           onUpdate={(updatedAudio) => {
-            if (currentAudioId.current === updatedAudio.id) setDetails(updatedAudio);
+            if (currentTrackKey.current === playbackKey(updatedAudio)) setDetails(updatedAudio);
           }}
         />
       )}

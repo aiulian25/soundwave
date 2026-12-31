@@ -3,6 +3,7 @@
  * Beautiful card design with avatar, stats, and status indicators
  */
 
+import { useState } from 'react';
 import { Box, Typography, Chip, IconButton, Avatar, LinearProgress, Tooltip, Alert } from '@mui/material';
 import YouTubeIcon from '@mui/icons-material/YouTube';
 import SyncIcon from '@mui/icons-material/Sync';
@@ -13,6 +14,7 @@ import CheckBoxOutlineBlankIcon from '@mui/icons-material/CheckBoxOutlineBlank';
 import SubscriptionsIcon from '@mui/icons-material/Subscriptions';
 import VideoLibraryIcon from '@mui/icons-material/VideoLibrary';
 import DownloadDoneIcon from '@mui/icons-material/DownloadDone';
+import ReplayIcon from '@mui/icons-material/Replay';
 import { useTranslation } from 'react-i18next';
 import { describeDownloadError } from '../utils/downloadErrors';
 
@@ -31,13 +33,16 @@ interface ChannelCardProps {
     status_display: string;
     error_message: string;
     active: boolean;
+    /** The sync switched this subscription off after repeated "no such channel" failures. */
+    auto_disabled?: boolean;
     progress_percent: number;
     window_available?: number | null;
     window_total?: number | null;
   };
   selectionMode?: boolean;
   isSelected?: boolean;
-  onSync?: () => void;
+  onSync: () => Promise<void>;
+  onResume?: () => void;
   onDelete?: () => void;
   onClick?: () => void;
   onToggleSelect?: () => void;
@@ -58,11 +63,13 @@ export default function ChannelCard({
   selectionMode = false,
   isSelected = false,
   onSync,
+  onResume,
   onDelete,
   onClick,
   onToggleSelect,
 }: ChannelCardProps) {
   const { t } = useTranslation();
+  const [requestingSync, setRequestingSync] = useState(false);
   const hasWindow = channel.window_available != null && channel.window_total != null;
   const getStatusColor = (status: string): 'default' | 'primary' | 'success' | 'error' | 'warning' => {
     switch (status) {
@@ -270,6 +277,12 @@ export default function ChannelCard({
           </Alert>
         )}
 
+        {channel.auto_disabled && (
+          <Alert severity="warning" sx={{ mb: 2, py: 0, '& .MuiAlert-message': { fontSize: '0.75rem' } }}>
+            {t('channelCard.autoDisabled.notice')}
+          </Alert>
+        )}
+
         {/* Stats Grid */}
         <Box
           sx={{
@@ -350,20 +363,44 @@ export default function ChannelCard({
 
         {/* Actions */}
         <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1 }}>
-          <Tooltip title={t('channelCard.actions.syncChannel')}>
-            <IconButton
-              size="small"
-              color="primary"
-              onClick={(e) => { e.stopPropagation(); onSync?.(); }}
-              disabled={channel.sync_status === 'syncing'}
-              sx={{
-                bgcolor: 'rgba(102, 126, 234, 0.1)',
-                '&:hover': { bgcolor: 'rgba(102, 126, 234, 0.2)' },
-              }}
-            >
-              <SyncIcon sx={{ fontSize: 20 }} />
-            </IconButton>
-          </Tooltip>
+          {channel.auto_disabled ? (
+            <Tooltip title={t('channelCard.actions.resumeChannel')}>
+              <IconButton
+                size="small"
+                color="primary"
+                onClick={(e) => { e.stopPropagation(); onResume?.(); }}
+                sx={{
+                  bgcolor: 'rgba(102, 126, 234, 0.1)',
+                  '&:hover': { bgcolor: 'rgba(102, 126, 234, 0.2)' },
+                }}
+              >
+                <ReplayIcon sx={{ fontSize: 20 }} />
+              </IconButton>
+            </Tooltip>
+          ) : (
+            <Tooltip title={t('channelCard.actions.syncChannel')}>
+              <IconButton
+                size="small"
+                color="primary"
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  setRequestingSync(true);
+                  try {
+                    await onSync();
+                  } finally {
+                    setRequestingSync(false);
+                  }
+                }}
+                disabled={requestingSync || channel.sync_status === 'syncing'}
+                sx={{
+                  bgcolor: 'rgba(102, 126, 234, 0.1)',
+                  '&:hover': { bgcolor: 'rgba(102, 126, 234, 0.2)' },
+                }}
+              >
+                <SyncIcon sx={{ fontSize: 20 }} />
+              </IconButton>
+            </Tooltip>
+          )}
 
           <Tooltip title={t('channelCard.actions.removeChannel')}>
             <IconButton

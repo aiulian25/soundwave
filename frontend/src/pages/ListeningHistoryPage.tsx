@@ -1,3 +1,4 @@
+import ScrollToTop from '../components/ScrollToTop';
 /**
  * Listening History Page
  * 
@@ -8,7 +9,7 @@
  * - Clear history options
  */
 
-import { useState, useEffect, useCallback, useMemo, memo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, memo } from 'react';
 import {
   Box,
   Typography,
@@ -37,8 +38,6 @@ import {
   alpha,
   Collapse,
   Paper,
-  Fab,
-  Zoom,
 } from '@mui/material';
 import {
   History as HistoryIcon,
@@ -53,7 +52,6 @@ import {
   CheckCircle as CheckCircleIcon,
   Celebration as CelebrationIcon,
   Refresh as RefreshIcon,
-  KeyboardArrowUp as KeyboardArrowUpIcon,
 } from '@mui/icons-material';
 import { useTranslation } from 'react-i18next';
 import { formatDate, formatDateTime } from '../utils/formatDate';
@@ -64,6 +62,8 @@ import ScrollingText from '../components/ScrollingText';
 import { NowPlayingBadge } from '../components/NowPlayingIndicator';
 import { useIsNowPlaying } from '../context/NowPlayingContext';
 import { nowPlayingItemSx, nowPlayingTitleSx } from '../theme/nowPlaying';
+
+const INITIAL_GROUP_SIZE = 50;
 
 interface HistoryEntry {
   id: number;
@@ -289,77 +289,16 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
   const [totalPages, setTotalPages] = useState(1);
   const [error, setError] = useState<string | null>(null);
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
-  const [showScrollTop, setShowScrollTop] = useState(false);
   
   // Use a Set for collapsed sections (more efficient)
+  const historyRead = useRef(0);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set());
   const [onThisDayExpanded, setOnThisDayExpanded] = useState(true);
 
-  // Scroll handler for showing/hiding scroll-to-top button
-  // Need to find the scrollable parent container since App.tsx has overflow:auto on the content area
-  useEffect(() => {
-    const handleScroll = (e: Event) => {
-      const target = e.target as HTMLElement;
-      if (target) {
-        setShowScrollTop(target.scrollTop > 400);
-      }
-    };
-    
-    // Find the scrollable parent - it's the Box with overflow: auto in App.tsx
-    const findScrollableParent = () => {
-      let element = document.querySelector('[data-history-page]')?.parentElement;
-      while (element) {
-        const style = window.getComputedStyle(element);
-        if (style.overflow === 'auto' || style.overflowY === 'auto' || 
-            style.overflow === 'scroll' || style.overflowY === 'scroll') {
-          return element;
-        }
-        element = element.parentElement;
-      }
-      return null;
-    };
-    
-    const scrollContainer = findScrollableParent();
-    if (scrollContainer) {
-      scrollContainer.addEventListener('scroll', handleScroll, { passive: true });
-      return () => scrollContainer.removeEventListener('scroll', handleScroll);
-    }
-    
-    // Fallback to window
-    const windowScroll = () => {
-      const scrollTop = window.scrollY || document.documentElement.scrollTop;
-      setShowScrollTop(scrollTop > 400);
-    };
-    window.addEventListener('scroll', windowScroll, { passive: true });
-    return () => window.removeEventListener('scroll', windowScroll);
-  }, []);
-
-  // Scroll to top function
-  const scrollToTop = useCallback(() => {
-    // Find the scrollable parent
-    const findScrollableParent = () => {
-      let element = document.querySelector('[data-history-page]')?.parentElement;
-      while (element) {
-        const style = window.getComputedStyle(element);
-        if (style.overflow === 'auto' || style.overflowY === 'auto' || 
-            style.overflow === 'scroll' || style.overflowY === 'scroll') {
-          return element;
-        }
-        element = element.parentElement;
-      }
-      return null;
-    };
-    
-    const scrollContainer = findScrollableParent();
-    if (scrollContainer) {
-      scrollContainer.scrollTo({ top: 0, behavior: 'smooth' });
-    } else {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  }, []);
-
   // Load history
   const loadHistory = useCallback(async (pageNum: number = 1, append: boolean = false) => {
+    const read = ++historyRead.current;
     try {
       if (pageNum === 1) {
         resetFavoriteEdits();
@@ -371,18 +310,27 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
       
       const response = await statsAPI.history({ page: pageNum, page_size: 100 });
       
+      if (read !== historyRead.current) return;
       if (append) {
-        setHistory(prev => [...prev, ...response.data.results]);
+        setHistory(prev => {
+          const entries = new Map(prev.map(entry => [entry.id, entry]));
+          for (const entry of response.data.results) entries.set(entry.id, entry);
+          return Array.from(entries.values());
+        });
       } else {
+        setExpandedGroups(new Set());
+        setCollapsedSections(new Set());
         setHistory(response.data.results);
       }
       setPage(pageNum);
       setTotalPages(response.data.total_pages);
     } catch (err: any) {
-      setError(err.message || t('listeningHistory.errors.loadFailed'));
+      if (read === historyRead.current) setError(err.message || t('listeningHistory.errors.loadFailed'));
     } finally {
-      setLoading(false);
-      setLoadingMore(false);
+      if (read === historyRead.current) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
   }, [t, resetFavoriteEdits]);
 
@@ -716,6 +664,8 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
       ) : (
         groupedHistory.map((group) => {
           const isExpanded = !collapsedSections.has(group.key);
+          const all = expandedGroups.has(group.key);
+          const visible = all ? group.entries : group.entries.slice(0, INITIAL_GROUP_SIZE);
           return (
             <Box key={group.key} sx={{ mb: 3 }}>
               <SectionHeader
@@ -729,7 +679,7 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
               <Collapse in={isExpanded} timeout={150} unmountOnExit>
                 <Card variant="outlined" sx={{ borderRadius: 2 }}>
                   <List sx={{ py: 0 }}>
-                    {group.entries.slice(0, 50).map((entry, index) => (
+                    {visible.map((entry, index) => (
                       <Box key={entry.id}>
                         <HistoryEntryItem
                           entry={entry}
@@ -737,17 +687,24 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
                           t={t}
                           isCurrentTrack={isNowPlaying(entry.youtube_id)}
                         />
-                        {index < Math.min(group.entries.length, 50) - 1 && <Divider variant="inset" />}
+                        {index < visible.length - 1 && <Divider variant="inset" />}
                       </Box>
                     ))}
-                    {group.entries.length > 50 && (
-                      <Box sx={{ p: 2, textAlign: 'center' }}>
-                        <Typography variant="caption" color="text.secondary">
-                          {t('listeningHistory.showingFirst50', { count: group.entries.length })}
-                        </Typography>
-                      </Box>
-                    )}
                   </List>
+                  {group.entries.length > INITIAL_GROUP_SIZE && (
+                    <Button
+                      fullWidth
+                      aria-expanded={all}
+                      onClick={() => setExpandedGroups(previous => {
+                        const next = new Set(previous);
+                        if (all) next.delete(group.key);
+                        else next.add(group.key);
+                        return next;
+                      })}
+                    >
+                      {t(all ? 'listeningHistory.showLess' : 'listeningHistory.showAll', { total: group.entries.length })}
+                    </Button>
+                  )}
                 </Card>
               </Collapse>
             </Box>
@@ -814,23 +771,7 @@ export default function ListeningHistoryPage({ onTrackSelect }: ListeningHistory
         </DialogActions>
       </Dialog>
 
-      {/* Scroll to Top FAB */}
-      <Zoom in={showScrollTop}>
-        <Fab
-          color="primary"
-          size="medium"
-          onClick={scrollToTop}
-          sx={{
-            position: 'fixed',
-            bottom: { xs: 80, md: 24 },
-            right: 24,
-            zIndex: 1000,
-          }}
-          aria-label={t('listeningHistory.actions.scrollToTop')}
-        >
-          <KeyboardArrowUpIcon />
-        </Fab>
-      </Zoom>
+      <ScrollToTop threshold={400} />
     </Box>
   );
 }

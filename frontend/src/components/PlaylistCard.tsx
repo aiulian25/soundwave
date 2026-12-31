@@ -33,6 +33,7 @@ interface PlaylistCardProps {
   isOnline?: boolean;
   isSyncing?: boolean;
   isRechecking?: boolean;
+  /** Syncing and rechecking go to YouTube; leave both out for a playlist that was made here. */
   onSync?: () => void;
   onForceRecheck?: () => void;
   onDelete?: () => void;
@@ -295,6 +296,7 @@ export default function PlaylistCard({
 
         {/* Actions */}
         <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          {isOnline && onSync && (
           <Tooltip title={isSyncing ? t('playlistCard.actions.syncing') : t('playlistCard.actions.syncPlaylist')}>
             <span>
               <IconButton
@@ -315,7 +317,9 @@ export default function PlaylistCard({
               </IconButton>
             </span>
           </Tooltip>
+          )}
 
+          {isOnline && onForceRecheck && (
           <Tooltip title={isRechecking ? t('playlistCard.actions.rechecking') : t('playlistCard.actions.forceRecheck')}>
             <span>
               <IconButton
@@ -336,7 +340,9 @@ export default function PlaylistCard({
               </IconButton>
             </span>
           </Tooltip>
+          )}
 
+          {isOnline && onDelete && (
           <Tooltip title={t('playlistCard.actions.removePlaylist')}>
             <IconButton
               size="small"
@@ -350,6 +356,7 @@ export default function PlaylistCard({
               <DeleteIcon sx={{ fontSize: 18 }} />
             </IconButton>
           </Tooltip>
+          )}
         </Box>
       </Box>
     </Box>

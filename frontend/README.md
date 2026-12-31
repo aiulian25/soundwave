@@ -14,7 +14,7 @@ React + TypeScript + Material-UI frontend for SoundWave audio archiving platform
 
 ### Install Dependencies
 
-Requires Node.js 22.12 or newer; `.node-version` is the exact version CI and the Docker image use.
+Requires Node.js `^22.13.0 || ^24.0.0 || >=26.0.0`. The file `.node-version` is the exact version CI and the Docker image use.
 
 ```bash
 npm ci
@@ -83,10 +83,9 @@ Vite forwards `/api` and `/media` to `http://127.0.0.1:8000` by default. To use 
 
 ## 📱 Responsive Design
 
-The application is optimized for:
-- Desktop (1920x1080 and above)
-- Tablet (768px - 1024px)
-- Mobile (coming soon)
+The interface adapts to phone, tablet and desktop browsers, and can be installed as an app
+(PWA) on each. This is about the browser only: the server image runs on Linux AMD64, as the
+[main README](../README.md#prerequisites) explains.
 
 ## 🛠️ Technologies
 
@@ -99,7 +98,10 @@ The application is optimized for:
 
 ## 🔐 Authentication
 
-Django sets a session cookie after login. The initial Compose account must change its password before continuing.
+Django sets an HttpOnly session cookie after login. It expires after seven days by default. Your browser or password manager controls whether to save your password.
+
+The initial Compose account must change its password before continuing.
+After a successful password change, the browser that made the change stays signed in, including after a reload. Other browser sessions for that account require a new login on their next request.
 
 ## 🎵 Audio Player
 

@@ -1,3 +1,4 @@
+import { saveTrackField } from './useFavoriteEdits';
 import { useState } from 'react';
 import { audioAPI } from '../api/client';
 import { useLatestTrackEdit } from './useLatestTrackEdit';
@@ -33,8 +34,9 @@ export function useTrackRating(
     setEdit(current => ({ ...current, pending: stars }));
     let confirmed: number;
     try {
-      const response = await audioAPI.setRating(youtubeId, stars);
-      confirmed = response.data.rating;
+      confirmed = await saveTrackField(youtubeId, () => audioAPI.setRating(youtubeId, stars),
+        ({ rating }) => typeof rating === 'number' && Number.isInteger(rating)
+          && rating >= UNRATED && rating <= HIGHEST_RATING ? rating : undefined);
     } catch (error) {
       if (!finish()) return;
       console.error('Failed to rate track:', error);

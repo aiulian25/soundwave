@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 type Ending = 'complete' | 'abort' | 'never';
 
 function fakeIndexedDB() {
+  const rows = new Map<string, any>();
   const state = { ending: 'complete' as Ending, finishTransaction: () => undefined as void };
   const transaction = (storeName: string) => {
     if (storeName === 'missing') throw new DOMException('No such store', 'NotFoundError');
@@ -18,24 +19,34 @@ function fakeIndexedDB() {
       tx.oncomplete?.();
     };
     state.finishTransaction = finish;
-    const request = () => {
+    let active = false;
+    const request = (work: () => unknown) => {
+      active = true;
       const pending: any = {};
       queueMicrotask(() => {
+        if (state.ending !== 'abort') pending.result = work();
         pending.onsuccess?.();
         if (state.ending !== 'never') finish();
       });
       return pending;
     };
-    tx.objectStore = () => ({ put: request, delete: request, clear: request });
+    tx.objectStore = () => ({
+      put: (row: any) => request(() => rows.set(row.youtube_id, row)),
+      get: (key: string) => request(() => rows.get(key)),
+      delete: (key: string) => request(() => rows.delete(key)),
+      clear: () => request(() => rows.clear()),
+    });
+    // A transaction with no requests completes too.
+    queueMicrotask(() => { if (!active && state.ending !== 'never') finish(); });
     return tx;
   };
-  const db = { objectStoreNames: { contains: () => true }, transaction };
+  const db = { close: vi.fn(), onversionchange: () => {}, objectStoreNames: { contains: () => true }, transaction };
   const open = () => {
     const pending: any = { result: db };
     queueMicrotask(() => pending.onsuccess?.());
     return pending;
   };
-  return { state, api: { open } };
+  return { state, rows, db, api: { open } };
 }
 
 describe('offlineStorage writes', () => {
@@ -43,11 +54,13 @@ describe('offlineStorage writes', () => {
   let offlineStorage: any;
 
   beforeEach(async () => {
+    localStorage.setItem('soundwave_data_owner', '1');
     vi.resetModules();
     database = fakeIndexedDB();
     vi.stubGlobal('indexedDB', database.api);
     ({ offlineStorage } = await import('./offlineStorage'));
     await offlineStorage.init();
+    return () => localStorage.removeItem('soundwave_data_owner');
   });
 
   const writes: Array<[string, () => Promise<void>]> = [
@@ -83,5 +96,35 @@ describe('offlineStorage writes', () => {
     database.state.ending = 'abort';
 
     await expect(offlineStorage.saveLyrics('X', { plain_lyrics: 'words' })).rejects.toThrow('Over quota');
+  });
+
+  it('uses the claimed owner and requested track even if response fields disagree', async () => {
+    await offlineStorage.saveLyrics('X', { youtube_id: 'Y', owner: '2', plain_lyrics: 'first' });
+    expect(await offlineStorage.getLyrics('X')).toMatchObject({ owner: '1', plain_lyrics: 'first' });
+    expect(database.rows.has('Y')).toBe(false);
+  });
+
+  it.each([undefined, '2'])('ignores an offline copy with owner %s', async owner => {
+    database.rows.set('X', { youtube_id: 'X', owner, plain_lyrics: 'other' });
+    expect(await offlineStorage.getLyrics('X')).toBeUndefined();
+  });
+
+  it('discards a cached read completed after the owner changes', async () => {
+    database.rows.set('X', { youtube_id: 'X', owner: '1', plain_lyrics: 'first' });
+    const pending = offlineStorage.getLyrics('X');
+    localStorage.setItem('soundwave_data_owner', '2');
+    expect(await pending).toBeUndefined();
+  });
+
+  it.each(['save', 'remove'])('rechecks ownership before a delayed lyrics %s transaction', async action => {
+    // Let a write wait for a DB reopen, then switch owners before the transaction starts.
+    database.db.onversionchange();
+    const next = { youtube_id: 'X', owner: '2', plain_lyrics: 'second' };
+    const pending = action === 'save'
+      ? offlineStorage.saveLyrics('X', { plain_lyrics: 'first' }) : offlineStorage.removeLyrics('X');
+    localStorage.setItem('soundwave_data_owner', '2');
+    database.rows.set('X', next);
+    await pending;
+    expect(database.rows.get('X')).toEqual(next);
   });
 });

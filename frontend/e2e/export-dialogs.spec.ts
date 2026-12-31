@@ -41,6 +41,51 @@ const zipAnswer = (headers: Record<string, string>) => ({
   body: 'PK',
 });
 
+test('playlist Save All stops on a denied download but continues past an ordinary track error', async ({ browser }) => {
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  const page = await context.newPage();
+  const next = {
+    ...ITEM, id: 2, position: 1,
+    audio: { ...ITEM.audio, id: 2, youtube_id: 'nextTrack', title: 'Next track', file_path: 'b.mp3' },
+  };
+  const items = [ITEM, next];
+  const playlist = { ...PLAYLIST, item_count: 2, remote_total: 2, downloaded_count: 2, items };
+  const requests: string[] = [];
+  const downloads: string[] = [];
+  page.on('download', file => downloads.push(file.suggestedFilename()));
+  let firstStatus = 403;
+  try {
+    await page.route(url => url.pathname.startsWith('/api/'), route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/user/account/') return route.fulfill({ json: STUB_ACCOUNT });
+      if (pathname === '/api/user/config/') return route.fulfill({ json: { extra_settings: {}, playback_sync_enabled: false } });
+      if (pathname === `/api/playlist/${PLAYLIST_ID}/`) return route.fulfill({ json: playlist });
+      if (pathname === `/api/playlist/${PLAYLIST_ID}/items/`) return route.fulfill({ json: { data: items, next: null } });
+      const download = pathname.match(/^\/api\/audio\/([^/]+)\/download\/$/);
+      if (!download) return route.fulfill({ json: { data: [] } });
+      requests.push(download[1]);
+      if (download[1] === ITEM.audio.youtube_id) return route.fulfill({ status: firstStatus, json: { error: 'Unavailable' } });
+      return route.fulfill({ contentType: 'audio/mpeg', body: 'ID3' });
+    });
+    await page.goto(`/playlists/${PLAYLIST_ID}`);
+    const saveAll = page.getByRole('button', { name: 'Save All', exact: true });
+    await saveAll.click();
+    await expect.poll(() => requests.length).toBeGreaterThan(0);
+    const notice = page.getByText('Downloading 2 tracks to your device');
+    await expect(notice).toBeVisible();
+    await expect(notice).toBeHidden();
+    expect(requests).toEqual([ITEM.audio.youtube_id]);
+    expect(downloads).toEqual([]);
+
+    firstStatus = 500;
+    await saveAll.click();
+    await expect.poll(() => downloads).toHaveLength(1);
+    expect(requests).toEqual([ITEM.audio.youtube_id, ITEM.audio.youtube_id, next.audio.youtube_id]);
+  } finally {
+    await context.close();
+  }
+});
+
 test('a partial ZIP says what is missing and keeps the dialog open', async ({ browser }) => {
   const { context, dialog } = await openExportDialog(browser, zipAnswer({ 'X-Export-Omitted': '2', 'X-Export-Warned': '1' }));
 
@@ -79,11 +124,25 @@ test('a refusal shows the server\'s reason', async ({ browser }) => {
 test('a track export says what is missing', async ({ browser }) => {
   const context = await browser.newContext({ serviceWorkers: 'block' });
   const page: Page = await context.newPage();
+  const external: string[] = [];
+  const covers = [11, 12].map(id => ({ id, label: `Picture ${id}`, url: `/api/audio/stubExport/artwork/${id}/` }));
+  await page.route('**/library', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, headers: { ...response.headers(), 'Content-Security-Policy': "img-src 'self' data: blob:" } });
+  });
+  page.on('request', request => {
+    if (request.resourceType() === 'image' && /^https?:/.test(request.url()) &&
+        new URL(request.url()).origin !== new URL(page.url()).origin) external.push(request.url());
+  });
+  let submitted: unknown;
   await page.route((url) => url.pathname.startsWith('/media/'), (route) => route.abort());
   await page.route((url) => url.pathname.startsWith('/api/'), async (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
 
+    if (covers.some(cover => cover.url === url.pathname)) {
+      return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>' });
+    }
     if (url.pathname === '/api/user/account/') return json(STUB_ACCOUNT);
     if (url.pathname === '/api/user/config/') return json({ extra_settings: {}, playback_sync_enabled: false });
     if (url.pathname === '/api/audio/list/') return json({ data: [ITEM.audio], next: null });
@@ -91,10 +150,11 @@ test('a track export says what is missing', async ({ browser }) => {
       if (route.request().method() === 'GET') {
         return json({
           youtube_id: ITEM.audio.youtube_id, title: ITEM.audio.title, artist: 'x', album: '', current_format: 'flac',
-          available_formats: ['mp3', 'flac'], has_lyrics: false, has_synced_lyrics: false, has_artwork: false,
-          artwork_sources: [], metadata: {},
+          available_formats: ['mp3', 'flac'], has_lyrics: false, has_synced_lyrics: false, has_artwork: true,
+          artwork_sources: covers, metadata: {},
         });
       }
+      submitted = route.request().postDataJSON();
       return route.fulfill({
         status: 200,
         contentType: 'audio/mpeg',
@@ -112,9 +172,17 @@ test('a track export says what is missing', async ({ browser }) => {
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByText('re-encodes the track')).toBeVisible({ timeout: 20_000 });
 
+  await dialog.getByText('Picture 11').first().click();
+  for (const cover of covers) {
+    const option = page.getByRole('option', { name: cover.label });
+    await expect.poll(() => option.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(4);
+  }
+  await page.getByRole('option', { name: 'Picture 12' }).click();
   await dialog.getByRole('button', { name: /Export as/ }).click();
 
   await expect(dialog.getByRole('alert')).toContainText('without artwork');
+  expect(submitted).toMatchObject({ artwork_id: 12, artwork_url: '' });
+  expect(external).toEqual([]);
 
   await context.close();
 });
@@ -135,7 +203,7 @@ test('a large export runs in the background, reports progress and can be collect
     if (url.pathname === '/api/user/config/') return json({ extra_settings: {}, playback_sync_enabled: false });
     if (url.pathname === `/api/playlist/${PLAYLIST_ID}/export/`) return json({ job_id: jobId, status: 'queued' }, 202);
     if (url.pathname === '/api/export-jobs/') return json({ data: [] });
-    if (url.pathname === `/api/export-jobs/${jobId}/`) return json({ id: jobId, ...(answers.length > 1 ? answers.shift() : answers[0]) });
+    if (url.pathname === `/api/export-jobs/${jobId}/`) return json({ id: jobId, expires_at: new Date(Date.now() + 4000).toISOString(), ...(answers.length > 1 ? answers.shift() : answers[0]) });
     if (url.pathname === `/api/playlist/${PLAYLIST_ID}/`) return json(PLAYLIST);
     if (url.pathname === `/api/playlist/${PLAYLIST_ID}/items/`) return json({ data: PLAYLIST.items, next: null });
     return json({ data: [] });
@@ -153,6 +221,8 @@ test('a large export runs in the background, reports progress and can be collect
   await expect(download).toHaveAttribute('href', `/api/export-jobs/${jobId}/download/`, { timeout: 10_000 });
   await expect(dialog.getByRole('alert')).toContainText('1 tracks could not be included');
 
+  await expect(download).toHaveCount(0, { timeout: 10_000 });
+  await expect(dialog.getByRole('alert')).toContainText('Export again');
   await context.close();
 });
 

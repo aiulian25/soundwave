@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useEqualizer } from '../../context/EqualizerContext';
 import { useRadio } from '../../context/RadioContext';
 import { useSleepTimer } from '../../context/SleepTimerContext';
@@ -49,6 +49,9 @@ export default function PlayerActionButtons({
   const { enabled: eqEnabled } = useEqualizer();
   const [trackActionsMenuAnchor, setTrackActionsMenuAnchor] = useState<HTMLElement | null>(null);
 
+  // An open menu was opened for the track that was playing; it must not carry over to the next.
+  useEffect(() => setTrackActionsMenuAnchor(null), [audio.id, audio.local_file_id]);
+
   return (
     <Box sx={{ display: 'flex', gap: 1, mt: 1 }}>
       {onMinimize && (
@@ -58,6 +61,9 @@ export default function PlayerActionButtons({
           </IconButton>
         </Tooltip>
       )}
+      {/* Every option acts on a server track; a file played from this device has none. */}
+      {audio.youtube_id && (
+      <>
       <Tooltip title={t('player.trackOptions')}>
         <IconButton
           onClick={(e) => setTrackActionsMenuAnchor(e.currentTarget)}
@@ -91,24 +97,22 @@ export default function PlayerActionButtons({
           </ListItemIcon>
           <ListItemText>{isFavorite ? t('player.removeFromFavorites') : t('player.addToFavorites')}</ListItemText>
         </MenuItem>
-        {audio.youtube_id && (
-          <>
-            <Divider />
-            <MenuItem onClick={() => { onExport(); setTrackActionsMenuAnchor(null); }}>
-              <ListItemIcon>
-                <DownloadIcon fontSize="small" />
-              </ListItemIcon>
-              <ListItemText>{t('player.exportTrack')}</ListItemText>
-            </MenuItem>
-            <MenuItem onClick={() => { onEditMetadata(); setTrackActionsMenuAnchor(null); }}>
-              <ListItemIcon>
-                <EditIcon fontSize="small" />
-              </ListItemIcon>
-              <ListItemText>{t('player.editMetadata')}</ListItemText>
-            </MenuItem>
-          </>
-        )}
+        <Divider />
+        <MenuItem onClick={() => { onExport(); setTrackActionsMenuAnchor(null); }}>
+          <ListItemIcon>
+            <DownloadIcon fontSize="small" />
+          </ListItemIcon>
+          <ListItemText>{t('player.exportTrack')}</ListItemText>
+        </MenuItem>
+        <MenuItem onClick={() => { onEditMetadata(); setTrackActionsMenuAnchor(null); }}>
+          <ListItemIcon>
+            <EditIcon fontSize="small" />
+          </ListItemIcon>
+          <ListItemText>{t('player.editMetadata')}</ListItemText>
+        </MenuItem>
       </Menu>
+      </>
+      )}
       {audio.youtube_id && relatedTracksAvailable && (
         <Tooltip title={t('player.relatedTracks')}>
           <IconButton

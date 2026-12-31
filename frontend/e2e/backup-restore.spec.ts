@@ -13,11 +13,11 @@ const v1 = {
 };
 
 async function openSettings(page: Page, language = 'en') {
-  await page.addInitScript((lng) => localStorage.setItem('soundwave_language', lng), language);
+  if (language) await page.addInitScript((lng) => localStorage.setItem('soundwave_language', lng), language);
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/user/account/') return route.fulfill({ json: { id: 1, username: 'stub', email: 'stub@example.test' } });
-    if (path === '/api/user/config/') return route.fulfill({ json: { extra_settings: {} } });
+    if (path === '/api/user/config/') return route.fulfill({ json: { playback_sync_enabled: false, extra_settings: {} } });
     if (path === '/api/user/api-keys/' || path === '/api/user/passkeys/') return route.fulfill({ json: [] });
     return route.fulfill({ json: { data: [] } });
   });
@@ -142,3 +142,84 @@ test('an oversized file is refused locally with the limit in Romanian', async ({
   await expect(page.getByRole('alert').filter({ hasText: '20 MiB' })).toBeVisible();
   expect(requests).toBe(0);
 });
+
+for (const failFirst of [false, true]) {
+  test(`restore refreshes open preferences without a second apply (retry=${failFirst})`, async ({ page }) => {
+    await openSettings(page);
+    const imported = {
+      playback_sync_enabled: true,
+      extra_settings: { normalization: { enabled: true, targetLufs: -18 }, keep_screen_on: false },
+    };
+    let applies = 0;
+    let reads = 0;
+    const writes: unknown[] = [];
+    await page.route('**/appsettings/restore/**', route => {
+      const preview = new URL(route.request().url()).searchParams.get('dry_run') === '1';
+      if (!preview && route.request().method() === 'POST') applies++;
+      return route.fulfill({ json: { dry_run: preview, summary: { downloads_deferred: 0 } } });
+    });
+    await page.route('**/user/config/', route => {
+      if (route.request().method() === 'POST') {
+        const edit = route.request().postDataJSON();
+        writes.push(edit);
+        return route.fulfill({ json: { config: { ...imported, ...edit } } });
+      }
+      reads++;
+      if (failFirst && reads === 1) return route.fulfill({ status: 503, json: {} });
+      return route.fulfill({ json: imported });
+    });
+    const normalization = page.getByLabel('Normalize playback volume');
+    const keep = page.getByLabel('Keep the screen on while playing');
+    const sync = page.getByLabel('Enable playback sync');
+    await expect(normalization).not.toBeChecked();
+    await expect(sync).not.toBeChecked();
+    await backupInput(page).setInputFiles(backupFile(Buffer.from(JSON.stringify({ ...v1, user_config: imported }))));
+    await page.getByRole('button', { name: 'Apply restore' }).click();
+    if (failFirst) {
+      const warning = page.getByRole('alert').filter({ hasText: 'Restore completed' });
+      await expect(warning).toBeVisible();
+      await expect(keep).toBeDisabled();
+      await warning.getByRole('button', { name: 'Retry' }).click();
+    }
+    await expect(normalization).toBeChecked();
+    await expect(sync).toBeChecked();
+    await keep.check();
+    await expect.poll(() => writes).toEqual([{ extra_settings: { ...imported.extra_settings, keep_screen_on: true } }]);
+    expect(applies).toBe(1);
+    expect(reads).toBe(failFirst ? 2 : 1);
+  });
+}
+
+for (const language of ['en', 'ro']) {
+  test(`localized recovery warning and document language from ${language}`, async ({ page }) => {
+    // Seed once so that reload tests the user's later choice.
+    await page.addInitScript(lng => {
+      if (!localStorage.getItem('soundwave_language')) localStorage.setItem('soundwave_language', lng);
+    }, language);
+    await openSettings(page, '');
+    const html = page.locator('html');
+    await expect(html).toHaveAttribute('lang', language);
+    let previews = 0;
+    await page.route('**/appsettings/restore/**', route => {
+      previews++;
+      return route.fulfill({ json: { dry_run: true, summary: {
+        warnings: ['Channels with invalid IDs will be skipped.', 'Future detail'],
+        warning_codes: ['invalidChannels', 'future'], channels_new: 1, channels_total: 3,
+      } } });
+    });
+    await backupInput(page).setInputFiles(backupFile(Buffer.from(JSON.stringify(v1))));
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText(language === 'ro'
+      ? 'Canalele cu ID-uri nevalide vor fi omise.' : 'Channels with invalid IDs will be skipped.');
+    await expect(dialog).toContainText('Future detail');
+    expect(previews).toBe(1);
+    await page.keyboard.press('Escape');
+    await page.getByRole('combobox').filter({ hasText: language === 'ro' ? 'Română' : 'English' }).click();
+    await page.getByRole('option', { name: language === 'ro' ? 'Engleză' : 'Romanian' }).click();
+    const next = language === 'ro' ? 'en' : 'ro';
+    await expect(html).toHaveAttribute('lang', next);
+    await page.reload();
+    await expect(backupInput(page)).toBeAttached();
+    await expect(html).toHaveAttribute('lang', next);
+  });
+}

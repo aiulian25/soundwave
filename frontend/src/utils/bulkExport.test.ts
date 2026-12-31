@@ -4,6 +4,13 @@ import { MAX_EXPORT_ATTEMPTS, exportWithRetries } from './bulkExport';
 const noWait = () => Promise.resolve();
 
 describe('exporting one track of a batch', () => {
+  it('returns all warnings without retrying a delivered file', async () => {
+    const warnings = ['artwork_unavailable', 'tags_failed'];
+    const deliver = vi.fn().mockResolvedValue(warnings);
+    await expect(exportWithRetries(deliver, vi.fn(), noWait)).resolves.toEqual(warnings);
+    expect(deliver).toHaveBeenCalledOnce();
+  });
+
   it('retries twice, then gives up with the last error', async () => {
     const exportOnce = vi.fn().mockRejectedValue(new Error('conversion failed'));
     const attempts: number[] = [];

@@ -1,5 +1,7 @@
 import { useState, useEffect } from 'react';
 import {
+  Alert,
+  Button,
   Box,
   Typography,
   Card,
@@ -226,48 +228,8 @@ const HourlyChart = ({ data, t }: HourlyChartProps) => {
 };
 
 export default function AnalyticsPage() {
-  const { t, i18n } = useTranslation();
-  const [insights, setInsights] = useState<InsightsData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { t } = useTranslation();
   const [timeRange, setTimeRange] = useState(30);
-  const theme = useTheme();
-
-  useEffect(() => {
-    loadInsights();
-  }, [timeRange]);
-
-  const loadInsights = async () => {
-    try {
-      setLoading(true);
-      const response = await statsAPI.insights(timeRange);
-      setInsights(response.data);
-    } catch (error) {
-      console.error('Failed to load insights:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  if (loading) {
-    return (
-      <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: 400 }}>
-        <CircularProgress />
-      </Box>
-    );
-  }
-
-  if (!insights) {
-    return (
-      <Box sx={{ textAlign: 'center', py: 8 }}>
-        <Typography variant="h6" color="text.secondary">
-          {t('analytics.errors.unableToLoad')}
-        </Typography>
-      </Box>
-    );
-  }
-
-  const maxArtistPlays = Math.max(...insights.top_artists.map(a => a.play_count), 1);
-  const maxChannelPlays = Math.max(...insights.top_channels.map(c => c.play_count), 1);
 
   return (
     <Box sx={{ pb: 4 }}>
@@ -296,6 +258,53 @@ export default function AnalyticsPage() {
         </FormControl>
       </Box>
 
+      <PeriodInsights key={timeRange} days={timeRange} />
+    </Box>
+  );
+}
+
+// Each selection owns its request and all the metrics rendered from that response.
+function PeriodInsights({ days }: { days: number }) {
+  const { t, i18n } = useTranslation();
+  const theme = useTheme();
+  const [attempt, setAttempt] = useState(0);
+  const [insights, setInsights] = useState<InsightsData | null>();
+
+  useEffect(() => {
+    let current = true;
+    statsAPI.insights(days).then(
+      response => { if (current) setInsights(response.data ?? null); },
+      () => { if (current) setInsights(null); },
+    );
+    return () => { current = false; };
+  }, [days, attempt]);
+
+  if (insights === undefined) {
+    return (
+      <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: 400 }}>
+        <CircularProgress />
+      </Box>
+    );
+  }
+
+  if (!insights) {
+    return (
+      <Alert severity="error" action={
+        <Button color="inherit" onClick={() => {
+          setInsights(undefined);
+          setAttempt(previous => previous + 1);
+        }}>{t('common.retry')}</Button>
+      }>
+        {t('analytics.errors.unableToLoad')}
+      </Alert>
+    );
+  }
+
+  const maxArtistPlays = Math.max(...insights.top_artists.map(a => a.play_count), 1);
+  const maxChannelPlays = Math.max(...insights.top_channels.map(c => c.play_count), 1);
+
+  return (
+    <>
       {/* Summary Cards */}
       <Grid container spacing={3} sx={{ mb: 4 }}>
         <Grid item xs={6} sm={4} md={3}>
@@ -609,6 +618,6 @@ export default function AnalyticsPage() {
           </Grid>
         )}
       </Grid>
-    </Box>
+    </>
   );
 }

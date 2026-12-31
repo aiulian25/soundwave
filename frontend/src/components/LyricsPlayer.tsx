@@ -1,3 +1,4 @@
+import { providerError } from './providerError';
 import { useState, useEffect, useRef, useMemo, memo } from 'react';
 import {
   Box,
@@ -37,10 +38,11 @@ import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import TuneIcon from '@mui/icons-material/Tune';
 import { useTranslation } from 'react-i18next';
 import InstrumentalLyrics from './InstrumentalLyrics';
+import { captureAccountRequest } from '../utils/accountRequests';
 import { saveLyricsFile } from '../utils/lyricsDownload';
 import api, { audioAPI } from '../api/client';
 import { offlineStorage } from '../utils/offlineStorage';
-import { removeOfflineLyrics, replaceOfflineLyrics } from '../utils/offlineLibrary';
+import { readOfflineLyrics, removeOfflineLyrics, replaceOfflineLyrics } from '../utils/offlineLibrary';
 import { getLyricsColors, DEFAULT_VISUALIZER_THEME } from '../config/visualizerThemes';
 import { useSettings } from '../context/SettingsContext';
 import TrackDetails, { hasTrackDetails } from './TrackDetails';
@@ -97,9 +99,9 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
   );
   
   // Suggestions state
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [suggestions, setSuggestions] = useState<LyricsSuggestion[]>([]);
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
-  const [, setShowSuggestions] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [applyingId, setApplyingId] = useState<number | null>(null);
   
@@ -121,13 +123,27 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
   
   const lyricsContainerRef = useRef<HTMLDivElement>(null);
   const currentLineRef = useRef<HTMLDivElement>(null);
-  const loadRequestRef = useRef(0);
+  const revisions = useRef({ lyrics: 0, search: 0 });
 
-  // Every async path that writes lyrics state claims an id first. A slower response for a
-  // previous track -- or a manual fetch the user superseded -- then sees a newer id and drops
-  // its result instead of overwriting the track that is actually playing.
-  const claimLyricsRequest = () => ++loadRequestRef.current;
-  const isStaleRequest = (requestId: number) => requestId !== loadRequestRef.current;
+  // Track changes retire the UI. Only account exit retires an edit to the original track.
+  const [account] = useState(captureAccountRequest);
+  const resetSearch = () => {
+    revisions.current.search++;
+    setSuggestionsLoading(false);
+    setSearchError(null);
+    setSuggestions([]);
+  };
+  const claimLyricsRequest = () => {
+    resetSearch();
+    setApplyingId(null);
+    setDeleting(false);
+    setUploading(false);
+    return ++revisions.current.lyrics;
+  };
+  const isStaleRequest = (id: number) => id !== revisions.current.lyrics || !account?.isCurrent();
+  const reportCacheError = (id: number) => {
+    if (!isStaleRequest(id)) setOfflineSaveError(true);
+  };
 
   const applyLyricsData = (data: LyricsData) => {
     setLyrics(data);
@@ -137,7 +153,9 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
 
   useEffect(() => {
     setAdjustingTiming(false);
-    loadLyrics();
+    void loadLyrics();
+    const lifetime = revisions.current;
+    return () => { lifetime.lyrics++; lifetime.search++; };
   }, [youtubeId]);
 
   useEffect(() => {
@@ -161,57 +179,34 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
   }, [currentLineIndex, autoScroll]);
 
   const loadLyrics = async () => {
+    if (!account?.isCurrent()) {
+      setError(t('lyrics.errors.loadFailed'));
+      setLoading(false);
+      return;
+    }
     const requestId = claimLyricsRequest();
+    let cached: LyricsData | undefined;
     try {
       setLoading(true);
       setError('');
-      
-      // Check IndexedDB cache first (for offline mode) - with timeout to prevent hanging
-      let cachedLyrics = null;
-      try {
-        const cachePromise = offlineStorage.getLyrics(youtubeId);
-        const timeoutPromise = new Promise((_, reject) => 
-          setTimeout(() => reject(new Error('Cache timeout')), 2000)
-        );
-        cachedLyrics = await Promise.race([cachePromise, timeoutPromise]);
-      } catch (cacheErr) {
-        if (import.meta.env.DEV) console.log('[Lyrics] Cache check failed or timed out:', cacheErr);
-      }
-      
+      cached = await readOfflineLyrics(youtubeId, account);
       if (isStaleRequest(requestId)) return;
-
-      if (cachedLyrics) {
-        if (import.meta.env.DEV) console.log('[Lyrics] Loading from offline cache');
-        applyLyricsData(cachedLyrics);
+      if (cached) {
+        applyLyricsData(cached);
         setLoading(false);
-        
-        // If online, try to refresh in background (non-blocking)
-        if (navigator.onLine) {
-          api.get(`/audio/${youtubeId}/lyrics/`).then(response => {
-            if (isStaleRequest(requestId)) return;
-            applyLyricsData(response.data);
-            // Update cache (fire and forget)
-            offlineStorage.saveLyrics(youtubeId, response.data).catch(() => setOfflineSaveError(true));
-          }).catch(() => {});
-        }
-        return;
       }
-      
-      // No cache - fetch from API (requires online)
       if (!navigator.onLine) {
-        setError(t('lyrics.errors.notAvailableOffline'));
-        setLoading(false);
+        if (!cached) setError(t('lyrics.errors.notAvailableOffline'));
         return;
       }
-      
-      const response = await api.get(`/audio/${youtubeId}/lyrics/`);
+
+      // An online refresh leaves the cached words visible while it runs.
+      const response = await audioAPI.getLyrics(youtubeId, account.signal);
       if (isStaleRequest(requestId)) return;
       applyLyricsData(response.data);
-      
-      // Cache for offline use (fire and forget)
-      offlineStorage.saveLyrics(youtubeId, response.data).catch(() => setOfflineSaveError(true));
+      offlineStorage.saveLyrics(youtubeId, response.data, account).catch(() => reportCacheError(requestId));
     } catch (err: any) {
-      if (isStaleRequest(requestId)) return;
+      if (isStaleRequest(requestId) || cached) return;
       setError(err.response?.data?.error || t('lyrics.errors.loadFailed'));
     } finally {
       if (!isStaleRequest(requestId)) setLoading(false);
@@ -219,14 +214,20 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
   };
 
   const fetchLyrics = async () => {
+    if (!account?.isCurrent()) return;
     const requestId = claimLyricsRequest();
     try {
       setLoading(true);
       setError('');
       const response = await api.post(`/audio/${youtubeId}/lyrics/fetch/`, {
         force: true,
-      });
-      replaceOfflineLyrics(youtubeId, response.data).catch(() => setOfflineSaveError(true));
+      }, { signal: account.signal });
+      if (!account.isCurrent()) return;
+      if (response.headers?.['x-lyrics-outcome'] === 'error' || response.data.last_error) {
+        if (!isStaleRequest(requestId)) setError(t('lyrics.errors.fetchFailed'));
+        return;
+      }
+      replaceOfflineLyrics(youtubeId, response.data, account).catch(() => reportCacheError(requestId));
       if (isStaleRequest(requestId)) return;
       applyLyricsData(response.data);
       
@@ -243,20 +244,26 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
   };
 
   const loadSuggestions = async (query?: string) => {
+    if (!account?.isCurrent()) return;
+    const request = ++revisions.current.search;
     try {
+      setSearchError(null);
+      setSuggestions([]);
       setSuggestionsLoading(true);
       const params = query ? `?q=${encodeURIComponent(query)}` : '';
-      const response = await api.get(`/audio/${youtubeId}/lyrics/suggestions/${params}`);
+      const response = await api.get(`/audio/${youtubeId}/lyrics/suggestions/${params}`, { signal: account.signal });
+      if (request !== revisions.current.search || !account.isCurrent()) return;
       setSuggestions(response.data.suggestions || []);
-      setShowSuggestions(true);
     } catch (err: any) {
-      console.error('Failed to load suggestions:', err);
+      if (request !== revisions.current.search || !account.isCurrent()) return;
+      setSearchError(t(providerError(err) ?? 'provider.failed'));
     } finally {
-      setSuggestionsLoading(false);
+      if (request === revisions.current.search && account.isCurrent()) setSuggestionsLoading(false);
     }
   };
 
   const applySuggestion = async (suggestion: LyricsSuggestion) => {
+    if (!account?.isCurrent()) return;
     const requestId = claimLyricsRequest();
     try {
       setApplyingId(suggestion.id);
@@ -267,27 +274,28 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
         language: suggestion.language,
         track_name: suggestion.track_name,
         artist_name: suggestion.artist_name,
-      });
-      replaceOfflineLyrics(youtubeId, response.data).catch(() => setOfflineSaveError(true));
+      }, { signal: account.signal });
+      replaceOfflineLyrics(youtubeId, response.data, account).catch(() => reportCacheError(requestId));
       if (isStaleRequest(requestId)) return;
       applyLyricsData(response.data);
       
-      setShowSuggestions(false);
       setSuggestions([]);
       setEditMode(false);
     } catch (err: any) {
+      if (isStaleRequest(requestId)) return;
       setError(err.response?.data?.error || t('lyrics.errors.applyFailed'));
     } finally {
-      setApplyingId(null);
+      if (!isStaleRequest(requestId)) setApplyingId(null);
     }
   };
 
   const deleteLyrics = async () => {
+    if (!account?.isCurrent()) return;
     const requestId = claimLyricsRequest();
     try {
       setDeleting(true);
-      await api.delete(`/audio/${youtubeId}/lyrics/delete/`);
-      removeOfflineLyrics(youtubeId).catch(() => setOfflineSaveError(true));
+      await audioAPI.deleteLyrics(youtubeId, account.signal);
+      removeOfflineLyrics(youtubeId, account).catch(() => reportCacheError(requestId));
       if (isStaleRequest(requestId)) return;
       // Reset to empty lyrics state
       setLyrics({
@@ -310,9 +318,10 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
       // Auto-load suggestions after delete
       loadSuggestions();
     } catch (err: any) {
+      if (isStaleRequest(requestId)) return;
       setError(err.response?.data?.error || t('lyrics.errors.deleteFailed'));
     } finally {
-      setDeleting(false);
+      if (!isStaleRequest(requestId)) setDeleting(false);
     }
   };
 
@@ -326,8 +335,9 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
   const handleDownload = async (format: 'lrc' | 'txt') => {
     setDownloadMenuAnchor(null);
     try {
-      await saveLyricsFile(youtubeId, format);
+      await saveLyricsFile(youtubeId, format, account);
     } catch (err: any) {
+      if (!account?.isCurrent()) return;
       console.error('Download failed:', err);
       setError(err.response?.data?.error || t('lyrics.errors.downloadFailed'));
     }
@@ -338,6 +348,7 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
   };
 
   const handleLrcUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    if (!account?.isCurrent()) return;
     const file = event.target.files?.[0];
     if (!file) return;
 
@@ -357,8 +368,8 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
       setUploading(true);
       setError('');
       
-      const response = await audioAPI.uploadLrcFile(youtubeId, file);
-      replaceOfflineLyrics(youtubeId, response.data).catch(() => setOfflineSaveError(true));
+      const response = await audioAPI.uploadLrcFile(youtubeId, file, account.signal);
+      replaceOfflineLyrics(youtubeId, response.data, account).catch(() => reportCacheError(requestId));
       
       if (isStaleRequest(requestId)) return;
       applyLyricsData(response.data);
@@ -367,12 +378,13 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
       setEditMode(false);
       
     } catch (err: any) {
+      if (isStaleRequest(requestId)) return;
       console.error('Upload failed:', err);
       setError(err.response?.data?.error || t('lyrics.errors.uploadFailed'));
     } finally {
-      setUploading(false);
+      if (!isStaleRequest(requestId)) setUploading(false);
       // Reset file input
-      if (fileInputRef.current) {
+      if (!isStaleRequest(requestId) && fileInputRef.current) {
         fileInputRef.current.value = '';
       }
     }
@@ -393,6 +405,35 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
   };
 
   const trackHasDetails = hasTrackDetails({ description, viewCount, likeCount, publishedDate, onRate });
+
+  const renderSearchForm = (replacing: boolean) => (
+    <>
+      {searchError && <Alert severity="error">{searchError}</Alert>}
+      <Box component="form" onSubmit={handleSearchSubmit} sx={{ mb: 2 }}>
+        <TextField
+          fullWidth
+          size="small"
+          placeholder={t('lyrics.search.placeholder')}
+          value={searchQuery}
+          onChange={(e) => { resetSearch(); setSearchQuery(e.target.value); }}
+          InputProps={{
+            startAdornment: (
+              <InputAdornment position="start">
+                <SearchIcon sx={{ color: 'text.secondary' }} />
+              </InputAdornment>
+            ),
+            endAdornment: (replacing || searchQuery) && (
+              <InputAdornment position="end">
+                <Button type="submit" size="small" disabled={suggestionsLoading}>
+                  {replacing && suggestionsLoading ? t('lyrics.actions.searching') : t('lyrics.actions.search')}
+                </Button>
+              </InputAdornment>
+            ),
+          }}
+        />
+      </Box>
+    </>
+  );
 
   // One hidden input + one set of feedback snackbars for all three lyrics states. They used to
   // be copy-pasted per branch, which is why offlineSaveError only ever surfaced on one of them.
@@ -491,7 +532,8 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
     );
   }
 
-  if (error) {
+  const retainedAfterFailure = error === t('lyrics.errors.fetchFailed') && lyrics?.audio_id === youtubeId && lyrics.has_lyrics;
+  if (error && !retainedAfterFailure) {
     return (
       <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
         {onClose && (
@@ -581,30 +623,7 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
           
           {renderUploadControls()}
 
-          {/* Search form */}
-          <Box component="form" onSubmit={handleSearchSubmit} sx={{ mb: 2 }}>
-            <TextField
-              fullWidth
-              size="small"
-              placeholder={t('lyrics.search.placeholder')}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              InputProps={{
-                startAdornment: (
-                  <InputAdornment position="start">
-                    <SearchIcon sx={{ color: 'text.secondary' }} />
-                  </InputAdornment>
-                ),
-                endAdornment: searchQuery && (
-                  <InputAdornment position="end">
-                    <Button type="submit" size="small" disabled={suggestionsLoading}>
-                      {t('lyrics.actions.search')}
-                    </Button>
-                  </InputAdornment>
-                ),
-              }}
-            />
-          </Box>
+          {renderSearchForm(false)}
 
           {/* Suggestions list */}
           {suggestions.length > 0 && (
@@ -757,31 +776,8 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
             </Button>
           </Box>
           
-          {/* Search form */}
-          <Box component="form" onSubmit={handleSearchSubmit} sx={{ mb: 2 }}>
-            <TextField
-              fullWidth
-              size="small"
-              placeholder={t('lyrics.search.placeholder')}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              InputProps={{
-                startAdornment: (
-                  <InputAdornment position="start">
-                    <SearchIcon sx={{ color: 'text.secondary' }} />
-                  </InputAdornment>
-                ),
-                endAdornment: (
-                  <InputAdornment position="end">
-                    <Button type="submit" size="small" disabled={suggestionsLoading}>
-                      {suggestionsLoading ? t('lyrics.actions.searching') : t('lyrics.actions.search')}
-                    </Button>
-                  </InputAdornment>
-                ),
-              }}
-            />
-          </Box>
-          
+          {renderSearchForm(true)}
+
           {/* Suggestions list */}
           {suggestionsLoading && (
             <Box sx={{ display: 'flex', justifyContent: 'center', py: 2 }}>
@@ -798,7 +794,7 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
             </Box>
           )}
           
-          {!suggestionsLoading && suggestions.length === 0 && (
+          {!searchError && !suggestionsLoading && suggestions.length === 0 && (
             <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center', py: 2 }}>
               {t('lyrics.search.noSuggestionsLoaded')}
             </Typography>
@@ -983,6 +979,7 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
         )}
       </CardContent>
 
+      {error && <Alert severity="error" sx={{ m: 2, mt: 0 }}>{error}</Alert>}
       {lyrics.last_error && (
         <Alert severity="warning" sx={{ m: 2, mt: 0 }}>
           {t('lyrics.lastFetchError', { error: lyrics.last_error })}
@@ -994,4 +991,6 @@ function LyricsPlayer({ youtubeId, currentTime, duration, onClose, onSeek, visua
 
 /* Memoized: Player re-renders on every timeupdate while music plays. The props below
    are stabilised at the call site, so this bails out on renders that do not concern it. */
-export default memo(LyricsPlayer);
+export default memo(function TrackLyrics(props: LyricsPlayerProps) {
+  return <LyricsPlayer key={props.youtubeId} {...props} />;
+});

@@ -2,6 +2,17 @@
  * Service Worker Registration and PWA Utilities
  */
 
+export interface CacheProgress {
+  current: number;
+  total: number;
+  percent: number;
+  currentItem: string;
+  itemCode?: 'metadata' | 'track';
+  trackNumber?: number;
+  trackTotal?: number;
+  status: string;
+}
+
 export interface BeforeInstallPromptEvent extends Event {
   readonly platforms: string[];
   readonly userChoice: Promise<{
@@ -12,6 +23,8 @@ export interface BeforeInstallPromptEvent extends Event {
 }
 
 const WORKER_REPLY_TIMEOUT_MS = 1500;
+// How long a waiting worker gets to take over after the user asks for the update.
+const WORKER_TAKEOVER_TIMEOUT_MS = 10_000;
 // A single large track can take minutes on a slow link; this bounds silence, not the whole fill.
 const PLAYLIST_FILL_SILENCE_TIMEOUT_MS = 5 * 60 * 1000;
 // Same ownership rules as the standalone public/service-worker.js. The page
@@ -25,11 +38,37 @@ const isSoundWaveCache = (name: string) => isShellCache(name) || isAccountCache(
 const conflictsWithLegacyClear = (name: string) =>
   /^soundwave-(?:api|audio|stream|images)-/.test(name) && !isAccountCache(name);
 
+// The browser's ready promise never rejects, even if installation fails.
+export function waitForActivation(registration: ServiceWorkerRegistration | null, signal: AbortSignal) {
+  return new Promise<ServiceWorker | null>(resolve => {
+    const installing = registration?.installing ?? registration?.waiting;
+    const timer = setTimeout(() => finish(null), 30_000);
+    function finish(worker: ServiceWorker | null) {
+      clearTimeout(timer);
+      installing?.removeEventListener('statechange', check);
+      signal.removeEventListener('abort', cancel);
+      resolve(worker);
+    }
+    function cancel() { finish(null); }
+    function check() {
+      if (signal.aborted) cancel();
+      else if (registration?.active) finish(registration.active);
+      else if (navigator.serviceWorker.controller) finish(navigator.serviceWorker.controller);
+      else if (installing?.state === 'redundant') cancel();
+    }
+    signal.addEventListener('abort', cancel);
+    installing?.addEventListener('statechange', check);
+    navigator.serviceWorker.ready.then(ready => finish(ready.active), cancel);
+    check();
+  });
+}
+
 class PWAManager {
   private deferredPrompt: BeforeInstallPromptEvent | null = null;
   private isInstalled = false;
   private isOnline = navigator.onLine;
   private listeners: Map<string, Set<Function>> = new Map();
+  private acquiring = new Map<string, AbortController>();
   private registration: ServiceWorkerRegistration | null = null;
 
   constructor() {
@@ -205,24 +244,27 @@ class PWAManager {
   }
 
   /**
-   * Update service worker
+   * The user asked for the new version. A new worker takes over on its own without reloading,
+   * so that playback is not cut; the page then still runs the old code. This finishes the job:
+   * a worker that is still waiting is told to take over first, and the page is reloaded once.
+   * Rejects, without reloading, if a waiting worker does not take over in time.
    */
-  async updateServiceWorker() {
-    if (!this.registration) {
-      console.warn('[PWA] No service worker registration');
-      return;
+  async updateServiceWorker(): Promise<void> {
+    const waitingWorker = this.registration?.waiting;
+    if (waitingWorker) {
+      await new Promise<void>((resolve, reject) => {
+        const giveUp = setTimeout(
+          () => reject(new Error('The new version did not take over')),
+          WORKER_TAKEOVER_TIMEOUT_MS,
+        );
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          clearTimeout(giveUp);
+          resolve();
+        }, { once: true });
+        waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+      });
     }
-
-    const newWorker = this.registration.waiting;
-    if (newWorker) {
-      console.log('[PWA] Telling waiting service worker to skip waiting...');
-      newWorker.postMessage({ type: 'SKIP_WAITING' });
-      // Page will reload automatically when controllerchange fires
-    } else {
-      console.warn('[PWA] No waiting service worker to activate');
-      // Force check for updates
-      await this.registration.update();
-    }
+    window.location.reload();
   }
 
   /**
@@ -350,48 +392,6 @@ class PWAManager {
   }
 
   /**
-   * Request notification permission
-   */
-  async requestNotificationPermission(): Promise<NotificationPermission> {
-    if (!('Notification' in window)) {
-      console.warn('Notifications not supported');
-      return 'denied';
-    }
-
-    if (Notification.permission === 'granted') {
-      return 'granted';
-    }
-
-    if (Notification.permission !== 'denied') {
-      const permission = await Notification.requestPermission();
-      return permission;
-    }
-
-    return Notification.permission;
-  }
-
-  /**
-   * Show local notification
-   */
-  async showNotification(title: string, options?: NotificationOptions): Promise<void> {
-    if (Notification.permission !== 'granted') {
-      return;
-    }
-
-    if (!this.registration) {
-      // Fallback to browser notification
-      new Notification(title, options);
-      return;
-    }
-
-    await this.registration.showNotification(title, {
-      icon: '/img/icons/icon-192x192.png',
-      badge: '/img/icon-72x72.png',
-      ...options,
-    });
-  }
-
-  /**
    * Check if can install
    */
   canInstall(): boolean {
@@ -446,15 +446,21 @@ class PWAManager {
   async cachePlaylist(
     playlistId: string, 
     audioUrls: string[],
-    onProgress?: (progress: { current: number; total: number; percent: number; currentItem: string; status: string }) => void
-  ): Promise<{ success: boolean; cached: number; failed: number; canceled: boolean }> {
+    onProgress?: (progress: CacheProgress) => void
+  ): Promise<{ success: boolean; cached: number; failed: number; canceled: boolean; notStarted?: boolean }> {
     if (!('serviceWorker' in navigator)) {
       console.log('[PWA] Service Worker not supported');
-      return { success: false, cached: 0, failed: 0, canceled: false };
+      return { success: false, cached: 0, failed: 0, canceled: false, notStarted: true };
     }
 
+    const acquisition = new AbortController();
+    this.acquiring.set(playlistId, acquisition);
     try {
-      const registration = await navigator.serviceWorker.ready;
+      const worker = await waitForActivation(this.registration, acquisition.signal);
+      this.acquiring.delete(playlistId);
+      if (!worker || acquisition.signal.aborted) {
+        return { success: false, cached: 0, failed: 0, canceled: acquisition.signal.aborted, notStarted: true };
+      }
       const messageChannel = new MessageChannel();
 
       return new Promise((resolve) => {
@@ -476,7 +482,12 @@ class PWAManager {
           if (data.type === 'progress') {
             restartSilenceTimer();
             if (onProgress) {
+              // An already installed worker may still send only the old English label.
+              const legacy = /^Track (\d+)\/(\d+)$/.exec(data.currentItem);
               onProgress({
+                itemCode: data.itemCode ?? (legacy ? 'track' : data.currentItem === 'Playlist metadata' ? 'metadata' : undefined),
+                trackNumber: data.trackNumber ?? (legacy ? Number(legacy[1]) : undefined),
+                trackTotal: data.trackTotal ?? (legacy ? Number(legacy[2]) : undefined),
                 current: data.current,
                 total: data.total,
                 percent: data.percent,
@@ -500,12 +511,13 @@ class PWAManager {
           }
         };
 
-        registration.active?.postMessage(
+        worker.postMessage(
           { type: 'CACHE_PLAYLIST', playlistId, audioUrls },
           [messageChannel.port2]
         );
       });
     } catch (error) {
+      this.acquiring.delete(playlistId);
       console.error('Error caching playlist:', error);
       return { success: false, cached: 0, failed: audioUrls.length, canceled: false };
     }
@@ -515,6 +527,11 @@ class PWAManager {
    * Stop a running fill. What already arrived stays, so saving again resumes from there.
    */
   async cancelPlaylistCache(playlistId: string): Promise<boolean> {
+    const waiting = this.acquiring.get(playlistId);
+    if (waiting) {
+      waiting.abort();
+      return true;
+    }
     return this.askWorker({ type: 'CANCEL_PLAYLIST_CACHE', playlistId });
   }
 
@@ -558,10 +575,19 @@ export const cachePlaylist = (playlistId: string, audioUrls: string[]) =>
   pwaManager.cachePlaylist(playlistId, audioUrls);
 export const removePlaylistCache = (playlistId: string, audioUrls: string[]) =>
   pwaManager.removePlaylistCache(playlistId, audioUrls);
-export const requestNotificationPermission = () => pwaManager.requestNotificationPermission();
-export const showNotification = (title: string, options?: NotificationOptions) =>
-  pwaManager.showNotification(title, options);
 export const canInstall = () => pwaManager.canInstall();
+
+/** How far offline use can be relied on in this browser, from what registering the worker returned. */
+export type OfflineSupport = 'unsupported' | 'unavailable' | 'installing' | 'ready';
+
+export function offlineSupport(registration: ServiceWorkerRegistration | null): OfflineSupport {
+  // `caches` can be missing or taken away (private windows, storage disabled) where workers exist.
+  const browserCanWorkOffline =
+    'serviceWorker' in navigator && window.isSecureContext && typeof caches !== 'undefined' && Boolean(caches);
+  if (!browserCanWorkOffline) return 'unsupported';
+  if (!registration) return 'unavailable';
+  return registration.active ? 'ready' : 'installing';
+}
 export const isInstalled = () => pwaManager.getIsInstalled();
 export const isOnline = () => pwaManager.getIsOnline();
 export const getCacheSize = () => pwaManager.getCacheSize();

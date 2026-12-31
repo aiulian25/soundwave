@@ -7,11 +7,38 @@ import { releaseWakeLock, requestWakeLock } from '../utils/wakeLock';
 // EQ frequencies (10-band)
 const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
+const DEFAULT_TARGET_LUFS = -14;
+// How far normalization may move a track, in decibels either way.
+const MAX_NORMALIZATION_DB = 12;
+const UNITY_GAIN = 1;
+const GAIN_SMOOTHING_SECONDS = 0.05;
+
+type Loudness = number | null | undefined;
+
+/**
+ * The measured loudness of the track that is playing. The player fetches a track's details
+ * after it starts, and keeps the previous track's for a moment after the next one begins.
+ */
+export function currentTrackLoudness(audio: Audio, details: Partial<Audio> | null): Loudness {
+  const detailsAreForThisTrack = details?.youtube_id !== undefined && details.youtube_id === audio.youtube_id;
+  return (detailsAreForThisTrack ? details.loudness_lufs : undefined) ?? audio.loudness_lufs;
+}
+
+/** The make-up gain toward the target, as a multiplier. Unity when off or when the track was never measured. */
+function normalizationGain(setting: { enabled?: boolean; targetLufs?: number } | null, loudnessLufs: Loudness): number {
+  if (!setting?.enabled || typeof loudnessLufs !== 'number') return UNITY_GAIN;
+  const target = typeof setting.targetLufs === 'number' ? setting.targetLufs : DEFAULT_TARGET_LUFS;
+  const decibels = Math.max(-MAX_NORMALIZATION_DB, Math.min(MAX_NORMALIZATION_DB, target - loudnessLufs));
+  return Math.pow(10, decibels / 20);
+}
+
 interface AudioGraphInputs {
   audioRef: RefObject<HTMLAudioElement>;
   /** The element whose glow follows the music. */
   playerContainerRef: RefObject<HTMLDivElement>;
   audio: Audio;
+  /** Measured loudness of the playing track, from whichever copy of it has one. */
+  loudnessLufs: Loudness;
   streamUrl: string;
   loadingStream: boolean;
   isPlaying: boolean;
@@ -22,7 +49,9 @@ interface AudioGraphInputs {
  * normalization, built only when one of them is wanted, and the screen wake lock that a live
  * graph needs. Returns what the visualizer reads each frame.
  */
-export function usePlayerAudioGraph({ audioRef, playerContainerRef, audio, streamUrl, loadingStream, isPlaying }: AudioGraphInputs) {
+export function usePlayerAudioGraph({
+  audioRef, playerContainerRef, audio, loudnessLufs, streamUrl, loadingStream, isPlaying,
+}: AudioGraphInputs) {
   const { settings, getExtraSetting } = useSettings();
   const { enabled: eqEnabled, gains: eqGains } = useEqualizer();
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -86,18 +115,23 @@ export function usePlayerAudioGraph({ audioRef, playerContainerRef, audio, strea
     };
   }, [isPlaying, loadingStream, graphReady, keepScreenOn]);
 
-  // Only the visualizer and the equalizer need the Web Audio graph. Routing audio through
+  // Only the visualizer, the equalizer and a normalization gain need the Web Audio graph. Routing audio through
   // createMediaElementSource takes it off the platform's native media path — which costs
   // continuous DSP (ten biquads, an analyser) and makes the browser suspend playback when the
-  // page is hidden. With both features off we never build it, and the <audio> element keeps
-  // using the OS pipeline.
+  // page is hidden. With all three off we never build it, and the <audio> element keeps
+  // using the OS pipeline. Normalization counts only when it would change this track: it is on,
+  // the track was measured, and the result is not unity.
   //
   // Built lazily rather than torn down on toggle: createMediaElementSource can only be called
   // once per element and a connected element can never return to native output, so "off" after
   // "on" would require remounting <audio> — an audible gap mid-track, and a rebuild hazard.
   // Enabling either feature builds the graph at that moment; disabling it leaves the graph in
   // place until the player is closed, and the next session starts native again.
-  const wantsAudioGraph = settings.visualizer_enabled || eqEnabled;
+  const makeUpGain = normalizationGain(
+    getExtraSetting('normalization', { enabled: false, targetLufs: DEFAULT_TARGET_LUFS }),
+    loudnessLufs,
+  );
+  const wantsAudioGraph = settings.visualizer_enabled || eqEnabled || makeUpGain !== UNITY_GAIN;
 
   // Initialize Web Audio API for visualizer and EQ - optimized for performance
   useEffect(() => {
@@ -207,27 +241,20 @@ export function usePlayerAudioGraph({ audioRef, playerContainerRef, audio, strea
     }
   }, [settings.visualizer_enabled, playerContainerRef]);
 
-  // Loudness normalization make-up gain (F9). Recomputes when the track, its measured
-  // loudness, the normalization setting, or graph readiness changes. Off (or unmeasured)
-  // => unity gain (bit-identical to no normalization).
+  // Loudness normalization make-up gain (F9). Applied again when the track, the gain it calls
+  // for, or graph readiness changes. Off (or unmeasured) => unity gain (bit-identical to no
+  // normalization), also on a graph an earlier track or another effect built.
   useEffect(() => {
     const g = normGainRef.current;
     const ctx = audioContextRef.current;
     if (!g) return;
-    const norm = getExtraSetting('normalization', { enabled: false, targetLufs: -14 }) || {};
-    let linear = 1;
-    if (norm.enabled && typeof audio.loudness_lufs === 'number') {
-      const target = typeof norm.targetLufs === 'number' ? norm.targetLufs : -14;
-      const dB = Math.max(-12, Math.min(12, target - audio.loudness_lufs));
-      linear = Math.pow(10, dB / 20);
-    }
     try {
-      if (ctx) g.gain.setTargetAtTime(linear, ctx.currentTime, 0.05);  // smooth, click-free
-      else g.gain.value = linear;
+      if (ctx) g.gain.setTargetAtTime(makeUpGain, ctx.currentTime, GAIN_SMOOTHING_SECONDS);  // smooth, click-free
+      else g.gain.value = makeUpGain;
     } catch {
-      g.gain.value = linear;
+      g.gain.value = makeUpGain;
     }
-  }, [audio.id, audio.loudness_lufs, settings.extra_settings, graphReady, getExtraSetting]);
+  }, [audio.id, audio.local_file_id, makeUpGain, graphReady]);
 
   // Tear down the Web Audio graph on unmount — the effect above intentionally never
   // closes it (the graph persists across track changes). Without this, every Player
@@ -254,7 +281,8 @@ export function usePlayerAudioGraph({ audioRef, playerContainerRef, audio, strea
     };
   }, []);
 
-  // Apply EQ gains when they change - optimized to set all gains at once
+  // Apply EQ gains when they change, and when the filters first exist: they are built at zero a
+  // moment after playback starts, by which time a restored preset has already stopped changing.
   useEffect(() => {
     if (eqFiltersRef.current.length > 0) {
       // Batch update all filter gains - more efficient than individual updates
@@ -266,7 +294,7 @@ export function usePlayerAudioGraph({ audioRef, playerContainerRef, audio, strea
         }
       });
     }
-  }, [eqGains, eqEnabled]);
+  }, [eqGains, eqEnabled, graphReady]);
 
   return { getBars, handleVizIntensity };
 }

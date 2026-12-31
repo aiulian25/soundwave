@@ -343,3 +343,62 @@ test('keeping mine after a conflict saves against the latest revision', async ({
   });
   await context.close();
 });
+
+for (const action of ['reset', 'latest', 'failed write', 'unobserved']) {
+  test(`draft ownership survives ${action} in the original tab`, async ({ browser }) => {
+    const { page, context, stubs } = await openEditor(browser);
+    try {
+      const nudge = (tab: Page) => tab.getByRole('button', { name: '1 s later', exact: true }).click();
+      if (action !== 'unobserved') {
+        await nudge(page);
+        await expect.poll(() => storedDraftStart(page)).toBe(11_000);
+      }
+      if (action === 'latest') {
+        stubs.current = lyricsRecord('[00:15.000]First line\n[00:25.000]Second line\n[00:35.000]Third line', 'later');
+        await page.getByRole('button', { name: 'Save timing' }).click();
+        await expect(page.getByTestId('lyrics-timing-conflict')).toBeVisible();
+      }
+      const other = await context.newPage();
+      await other.goto('/library');
+      await showEditor(other);
+      if (action !== 'unobserved') await expect(other.getByText('Your unsaved draft was restored')).toBeVisible();
+      await nudge(other);
+      const expected = action === 'unobserved' ? 11_000 : 12_000;
+      await expect.poll(() => storedDraftStart(other)).toBe(expected);
+      const stored = await storedRecord(other, 'lyricsTimingDrafts');
+      if (action === 'failed write') {
+        await abortDraftWrites(page);
+        await nudge(page);
+        await expect(page.getByText('Could not save this draft on this device')).toBeVisible();
+      }
+      await page.getByRole('button', { name: action === 'latest' ? 'Use the latest' : 'Discard changes' }).click();
+      await expect.poll(async () => (await shownTimes(page))[0]).toBe(action === 'latest' ? '0:15.000' : '0:10.000');
+      expect(await storedRecord(page, 'lyricsTimingDrafts')).toEqual(stored);
+      await other.reload();
+      await showEditor(other);
+      await expect(other.getByText('Your unsaved draft was restored')).toBeVisible();
+      expect((await shownTimes(other))[0]).toBe(expected === 12000 ? '0:12.000' : '0:11.000');
+    } finally {
+      await context.close();
+    }
+  });
+}
+
+test('discard removes this tab’s restored draft even after a failed edit', async ({ browser }) => {
+  const { page, context } = await openEditor(browser);
+  try {
+    const nudge = page.getByRole('button', { name: '1 s later', exact: true });
+    await nudge.click();
+    await expect.poll(() => storedDraftStart(page)).toBe(11_000);
+    await page.reload();
+    await showEditor(page);
+    await expect(page.getByText('Your unsaved draft was restored')).toBeVisible();
+    await abortDraftWrites(page);
+    await nudge.click();
+    await expect(page.getByText('Could not save this draft on this device')).toBeVisible();
+    await page.getByRole('button', { name: 'Discard changes' }).click();
+    await expect.poll(() => storedDraftStart(page)).toBeUndefined();
+  } finally {
+    await context.close();
+  }
+});

@@ -2,8 +2,6 @@
  * Track Actions Menu Component
  * 
  * Reusable menu with actions for audio tracks:
- * - Play Next
- * - Add to Queue
  * - Add to playlist
  * - Start Radio
  * - Toggle favorite
@@ -13,7 +11,8 @@
  * - Remove from this playlist, Delete from library (where the page allows it)
  */
 
-import { useState } from 'react';
+import ReadFailure from './ReadFailure';
+import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   IconButton,
@@ -43,7 +42,6 @@ import FavoriteIcon from '@mui/icons-material/Favorite';
 import FavoriteBorderIcon from '@mui/icons-material/FavoriteBorder';
 import PlaylistAddIcon from '@mui/icons-material/PlaylistAdd';
 import PlaylistPlayIcon from '@mui/icons-material/PlaylistPlay';
-import QueueMusicIcon from '@mui/icons-material/QueueMusic';
 import DownloadIcon from '@mui/icons-material/Download';
 import YouTubeIcon from '@mui/icons-material/YouTube';
 import FolderIcon from '@mui/icons-material/Folder';
@@ -54,6 +52,8 @@ import AddToPlaylistDialog from './AddToPlaylistDialog';
 import ConfirmDialog from './ConfirmDialog';
 import DownloadDialog from './DownloadDialog';
 import TrackRating from './TrackRating';
+import { reportTrackEdit, saveFavorite } from '../hooks/useFavoriteEdits';
+import { useLatestTrackEdit } from '../hooks/useLatestTrackEdit';
 import { HIGHEST_RATING, UNRATED, useTrackRating } from '../hooks/useTrackRating';
 import { audioAPI, playlistAPI } from '../api/client';
 import { useTranslation } from 'react-i18next';
@@ -72,10 +72,7 @@ interface ContainingPlaylist {
 interface TrackActionsMenuProps {
   track: Audio;
   onTrackUpdate?: (updatedTrack: Audio) => void;
-  onPlayNext?: () => void;
-  onAddToQueue?: () => void;
   size?: 'small' | 'medium';
-  showQueueActions?: boolean;
   /** Offers "Delete from library"; called once the server has deleted the track. */
   onTrackDeleted?: (deletedTrack: Audio) => void;
   /** With `onRemovedFromPlaylist`, offers "Remove from this playlist" for a playlist the user edits. */
@@ -86,10 +83,7 @@ interface TrackActionsMenuProps {
 export default function TrackActionsMenu({
   track,
   onTrackUpdate,
-  onPlayNext,
-  onAddToQueue,
   size = 'small',
-  showQueueActions = true,
   onTrackDeleted,
   editablePlaylistId,
   onRemovedFromPlaylist,
@@ -100,10 +94,16 @@ export default function TrackActionsMenu({
   const [radioMenuAnchor, setRadioMenuAnchor] = useState<HTMLElement | null>(null);
   const [showPlaylistDialog, setShowPlaylistDialog] = useState(false);
   const [showFindInPlaylistsDialog, setShowFindInPlaylistsDialog] = useState(false);
-  const [containingPlaylists, setContainingPlaylists] = useState<ContainingPlaylist[]>([]);
+  const lookup = useRef(0);
+  const [membership, setMembership] = useState<{ id: string; rows: ContainingPlaylist[] }>();
+  const containingPlaylists = membership?.id === track.youtube_id ? membership?.rows ?? [] : [];
+  const [lookupFailed, setLookupFailed] = useState(false);
   const [loadingPlaylists, setLoadingPlaylists] = useState(false);
-  const [isFavorite, setIsFavorite] = useState(track.is_favorite);
-  const { rating, rate } = useTrackRating(track.youtube_id, track.rating, (stars) => onTrackUpdate?.({ ...track, rating: stars }));
+  const isFavorite = track.is_favorite;
+  const beginFavoriteEdit = useLatestTrackEdit();
+  const { rating, rate } = useTrackRating(track.youtube_id, track.rating, stars => {
+    if (track.youtube_id) reportTrackEdit(track.id, track.youtube_id, { rating: stars });
+  });
   const [splitting, setSplitting] = useState(false);
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -123,10 +123,10 @@ export default function TrackActionsMenu({
     setSplitting(true);
     try {
       const resp = await audioAPI.splitTrack(track.youtube_id);
-      // The parsed parts are persisted and (for description-sourced splits) written to
-      // the track's chapters, so they render as navigable parts in the player.
-      if (resp.data?.audio && onTrackUpdate) {
-        onTrackUpdate(resp.data.audio as Audio);
+      const updated: Audio | undefined = resp.data?.audio;
+      if (updated) {
+        window.dispatchEvent(new CustomEvent('soundwave:track-split', { detail: updated }));
+        onTrackUpdate?.(updated);
       }
       setSnackbar({
         open: true,
@@ -166,22 +166,6 @@ export default function TrackActionsMenu({
     setRadioMenuAnchor(null);
   };
   
-  const handlePlayNext = (event: React.MouseEvent) => {
-    event.stopPropagation();
-    if (onPlayNext) {
-      onPlayNext();
-    }
-    handleCloseMenu();
-  };
-  
-  const handleAddToQueue = (event: React.MouseEvent) => {
-    event.stopPropagation();
-    if (onAddToQueue) {
-      onAddToQueue();
-    }
-    handleCloseMenu();
-  };
-  
   // The stars answer to arrow keys by themselves once one is focused; this covers the menu row.
   const handleRatingRowKey = (event: React.KeyboardEvent) => {
     if (event.target !== event.currentTarget) return;
@@ -193,15 +177,10 @@ export default function TrackActionsMenu({
     event.stopPropagation();
     if (!track.youtube_id) return;
     
+    const finish = beginFavoriteEdit(track.youtube_id);
     try {
-      const response = await audioAPI.toggleFavorite(track.youtube_id);
-      const newIsFavorite = response.data.is_favorite;
-      setIsFavorite(newIsFavorite);
-      
-      // Notify parent of the update
-      if (onTrackUpdate) {
-        onTrackUpdate({ ...track, is_favorite: newIsFavorite });
-      }
+      const saved = await saveFavorite(track.youtube_id);
+      if (finish()) reportTrackEdit(track.id, track.youtube_id, { is_favorite: saved });
     } catch (error) {
       console.error('Failed to toggle favorite:', error);
     }
@@ -233,17 +212,27 @@ export default function TrackActionsMenu({
     if (!track.youtube_id) return;
     
     setShowFindInPlaylistsDialog(true);
-    setLoadingPlaylists(true);
     handleCloseMenu();
+    await loadMembership();
+  };
+
+  const loadMembership = async () => {
+    const id = track.youtube_id;
+    if (!id) return;
+    const request = ++lookup.current;
+    setLoadingPlaylists(true);
     
     try {
-      const response = await playlistAPI.findContaining(track.youtube_id);
-      setContainingPlaylists(response.data.data || []);
+      const response = await playlistAPI.findContaining(id);
+      if (request !== lookup.current) return;
+      if (!Array.isArray(response.data?.data)) throw new Error('Invalid playlist response');
+      setMembership({ id, rows: response.data.data });
+      setLookupFailed(false);
     } catch (error) {
       console.error('Failed to find playlists:', error);
-      setContainingPlaylists([]);
+      if (request === lookup.current) setLookupFailed(true);
     } finally {
-      setLoadingPlaylists(false);
+      if (request === lookup.current) setLoadingPlaylists(false);
     }
   };
 
@@ -311,28 +300,6 @@ export default function TrackActionsMenu({
         onClose={handleCloseMenu}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Play Next */}
-        {showQueueActions && onPlayNext && (
-          <MenuItem onClick={handlePlayNext}>
-            <ListItemIcon>
-              <PlaylistPlayIcon fontSize="small" sx={{ color: 'primary.main' }} />
-            </ListItemIcon>
-            <ListItemText>{t('trackActionsMenu.actions.playNext')}</ListItemText>
-          </MenuItem>
-        )}
-        
-        {/* Add to Queue */}
-        {showQueueActions && onAddToQueue && (
-          <MenuItem onClick={handleAddToQueue}>
-            <ListItemIcon>
-              <QueueMusicIcon fontSize="small" />
-            </ListItemIcon>
-            <ListItemText>{t('trackActionsMenu.actions.addToQueue')}</ListItemText>
-          </MenuItem>
-        )}
-        
-        {showQueueActions && (onPlayNext || onAddToQueue) && <Divider sx={{ my: 0.5 }} />}
-        
         {/* Start Radio */}
         <MenuItem onClick={handleOpenRadioMenu}>
           <ListItemIcon>
@@ -484,11 +451,13 @@ export default function TrackActionsMenu({
           {t('trackActionsMenu.findInPlaylists.title')}
         </DialogTitle>
         <DialogContent>
+          {!loadingPlaylists && lookupFailed &&
+            <ReadFailure retry={loadMembership} stale={containingPlaylists.length > 0} />}
           {loadingPlaylists ? (
             <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}>
               <CircularProgress />
             </Box>
-          ) : containingPlaylists.length === 0 ? (
+          ) : containingPlaylists.length === 0 ? !lookupFailed && (
             <Typography color="text.secondary" sx={{ py: 2, textAlign: 'center' }}>
               {t('trackActionsMenu.findInPlaylists.empty')}
             </Typography>

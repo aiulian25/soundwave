@@ -78,11 +78,17 @@ export default function TopBar({ onLogout, onMenuClick }: TopBarProps) {
 
         <Box sx={{ flexGrow: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: { xs: 1.5, md: 2.5 } }}>
           <Box sx={{ position: 'relative' }}>
-            <Avatar 
+            <Avatar
+              component="button"
+              type="button"
+              aria-label={t('avatarDialog.title')}
+              aria-haspopup="dialog"
               src={avatarUrl || undefined}
               onClick={() => setAvatarDialogOpen(true)}
               sx={{ 
-                width: { xs: 40, md: 64 }, 
+                p: 0,
+                '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: 2 },
+                width: { xs: 40, md: 64 },
                 height: { xs: 40, md: 64 },
                 border: '2px solid',
                 borderColor: 'rgba(255, 255, 255, 0.1)',
@@ -99,6 +105,7 @@ export default function TopBar({ onLogout, onMenuClick }: TopBarProps) {
             <Box
               sx={{
                 position: 'absolute',
+                pointerEvents: 'none',
                 bottom: 0,
                 right: 0,
                 width: { xs: 12, md: 20 },

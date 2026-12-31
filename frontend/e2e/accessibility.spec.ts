@@ -33,7 +33,7 @@ const TRACKS = [track(1, 'First song'), track(2, 'Second song'), track(3, 'Third
 
 async function openLibrary(
   browser: Browser,
-  options: { language?: string; reducedMotion?: 'reduce'; viewport?: { width: number; height: number } } = {},
+  options: { visualizer?: string; glow?: boolean; language?: string; reducedMotion?: 'reduce'; viewport?: { width: number; height: number } } = {},
 ) {
   const context = await browser.newContext({
     serviceWorkers: 'block',
@@ -63,7 +63,7 @@ async function openLibrary(
       headers: { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${wav.length - 1}/${wav.length}` },
     });
   });
-  let config: Record<string, unknown> = { extra_settings: {}, playback_sync_enabled: false, visualizer_enabled: true };
+  let config: Record<string, unknown> = { extra_settings: {}, playback_sync_enabled: false, visualizer_enabled: true, visualizer_theme: options.visualizer, visualizer_glow: options.glow };
   await page.route((url) => url.pathname.startsWith('/api/'), async (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
@@ -266,6 +266,43 @@ test('nothing draws while the player is hidden, and the music carries on', async
   await context.close();
 });
 
+for (const visualizer of [undefined, 'rounded-bars']) {
+  test(`visualizer starts at Radial Metallic and cycles into the rainbow palette from ${visualizer ?? 'defaults'}`, async ({ browser }) => {
+    const { context, page } = await openLibrary(browser, { visualizer });
+    await startFirstTrack(page);
+    await page.locator('[title*="Radial Metallic"]').click();
+    await expect(page.locator('[title*="Bars Classic"]')).toBeVisible();
+    await expect.poll(() => page.evaluate(() => {
+      const canvas = [...document.querySelectorAll('canvas')].find(c => c.height >= 100);
+      return canvas?.getContext('2d')?.fillStyle;
+    })).toBe('#9400d3');
+    await context.close();
+  });
+}
+
+for (const glow of [true, false]) {
+  test(`oscilloscope respects glow ${glow} across a live resize`, async ({ browser }) => {
+    const { context, page } = await openLibrary(browser, { visualizer: 'oscilloscope', glow });
+    await page.evaluate(() => {
+      const original = CanvasRenderingContext2D.prototype.stroke;
+      CanvasRenderingContext2D.prototype.stroke = function(this: CanvasRenderingContext2D, path?: Path2D) {
+        if (this.canvas.height >= 100) {
+          this.canvas.dataset.blur = String(this.shadowBlur);
+        }
+        Reflect.apply(original, this, path ? [path] : []);
+      };
+    });
+    await startFirstTrack(page);
+    const canvas = page.locator('canvas[data-blur]');
+    await expect(canvas).toHaveAttribute('data-blur', glow ? '8' : '0');
+    await page.setViewportSize({ width: 760, height: 900 });
+    await expect(canvas).toHaveAttribute('data-blur', '0');
+    await page.setViewportSize({ width: 1200, height: 900 });
+    await expect(canvas).toHaveAttribute('data-blur', glow ? '8' : '0');
+    await context.close();
+  });
+}
+
 test('nothing draws when less motion is asked for, and the music plays', async ({ browser }) => {
   const { context, page } = await openLibrary(browser, { reducedMotion: 'reduce' });
   await startFirstTrack(page);
@@ -297,3 +334,114 @@ test('every visible button on the library page has a name, and primary buttons h
   await context.close();
 });
 
+
+test('mute, zero, track changes and fade keep native volume aligned', async ({ browser }) => {
+  const { context, page } = await openLibrary(browser);
+  await startFirstTrack(page);
+  const audio = page.locator('audio');
+  const slider = page.getByRole('slider', { name: 'Volume' });
+  const button = (name: string) => page.getByRole('button', { name, exact: true }).first();
+  const check = async (muted: boolean, level: number) => {
+    await expect(button(muted ? 'Unmute' : 'Mute')).toHaveAttribute('aria-pressed', String(muted));
+    await expect(slider).toHaveValue(String(muted ? 0 : level));
+    await expect(audio).toHaveJSProperty('muted', muted);
+    await expect(audio).toHaveJSProperty('volume', level / 100);
+  };
+  await button('Mute').click();
+  await check(true, 80);
+  await slider.press('ArrowRight');
+  await check(false, 1);
+  await slider.press('End');
+  await slider.press('ArrowLeft');
+  await check(false, 99);
+  await slider.press('Home');
+  await check(true, 0);
+  await button('Unmute').click();
+  await check(false, 99);
+  await button('Mute').click();
+  await page.getByTestId('player-next').click();
+  await expect(audio).toHaveAttribute('src', '/media/2.wav');
+  await check(true, 99);
+  await button('Unmute').click();
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
+  await button('Sleep timer').click();
+  await button('Start Sleep Timer').click();
+  await button('Sleep timer active').click();
+  await page.clock.setFixedTime(now + 1770000);
+  await expect(page.getByText(/Fading/i).first()).toBeVisible({ timeout: 3000 });
+  await page.clock.setFixedTime(now + 1785000);
+  await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.volume)).toBeCloseTo(0.99 * 0.75);
+  await expect(page.locator('input[type=range][aria-label=Volume]')).toHaveValue('99');
+  await button('Cancel Timer').click();
+  await check(false, 99);
+  await context.close();
+});
+
+for (const [language, title, preset, failure] of [
+  ['en', 'Choose Your Avatar', 'Preset avatar', 'Failed to set preset avatar'],
+  ['ro', 'Alege avatarul', 'Avatar presetat', 'Setarea avatarului presetat a eșuat'],
+]) {
+  test(`avatar keyboard selection and failed save in ${language}`, async ({ browser }) => {
+    const { context, page } = await openLibrary(browser, { language, viewport: MOBILE });
+    const submitted: number[] = [];
+    await page.route('**/api/user/avatar/preset/', route => {
+      submitted.push(route.request().postDataJSON().preset);
+      return route.fulfill({ status: submitted.length === 1 ? 200 : 400, json: {} });
+    });
+    const tabTo = async (name: string) => {
+      const button = page.getByRole('button', { name, exact: true });
+      await expect(button).toBeVisible();
+      for (let i = 0; i < MAX_TAB_PRESSES && !await button.evaluate(el => el === document.activeElement); i++) {
+        await page.keyboard.press('Tab');
+      }
+      await expect(button).toBeFocused();
+      return button;
+    };
+    const trigger = await tabTo(title);
+    await page.keyboard.press('Enter');
+    const first = await tabTo(`${preset} 1`);
+    await page.keyboard.press('Space');
+    await expect(first).toHaveAttribute('aria-pressed', 'true');
+    const second = await tabTo(`${preset} 2`);
+    await page.keyboard.press('Enter');
+    await expect(page.getByText(failure)).toBeVisible();
+    await expect(first).toHaveAttribute('aria-pressed', 'true');
+    await expect(second).toHaveAttribute('aria-pressed', 'false');
+    expect(submitted).toEqual([1, 2]);
+    await page.keyboard.press('Escape');
+    await expect(trigger).toBeFocused();
+    await context.close();
+  });
+}
+
+test('avatar highlight survives a refused upload and clears after deletion and reopen', async ({ browser }) => {
+  const { context, page } = await openLibrary(browser, { language: 'en', viewport: MOBILE });
+  await page.route('**/api/user/avatar/preset/', route => route.fulfill({ json: {} }));
+  await page.route('**/api/user/avatar/upload/', route => route.request().method() === 'DELETE'
+    ? route.fulfill({ status: 204 })
+    : route.fulfill({ status: 400, json: { code: 'invalid_image' } }));
+  const trigger = page.getByRole('button', { name: 'Choose Your Avatar' });
+  const selected = page.getByRole('button', { name: 'Preset avatar 3' });
+  const reopen = async () => {
+    await page.keyboard.press('Escape');
+    await trigger.click();
+    await expect(selected).toBeVisible();
+  };
+  await trigger.click();
+  await selected.click();
+  await expect(selected).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('dialog').locator('input[type=file]').setInputFiles({
+    name: 'invalid.png', mimeType: 'image/png', buffer: Buffer.from('invalid'),
+  });
+  await expect(page.getByText(/isn't a valid image/)).toBeVisible();
+  await expect(selected).toHaveAttribute('aria-pressed', 'true');
+  await reopen();
+  await expect(selected).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Remove Avatar' }).click();
+  await expect(page.getByText('Avatar removed successfully!')).toBeVisible();
+  await expect(selected).toHaveAttribute('aria-pressed', 'false');
+  await reopen();
+  await expect(page.getByRole('button', { name: /Preset avatar/, pressed: true })).toHaveCount(0);
+  await context.close();
+});

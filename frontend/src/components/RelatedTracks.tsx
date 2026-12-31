@@ -46,9 +46,9 @@ interface RecommendationResponse {
   based_on: string;
   algorithm_weights: {
     same_channel: number;
-    frequent_channels: number;
-    favorite_channels: number;
-    popular_recent: number;
+    similar_content: number;
+    similar_duration: number;
+    contextual_favorites: number;
   };
 }
 
@@ -72,7 +72,7 @@ export default function RelatedTracks({
   const [error, setError] = useState('');
   const [showRecommendations, setShowRecommendations] = useState(true);
   const [showSimilar, setShowSimilar] = useState(false);
-  const [algorithmInfo, setAlgorithmInfo] = useState<any>(null);
+  const [algorithmInfo, setAlgorithmInfo] = useState<RecommendationResponse['algorithm_weights'] | null>(null);
 
   useEffect(() => {
     loadRelatedTracks();

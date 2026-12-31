@@ -45,16 +45,24 @@ interface State {
 export default class LazyRouteBoundary extends Component<Props, State> {
   state: State = { failed: false };
 
-  static getDerivedStateFromError(error: unknown): State {
+  static getDerivedStateFromError(): State {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: unknown) {
     const msg = error instanceof Error ? error.message : String(error);
     const isChunkError =
       /ChunkLoadError|Loading chunk|dynamically imported module|Importing a module|Failed to fetch/i.test(msg);
-    if (isChunkError && !sessionStorage.getItem('sw_chunk_reloaded')) {
-      // Likely a stale chunk after a deploy — reload once to get the fresh manifest.
+    if (!isChunkError || !navigator.onLine) return;
+    // Without a durable marker we cannot bound reloads across documents.
+    try {
+      if (sessionStorage.getItem('sw_chunk_reloaded')) return;
       sessionStorage.setItem('sw_chunk_reloaded', '1');
-      window.location.reload();
+      if (sessionStorage.getItem('sw_chunk_reloaded') !== '1') return;
+    } catch {
+      return;
     }
-    return { failed: true };
+    window.location.reload();
   }
 
   render() {

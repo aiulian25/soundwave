@@ -13,93 +13,71 @@
 
 class WakeLockManager {
   private wakeLock: WakeLockSentinel | null = null;
-  private isSupported: boolean;
-  private isActive: boolean = false;
-  private retryAttempts: number = 0;
-  private maxRetries: number = 3;
+  private readonly isSupported = typeof navigator !== 'undefined' && !!navigator.wakeLock?.request;
+  private wanted = false;
+  private revision = 0;
+  private pending?: { revision: number; result: Promise<boolean> };
 
   constructor() {
-    this.isSupported = 'wakeLock' in navigator;
-    
-    // Re-acquire wake lock when page becomes visible again
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.handleVisibilityChange);
     }
   }
 
-  /**
-   * Request a wake lock to keep the screen awake
-   * Should be called when audio playback starts
-   */
   async request(): Promise<boolean> {
-    if (!this.isSupported) {
-      console.debug('[WakeLock] Wake Lock API not supported on this device');
-      return false;
+    if (!this.isSupported) return false;
+    this.wanted = true;
+    if (this.isWakeLockActive()) return true;
+    const revision = this.revision;
+    if (this.pending) {
+      if (this.pending.revision === revision) return this.pending.result;
+      // A pause cancelled the previous acquisition. Wait for its disposal.
+      await this.pending.result;
+      return revision === this.revision && this.request();
     }
+    const result = this.acquire(revision).finally(() => { this.pending = undefined; });
+    this.pending = { revision, result };
+    return result;
+  }
 
-    // Already have an active wake lock
-    if (this.wakeLock !== null && !this.wakeLock.released) {
-      console.debug('[WakeLock] Wake lock already active');
-      return true;
-    }
-
+  private async acquire(revision: number): Promise<boolean> {
     try {
-      this.wakeLock = await navigator.wakeLock.request('screen');
-      this.isActive = true;
-      this.retryAttempts = 0;
-      
-      console.log('[WakeLock] ✓ Wake lock acquired - screen will stay awake during playback');
-      
-      // Listen for release (can happen when tab loses visibility)
-      this.wakeLock.addEventListener('release', () => {
-        console.log('[WakeLock] Wake lock was released');
-        this.isActive = false;
-      });
-      
+      const lock = await navigator.wakeLock.request('screen');
+      if (revision !== this.revision || lock.released) {
+        if (!lock.released) await lock.release();
+        return false;
+      }
+      this.wakeLock = lock;
+      lock.addEventListener('release', () => {
+        if (this.wakeLock === lock) this.wakeLock = null;
+      }, { once: true });
       return true;
-    } catch (error: any) {
-      // Common reasons for failure:
-      // - Low battery mode on iOS
-      // - Document not visible
-      // - Permission denied
-      console.warn('[WakeLock] Failed to acquire wake lock:', error.message || error);
-      this.isActive = false;
+    } catch {
+      // Browsers may refuse a lock for power or visibility reasons.
       return false;
     }
   }
 
-  /**
-   * Release the wake lock
-   * Should be called when audio playback stops/pauses
-   */
   async release(): Promise<void> {
-    if (this.wakeLock !== null && !this.wakeLock.released) {
+    this.wanted = false;
+    this.revision++;
+    const lock = this.wakeLock;
+    this.wakeLock = null;
+    if (lock && !lock.released) {
       try {
-        await this.wakeLock.release();
-        console.log('[WakeLock] Wake lock released');
+        await lock.release();
       } catch (error) {
         console.warn('[WakeLock] Error releasing wake lock:', error);
       }
     }
-    this.wakeLock = null;
-    this.isActive = false;
   }
 
-  /**
-   * Handle visibility change - re-acquire wake lock when page becomes visible
-   */
-  private handleVisibilityChange = async () => {
-    if (document.visibilityState === 'visible' && this.isActive && this.wakeLock?.released) {
-      console.log('[WakeLock] Page became visible, re-acquiring wake lock...');
-      await this.request();
-    }
+  private handleVisibilityChange = () => {
+    if (this.wanted && document.visibilityState === 'visible') void this.request();
   };
 
-  /**
-   * Check if wake lock is currently active
-   */
   isWakeLockActive(): boolean {
-    return this.isActive && this.wakeLock !== null && !this.wakeLock.released;
+    return this.wakeLock !== null && !this.wakeLock.released;
   }
 
   /**

@@ -61,7 +61,7 @@ export default function SleepTimerDialog({ open, onClose }: SleepTimerDialogProp
       mode,
       minutes,
       songs,
-      fadeOut,
+      fadeOut: mode === 'minutes' && fadeOut,
       fadeDuration,
     };
     startTimer(settings);
@@ -273,54 +273,56 @@ export default function SleepTimerDialog({ open, onClose }: SleepTimerDialogProp
         )}
         
         {/* Fade Out Option */}
-        <Box 
-          sx={{ 
-            p: 2, 
-            borderRadius: 2, 
-            bgcolor: 'rgba(255,255,255,0.03)',
-            border: '1px solid',
-            borderColor: 'rgba(255,255,255,0.1)',
-          }}
-        >
-          <FormControlLabel
-            control={
-              <Switch
-                checked={fadeOut}
-                onChange={(e) => setFadeOut(e.target.checked)}
-                color="primary"
-              />
-            }
-            label={
-              <Box>
-                <Typography variant="body2">{t('sleepTimer.fadeOutBeforeStopping')}</Typography>
-                <Typography variant="caption" color="text.secondary">
-                  {t('sleepTimer.fadeOutDescription')}
+        {mode === 'minutes' && (
+          <Box
+            sx={{
+              p: 2,
+              borderRadius: 2,
+              bgcolor: 'rgba(255,255,255,0.03)',
+              border: '1px solid',
+              borderColor: 'rgba(255,255,255,0.1)',
+            }}
+          >
+            <FormControlLabel
+              control={
+                <Switch
+                  checked={fadeOut}
+                  onChange={(e) => setFadeOut(e.target.checked)}
+                  color="primary"
+                />
+              }
+              label={
+                <Box>
+                  <Typography variant="body2">{t('sleepTimer.fadeOutBeforeStopping')}</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {t('sleepTimer.fadeOutDescription')}
+                  </Typography>
+                </Box>
+              }
+            />
+
+            {fadeOut && (
+              <Box sx={{ mt: 2, pl: 2 }}>
+                <Typography variant="caption" color="text.secondary" gutterBottom>
+                  {t('sleepTimer.fadeDuration', { count: fadeDuration })}
                 </Typography>
+                <Slider
+                  value={fadeDuration}
+                  onChange={(_, value) => setFadeDuration(value as number)}
+                  min={10}
+                  max={60}
+                  step={5}
+                  size="small"
+                  marks={[
+                    { value: 10, label: '10s' },
+                    { value: 30, label: '30s' },
+                    { value: 60, label: '60s' },
+                  ]}
+                />
               </Box>
-            }
-          />
-          
-          {fadeOut && mode === 'minutes' && (
-            <Box sx={{ mt: 2, pl: 2 }}>
-              <Typography variant="caption" color="text.secondary" gutterBottom>
-                {t('sleepTimer.fadeDuration', { count: fadeDuration })}
-              </Typography>
-              <Slider
-                value={fadeDuration}
-                onChange={(_, value) => setFadeDuration(value as number)}
-                min={10}
-                max={60}
-                step={5}
-                size="small"
-                marks={[
-                  { value: 10, label: '10s' },
-                  { value: 30, label: '30s' },
-                  { value: 60, label: '60s' },
-                ]}
-              />
-            </Box>
-          )}
-        </Box>
+            )}
+          </Box>
+        )}
       </DialogContent>
       
       <DialogActions sx={{ px: 3, pb: 3, gap: 1 }}>

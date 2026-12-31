@@ -16,6 +16,7 @@ import {
   Paper,
   Typography,
 } from '@mui/material';
+import WarningIcon from '@mui/icons-material/Warning';
 import CheckCircleIcon from '@mui/icons-material/CheckCircle';
 import DownloadIcon from '@mui/icons-material/Download';
 import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline';
@@ -59,7 +60,10 @@ export default function BulkExportWindow({
   const failedItems = job.items.filter((item) => item.status === 'failed');
   const finishedCount = doneCount + failedItems.length;
   const percent = total ? Math.round((finishedCount / total) * FULL_PERCENT) : FULL_PERCENT;
-  const shownItems = job.running ? job.items : failedItems;
+  const shownItems = [
+    ...job.previousWarnings,
+    ...job.items.filter(item => job.running || item.status === 'failed' || item.warnings?.length),
+  ];
 
   const summary = job.running
     ? t('bulkExport.progress', { done: finishedCount, total })
@@ -67,6 +71,9 @@ export default function BulkExportWindow({
 
   const detailOf = (item: ExportItem) => {
     if (item.status === 'failed') return item.reason;
+    if (item.warnings?.length) {
+      return [item.filename, ...item.warnings.map(code => t(`downloadDialog.warnings.${code}`))].join(' · ');
+    }
     if (item.status !== 'running') return undefined;
     if (item.attempt === FIRST_ATTEMPT) return t('bulkExport.status.saving');
     return t('bulkExport.status.retrying', { retry: item.attempt - FIRST_ATTEMPT, retries: MAX_EXPORT_ATTEMPTS - FIRST_ATTEMPT });
@@ -87,7 +94,7 @@ export default function BulkExportWindow({
             )}
           </Box>
           <LinearProgress variant="determinate" value={percent} sx={{ mb: 1 }} />
-          {!job.running && failedItems.length > 0 && (
+          {!job.running && failedItems.length > 0 && failedItems.every(item => item.attempt === MAX_EXPORT_ATTEMPTS) && (
             <Typography variant="caption" color="text.secondary">
               {t('bulkExport.failedHelp', { attempts: MAX_EXPORT_ATTEMPTS })}
             </Typography>
@@ -95,7 +102,9 @@ export default function BulkExportWindow({
           <List dense sx={{ maxHeight: LIST_MAX_HEIGHT, overflow: 'auto' }}>
             {shownItems.map((item) => (
               <ListItem key={item.track.youtube_id} disableGutters>
-                <ListItemIcon sx={{ minWidth: 32 }}><StatusIcon status={item.status} /></ListItemIcon>
+                <ListItemIcon sx={{ minWidth: 32 }}>{item.warnings?.length
+                  ? <WarningIcon color="warning" fontSize="small" />
+                  : <StatusIcon status={item.status} />}</ListItemIcon>
                 <ListItemText
                   primary={item.track.title}
                   secondary={detailOf(item)}
@@ -109,7 +118,7 @@ export default function BulkExportWindow({
           {job.running && <Button onClick={onStop}>{t('bulkExport.actions.stop')}</Button>}
           {job.running && <Button onClick={onHide}>{t('bulkExport.actions.hide')}</Button>}
           {!job.running && <Button onClick={onDismiss}>{t('common.close')}</Button>}
-          {!job.running && failedItems.length > 0 && (
+          {!job.running && !job.sessionRefused && failedItems.length > 0 && (
             <Button variant="contained" startIcon={<ReplayIcon />} onClick={onRetryFailed}>
               {t('bulkExport.actions.retryFailed', { count: failedItems.length })}
             </Button>

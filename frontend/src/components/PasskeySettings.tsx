@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Box,
@@ -33,14 +33,19 @@ interface Passkey {
 }
 
 interface PasskeySettingsProps {
-  twoFactorEnabled: boolean;
+  twoFactorEnabled: boolean | null;
 }
 
+type Availability = 'unsupported' | 'checking' | 'available' | 'unavailable' | 'failed';
 
 export default function PasskeySettings({ twoFactorEnabled }: PasskeySettingsProps) {
   const { t } = useTranslation();
   const [passkeys, setPasskeys] = useState<Passkey[]>([]);
-  const [usableHere, setUsableHere] = useState(false);
+  const listRequest = useRef(0);
+  const [listRefreshFailed, setListRefreshFailed] = useState(false);
+  const [availability, setAvailability] = useState<Availability>(() =>
+    browserSupportsWebAuthn() ? 'checking' : 'unsupported',
+  );
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [addDialogOpen, setAddDialogOpen] = useState(false);
@@ -51,20 +56,36 @@ export default function PasskeySettings({ twoFactorEnabled }: PasskeySettingsPro
   const [adding, setAdding] = useState(false);
   const [passkeyToRemove, setPasskeyToRemove] = useState<Passkey | null>(null);
 
-  const browserSupported = browserSupportsWebAuthn();
-
   const loadPasskeys = async () => {
-    const response = await userAPI.passkeys();
-    setPasskeys(response.data);
+    // Every confirmed change starts a new read. Older reads must not undo it or report stale errors.
+    const request = ++listRequest.current;
+    setListRefreshFailed(false);
+    try {
+      const response = await userAPI.passkeys();
+      if (request === listRequest.current) setPasskeys(response.data);
+    } catch {
+      if (request === listRequest.current) setListRefreshFailed(true);
+    }
   };
 
   useEffect(() => {
-    loadPasskeys().catch(() => setError(t('passkeys.errors.generic')));
-    userAPI
-      .passkeyAvailability()
-      .then((response) => setUsableHere(response.data.usable))
-      .catch(() => setUsableHere(false));
+    void loadPasskeys();
   }, []);
+
+  useEffect(() => {
+    if (availability !== 'checking') return;
+    let ignore = false;
+    userAPI.passkeyAvailability()
+      .then(({ data }) => {
+        if (ignore) return;
+        if (typeof data?.usable !== 'boolean') setAvailability('failed');
+        else setAvailability(data.usable ? 'available' : 'unavailable');
+      })
+      .catch(() => {
+        if (!ignore) setAvailability('failed');
+      });
+    return () => { ignore = true; };
+  }, [availability]);
 
   const closeAddDialog = () => {
     setAddDialogOpen(false);
@@ -77,37 +98,44 @@ export default function PasskeySettings({ twoFactorEnabled }: PasskeySettingsPro
   const handleAdd = async () => {
     setAdding(true);
     setDialogError('');
+    setSuccess('');
+    setError('');
     try {
       const options = await userAPI.passkeyEnrolOptions({ password, two_factor_code: twoFactorCode });
       const credential = await startRegistration({ optionsJSON: options.data });
-      await userAPI.passkeyEnrol({ credential, name });
-      await loadPasskeys();
+      const { data: saved } = await userAPI.passkeyEnrol({ credential, name });
+      setPasskeys((current) => [saved, ...current.filter((key) => key.id !== saved.id)]);
       closeAddDialog();
       setSuccess(t('passkeys.added'));
     } catch (requestError) {
       if (!isDismissedPasskeyPrompt(requestError)) {
         setDialogError(t(passkeyErrorKey(requestError)));
       }
+      return;
     } finally {
       setAdding(false);
     }
+    void loadPasskeys();
   };
 
   const handleRemove = async () => {
     if (!passkeyToRemove) return;
+    setSuccess('');
+    setError('');
     try {
       await userAPI.passkeyRemove(passkeyToRemove.id);
-      await loadPasskeys();
+      setPasskeys((current) => current.filter((key) => key.id !== passkeyToRemove.id));
       setSuccess(t('passkeys.removed'));
     } catch {
       setError(t('passkeys.errors.generic'));
+      return;
+    } finally {
+      setPasskeyToRemove(null);
     }
-    setPasskeyToRemove(null);
+    void loadPasskeys();
   };
 
-  const unavailableReason = browserSupported ? t('passkeys.unavailableHere') : t('passkeys.unavailableBrowser');
-  const canAdd = browserSupported && usableHere;
-  const canSubmit = password !== '' && (!twoFactorEnabled || twoFactorCode !== '') && !adding;
+  const canSubmit = twoFactorEnabled !== null && password !== '' && (!twoFactorEnabled || twoFactorCode !== '') && !adding;
 
   return (
     <Card sx={{ bgcolor: 'background.paper', mb: 1.5 }} data-testid="passkey-settings">
@@ -125,6 +153,19 @@ export default function PasskeySettings({ twoFactorEnabled }: PasskeySettingsPro
 
         {error && <Alert severity="error" sx={{ mb: 1.5 }} onClose={() => setError('')}>{error}</Alert>}
         {success && <Alert severity="success" sx={{ mb: 1.5 }} onClose={() => setSuccess('')}>{success}</Alert>}
+        {listRefreshFailed && (
+          <Alert
+            severity="warning"
+            sx={{ mb: 1.5 }}
+            action={
+              <Button color="inherit" size="small" onClick={loadPasskeys} data-testid="passkey-refresh">
+                {t('passkeys.refreshList')}
+              </Button>
+            }
+          >
+            {t('passkeys.errors.listRefresh')}
+          </Alert>
+        )}
 
         {passkeys.map((passkey) => (
           <Box
@@ -155,7 +196,35 @@ export default function PasskeySettings({ twoFactorEnabled }: PasskeySettingsPro
           </Box>
         ))}
 
-        {canAdd ? (
+        {availability === 'checking' && (
+          <Typography role="status" variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+            {t('passkeys.checkingAvailability')}
+          </Typography>
+        )}
+        {availability === 'failed' && (
+          <Alert
+            severity="warning"
+            sx={{ mt: 1 }}
+            action={
+              <Button
+                color="inherit"
+                size="small"
+                onClick={() => setAvailability('checking')}
+                data-testid="passkey-availability-retry"
+              >
+                {t('passkeys.retryAvailability')}
+              </Button>
+            }
+          >
+            {t('passkeys.errors.availability')}
+          </Alert>
+        )}
+        {(availability === 'unsupported' || availability === 'unavailable') && (
+          <Alert severity="info" sx={{ mt: 1 }}>
+            {t(availability === 'unsupported' ? 'passkeys.unavailableBrowser' : 'passkeys.unavailableHere')}
+          </Alert>
+        )}
+        {availability === 'available' && twoFactorEnabled !== null && (
           <Button
             variant="outlined"
             size="small"
@@ -165,8 +234,6 @@ export default function PasskeySettings({ twoFactorEnabled }: PasskeySettingsPro
           >
             {t('passkeys.add')}
           </Button>
-        ) : (
-          <Alert severity="info" sx={{ mt: 1 }}>{unavailableReason}</Alert>
         )}
       </CardContent>
 

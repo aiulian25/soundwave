@@ -145,6 +145,26 @@ test('a pending highlight cannot reopen the channel after navigating away', asyn
   expect(server.pages).toEqual([1]);
 });
 
+test('channel Download All rechecks ownership when a file arrives before the storage event', async ({ page }) => {
+  const server = await openChannel(page);
+  const files: Route[] = [];
+  const downloads: string[] = [];
+  page.on('download', file => downloads.push(file.suggestedFilename()));
+  await page.route('**/api/audio/*/download/', route => { files.push(route); });
+  await page.getByRole('button', { name: 'Download All' }).click();
+  await expect.poll(() => files.length).toBe(1);
+  expect(server.pages).toEqual([1, 2, 3]);
+  const notice = page.getByText('Downloading 101 tracks to your device');
+  await expect(notice).toBeVisible();
+
+  // A same-tab write models a peer's new owner already visible before notification.
+  await page.evaluate(() => localStorage.setItem('soundwave_data_owner', '2'));
+  await files[0].fulfill({ contentType: 'audio/mpeg', body: 'ID3' });
+  await expect(notice).toBeHidden();
+  expect(downloads).toEqual([]);
+  expect(files).toHaveLength(1);
+});
+
 test('leaving the channel aborts queue preparation and prevents late playback', async ({ page }) => {
   const server = await openChannel(page);
   server.hold = true;

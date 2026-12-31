@@ -4,10 +4,12 @@
  */
 
 import { useEffect, useRef, useCallback } from 'react';
+import { captureAccountRequest } from '../utils/accountRequests';
 import { audioCache } from '../utils/audioCache';
 import { Audio } from '../types';
 
 interface UseIntelligentPrefetchOptions {
+  accountId: number | null;
   enabled: boolean;
   queue: Audio[];
   currentIndex: number;
@@ -17,36 +19,41 @@ interface UseIntelligentPrefetchOptions {
 }
 
 export function useIntelligentPrefetch({
+  accountId,
   enabled,
   queue,
   currentIndex,
   shuffleEnabled = false,
 }: UseIntelligentPrefetchOptions) {
-  const lastPrefetchIndex = useRef<number>(-1);
+  const latestQueue = useRef(queue);
+  useEffect(() => { latestQueue.current = queue; }, [queue]);
 
-  // Initialize the cache coordinator (builds the SW cache index) on mount.
+  // Excellent connections warm up to three successors. Shuffle may also sample the rest.
+  const candidates = shuffleEnabled && queue.length > 5 ? queue : queue.slice(currentIndex + 1, currentIndex + 4);
+  const selection = JSON.stringify(candidates.map(track => [track.id, track.youtube_id, track.file_path]));
+
+  // Drop the legacy audio blob database once on initialization.
   useEffect(() => {
     if (enabled) {
       audioCache.init().catch(console.error);
     }
   }, [enabled]);
 
-  // Prefetch upcoming tracks when queue position changes
   useEffect(() => {
-    if (!enabled || queue.length === 0 || currentIndex === lastPrefetchIndex.current) {
-      return;
-    }
+    if (!enabled || accountId === null || currentIndex < 0 || !latestQueue.current.length) return;
+    const account = captureAccountRequest();
+    if (!account || account.owner !== String(accountId)) return;
 
-    lastPrefetchIndex.current = currentIndex;
-
-    // Delay prefetch slightly to not interfere with current track loading
+    let cancelled = false;
+    const current = () => !cancelled && account.isCurrent();
     const timeoutId = setTimeout(() => {
-      console.log('[Prefetch] Prefetching upcoming tracks from index:', currentIndex);
-      audioCache.prefetchUpcoming(queue, currentIndex, shuffleEnabled);
+      if (current()) void audioCache.prefetchUpcoming(latestQueue.current, currentIndex, shuffleEnabled, current);
     }, 2000);
-
-    return () => clearTimeout(timeoutId);
-  }, [enabled, queue, currentIndex, shuffleEnabled]);
+    return () => {
+      clearTimeout(timeoutId);
+      cancelled = true;
+    };
+  }, [enabled, accountId, selection, currentIndex, shuffleEnabled]);
 
   // Manually trigger prefetch for a specific track
   const prefetchTrack = useCallback(async (audio: Audio): Promise<void> => {

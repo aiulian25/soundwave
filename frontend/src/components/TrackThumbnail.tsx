@@ -9,6 +9,7 @@ interface TrackThumbnailProps {
   alt?: string;
   /** Square edge length in px. */
   size?: number;
+  className?: string;
   sx?: SxProps<Theme>;
 }
 
@@ -20,11 +21,12 @@ interface TrackThumbnailProps {
  * - Offline / 404: the Avatar automatically renders the MusicNote fallback child.
  * - `referrerPolicy="no-referrer"`: don't leak the app URL to the image CDN.
  */
-export default function TrackThumbnail({ src, alt, size = 40, sx }: TrackThumbnailProps) {
+export default function TrackThumbnail({ src, alt, size = 40, className, sx }: TrackThumbnailProps) {
   return (
     <Avatar
       src={src || undefined}
       alt={alt}
+      className={className}
       variant="rounded"
       sx={{
         width: size,

@@ -45,7 +45,7 @@ export default function RadioIndicator({ compact = false }: RadioIndicatorProps)
   const { t } = useTranslation();
   const { isRadioMode, radioSession, stopRadio, currentReason, featuresReady, isLoading } = useRadio();
   const [settingsAnchor, setSettingsAnchor] = useState<null | HTMLElement>(null);
-  const [varietyLevel, setVarietyLevel] = useState(radioSession?.variety_level ?? 50);
+  const { varietyDraft, varietyFailed, changeVariety } = useRadio();
   const modeLabels: Record<RadioMode, string> = {
     track: t('radioIndicator.modes.track'),
     artist: t('radioIndicator.modes.artist'),
@@ -59,22 +59,11 @@ export default function RadioIndicator({ compact = false }: RadioIndicatorProps)
   if (!isRadioMode || !radioSession) return null;
   
   const handleOpenSettings = (event: React.MouseEvent<HTMLElement>) => {
-    setVarietyLevel(radioSession.variety_level);
     setSettingsAnchor(event.currentTarget);
   };
   
   const handleCloseSettings = () => {
     setSettingsAnchor(null);
-  };
-  
-  const handleVarietyChange = async (_: Event, value: number | number[]) => {
-    const newValue = value as number;
-    setVarietyLevel(newValue);
-    try {
-      await radioAPI.updateSettings({ variety_level: newValue });
-    } catch (error) {
-      console.error('Failed to update variety level:', error);
-    }
   };
   
   const handleResetLearning = async () => {
@@ -216,9 +205,16 @@ export default function RadioIndicator({ compact = false }: RadioIndicatorProps)
           <Typography variant="caption" color="text.secondary" gutterBottom sx={{ display: 'block', mb: 1 }}>
             {t('radioIndicator.settings.varietyHelp')}
           </Typography>
+          {varietyFailed && (
+            <Typography role="alert" color="error" variant="caption">
+              {t('radioIndicator.settings.saveFailed')}
+            </Typography>
+          )}
           <Slider
-            value={varietyLevel}
-            onChange={handleVarietyChange}
+            aria-label={t('radioIndicator.settings.varietyLevel')}
+            value={varietyDraft ?? radioSession.variety_level}
+            disabled={isLoading}
+            onChange={(_, value) => { if (typeof value === 'number') changeVariety(value); }}
             min={0}
             max={100}
             valueLabelDisplay="auto"
@@ -232,7 +228,7 @@ export default function RadioIndicator({ compact = false }: RadioIndicatorProps)
         
         <Divider sx={{ my: 1 }} />
         
-        <MenuItem onClick={handleResetLearning}>
+        <MenuItem onClick={handleResetLearning} sx={{ whiteSpace: 'normal' }}>
           {t('radioIndicator.settings.resetLearningData')}
         </MenuItem>
       </Menu>

@@ -29,6 +29,8 @@ import {
 import {
   Edit as EditIcon,
   Delete as DeleteIcon,
+  NavigateBefore as PreviousPageIcon,
+  NavigateNext as NextPageIcon,
   Info as InfoIcon,
   Block as BlockIcon,
   CheckCircle as CheckCircleIcon,
@@ -42,6 +44,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { formatDate, formatDateTime } from '../utils/formatDate';
 import api from '../api/client';
+import ConfirmDialog from '../components/ConfirmDialog';
 import { localizePasswordError } from '../utils/passwordErrors';
 
 interface User {
@@ -56,13 +59,43 @@ interface User {
   max_channels: number;
   max_playlists: number;
   date_joined: string;
-  last_login: string;
+  last_login: string | null;
+  user_notes: string;
   stats: {
     total_channels: number;
     total_playlists: number;
     total_audio_files: number;
   };
 }
+
+const EDITABLE_ACCOUNT_FIELDS = [
+  'is_admin',
+  'is_active',
+  'storage_quota_gb',
+  'max_channels',
+  'max_playlists',
+  'user_notes',
+] as const;
+
+const DEFAULT_ACCOUNT_OPTIONS = {
+  is_admin: false,
+  is_active: true,
+  storage_quota_gb: 50,
+  max_channels: 50,
+  max_playlists: 100,
+  user_notes: '',
+};
+
+const NEW_USER = {
+  username: '',
+  email: '',
+  password: '',
+  password_confirm: '',
+  ...DEFAULT_ACCOUNT_OPTIONS,
+};
+
+const FIRST_PAGE = 1;
+const PAGE_NOT_FOUND_STATUS = 404;
 
 interface SystemStats {
   users: {
@@ -84,44 +117,51 @@ interface SystemStats {
 const AdminUsersPage = () => {
   const { t } = useTranslation();
   const [users, setUsers] = useState<User[]>([]);
+  const [page, setPage] = useState(FIRST_PAGE);
+  const [totalUsers, setTotalUsers] = useState(0);
+  const [hasPreviousPage, setHasPreviousPage] = useState(false);
+  const [hasNextPage, setHasNextPage] = useState(false);
   const [systemStats, setSystemStats] = useState<SystemStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [cleanupIncomplete, setCleanupIncomplete] = useState(false);
   const [success, setSuccess] = useState('');
-  const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
+  const [resetStatus, setResetStatus] = useState<'idle' | 'confirming' | 'pending' | 'success' | 'error'>('idle');
   const [userDetailsOpen, setUserDetailsOpen] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
 
-  // Form state
-  const [formData, setFormData] = useState({
-    username: '',
-    email: '',
-    password: '',
-    password_confirm: '',
-    is_admin: false,
-    is_active: true,
-    storage_quota_gb: 50,
-    max_channels: 50,
-    max_playlists: 100,
-    user_notes: '',
-  });
+  const [editDraft, setEditDraft] = useState(DEFAULT_ACCOUNT_OPTIONS);
+  const [createDraft, setCreateDraft] = useState<typeof NEW_USER | null>(null);
+  // Keep controlled fields empty during the dialog's closing transition.
+  const createForm = createDraft ?? NEW_USER;
 
   useEffect(() => {
     loadUsers();
     loadSystemStats();
   }, []);
 
-  const loadUsers = async () => {
+  /** One page of accounts. The page shown changes only once the new one has arrived. */
+  const loadUsers = async (wantedPage = page) => {
     try {
       setLoading(true);
-      const response = await api.get('/user/admin/users/');
-      // API returns paginated response with 'results' array
-      setUsers(response.data.results || response.data);
+      const response = await api.get('/user/admin/users/', { params: { page: wantedPage } });
+      const listed = response.data.results || response.data;
+      setUsers(listed);
+      setPage(wantedPage);
+      setTotalUsers(response.data.count ?? listed.length);
+      setHasPreviousPage(Boolean(response.data.previous));
+      setHasNextPage(Boolean(response.data.next));
       setError('');
     } catch (err: any) {
+      const pageNoLongerExists = err.response?.status === PAGE_NOT_FOUND_STATUS && wantedPage > FIRST_PAGE;
+      if (pageNoLongerExists) {
+        // Its last account was deleted: the page before is now the last one.
+        await loadUsers(wantedPage - 1);
+        return;
+      }
       setError(err.response?.data?.detail || t('adminUsers.errors.loadUsersFailed'));
     } finally {
       setLoading(false);
@@ -138,11 +178,12 @@ const AdminUsersPage = () => {
   };
 
   const handleCreateUser = async () => {
+    if (!createDraft) return;
     try {
-      await api.post('/user/admin/users/', formData);
+      await api.post('/user/admin/users/', createDraft);
       setSuccess(t('adminUsers.messages.userCreated'));
-      setCreateDialogOpen(false);
-      resetForm();
+      // A late response must not discard a newer draft.
+      setCreateDraft(current => current === createDraft ? null : current);
       loadUsers();
       loadSystemStats();
       setTimeout(() => setSuccess(''), 3000);
@@ -155,14 +196,11 @@ const AdminUsersPage = () => {
     if (!selectedUser) return;
     
     try {
-      await api.patch(`/user/admin/users/${selectedUser.id}/`, {
-        is_admin: formData.is_admin,
-        is_active: formData.is_active,
-        storage_quota_gb: formData.storage_quota_gb,
-        max_channels: formData.max_channels,
-        max_playlists: formData.max_playlists,
-        user_notes: formData.user_notes,
-      });
+      const changedFields = EDITABLE_ACCOUNT_FIELDS.filter((field) => editDraft[field] !== selectedUser[field]);
+      await api.patch(
+        `/user/admin/users/${selectedUser.id}/`,
+        Object.fromEntries(changedFields.map((field) => [field, editDraft[field]])),
+      );
       setSuccess(t('adminUsers.messages.userUpdated'));
       setEditDialogOpen(false);
       loadUsers();
@@ -183,25 +221,27 @@ const AdminUsersPage = () => {
     }
   };
 
-  const handleResetStorage = async (user: User) => {
+  const handleRecalculateStorage = async (user: User) => {
     try {
       await api.post(`/user/admin/users/${user.id}/reset_storage/`);
-      setSuccess(t('adminUsers.messages.storageReset'));
+      setSuccess(t('adminUsers.messages.storageRecalculated'));
       loadUsers();
+      loadSystemStats();
       setTimeout(() => setSuccess(''), 3000);
     } catch (err: any) {
-      setError(err.response?.data?.detail || t('adminUsers.errors.resetStorageFailed'));
+      setError(err.response?.data?.detail || t('adminUsers.errors.recalculateStorageFailed'));
     }
   };
 
-  const handleReset2FA = async (user: User) => {
+  const handleReset2FA = async () => {
+    if (!selectedUser || resetStatus !== 'confirming') return;
+    setResetStatus('pending');
     try {
-      await api.post(`/user/admin/users/${user.id}/reset_2fa/`);
-      setSuccess(t('adminUsers.messages.twoFaReset'));
+      await api.post(`/user/admin/users/${selectedUser.id}/reset_2fa/`);
+      setResetStatus('success');
       loadUsers();
-      setTimeout(() => setSuccess(''), 3000);
-    } catch (err: any) {
-      setError(err.response?.data?.detail || t('adminUsers.errors.resetTwoFaFailed'));
+    } catch {
+      setResetStatus('error');
     }
   };
 
@@ -215,12 +255,17 @@ const AdminUsersPage = () => {
     if (!selectedUser || deleteConfirmText !== selectedUser.username) return;
     try {
       const response = await api.delete(`/user/admin/users/${selectedUser.id}/delete_user/`);
-      setSuccess(response.data.message || t('adminUsers.messages.userDeleted'));
+      if (response.data.outcome === 'cleanup_incomplete' || response.data.file_errors?.length) {
+        setSuccess('');
+        setCleanupIncomplete(true);
+      } else {
+        setSuccess(t('adminUsers.messages.userDeleted'));
+        setTimeout(() => setSuccess(''), 5000);
+      }
       setDeleteConfirmOpen(false);
       setSelectedUser(null);
       loadUsers();
       loadSystemStats();
-      setTimeout(() => setSuccess(''), 5000);
     } catch (err: any) {
       setError(err.response?.data?.detail || t('adminUsers.errors.deleteUserFailed'));
     }
@@ -228,17 +273,14 @@ const AdminUsersPage = () => {
 
   const openEditDialog = (user: User) => {
     setSelectedUser(user);
-    setFormData({
-      username: user.username,
-      email: user.email,
-      password: '',
-      password_confirm: '',
+    setResetStatus('idle');
+    setEditDraft({
       is_admin: user.is_admin,
       is_active: user.is_active,
       storage_quota_gb: user.storage_quota_gb,
       max_channels: user.max_channels,
       max_playlists: user.max_playlists,
-      user_notes: '',
+      user_notes: user.user_notes,
     });
     setEditDialogOpen(true);
   };
@@ -246,21 +288,6 @@ const AdminUsersPage = () => {
   const openUserDetails = (user: User) => {
     setSelectedUser(user);
     setUserDetailsOpen(true);
-  };
-
-  const resetForm = () => {
-    setFormData({
-      username: '',
-      email: '',
-      password: '',
-      password_confirm: '',
-      is_admin: false,
-      is_active: true,
-      storage_quota_gb: 50,
-      max_channels: 50,
-      max_playlists: 100,
-      user_notes: '',
-    });
   };
 
   const getStorageColor = (percent: number) => {
@@ -276,13 +303,13 @@ const AdminUsersPage = () => {
           {t('adminUsers.title')}
         </Typography>
         <Box>
-          <IconButton aria-label={t('common.refresh')} onClick={loadUsers} sx={{ mr: 1 }}>
+          <IconButton aria-label={t('common.refresh')} onClick={() => loadUsers()} sx={{ mr: 1 }}>
             <RefreshIcon />
           </IconButton>
           <Button
             variant="contained"
             startIcon={<PersonAddIcon />}
-            onClick={() => setCreateDialogOpen(true)}
+            onClick={() => setCreateDraft({ ...NEW_USER })}
           >
             {t('adminUsers.actions.createUser')}
           </Button>
@@ -292,6 +319,12 @@ const AdminUsersPage = () => {
       {error && (
         <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError('')}>
           {error}
+        </Alert>
+      )}
+
+      {cleanupIncomplete && (
+        <Alert severity="warning" sx={{ mb: 2 }} onClose={() => setCleanupIncomplete(false)}>
+          {t('adminUsers.messages.cleanupIncomplete')}
         </Alert>
       )}
 
@@ -450,76 +483,98 @@ const AdminUsersPage = () => {
         </Table>
       </TableContainer>
 
+      {(hasPreviousPage || hasNextPage) && (
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 1, mt: 1 }}>
+          <Typography variant="body2" color="text.secondary">
+            {t('adminUsers.pagination.position', { page, total: totalUsers })}
+          </Typography>
+          <IconButton
+            aria-label={t('adminUsers.pagination.previous')}
+            disabled={!hasPreviousPage || loading}
+            onClick={() => loadUsers(page - 1)}
+          >
+            <PreviousPageIcon />
+          </IconButton>
+          <IconButton
+            aria-label={t('adminUsers.pagination.next')}
+            disabled={!hasNextPage || loading}
+            onClick={() => loadUsers(page + 1)}
+          >
+            <NextPageIcon />
+          </IconButton>
+        </Box>
+      )}
+
       {/* Create User Dialog */}
-      <Dialog open={createDialogOpen} onClose={() => setCreateDialogOpen(false)} maxWidth="sm" fullWidth>
+      <Dialog open={createDraft !== null} onClose={() => setCreateDraft(null)} maxWidth="sm" fullWidth>
         <DialogTitle>{t('adminUsers.dialogs.create.title')}</DialogTitle>
         <DialogContent>
           <Box sx={{ pt: 2, display: 'flex', flexDirection: 'column', gap: 2 }}>
             <TextField
               label={t('adminUsers.fields.username')}
-              value={formData.username}
-              onChange={(e) => setFormData({ ...formData, username: e.target.value })}
+              value={createForm.username}
+              onChange={(e) => setCreateDraft({ ...createForm, username: e.target.value })}
               fullWidth
               required
             />
             <TextField
               label={t('adminUsers.fields.email')}
               type="email"
-              value={formData.email}
-              onChange={(e) => setFormData({ ...formData, email: e.target.value })}
+              value={createForm.email}
+              onChange={(e) => setCreateDraft({ ...createForm, email: e.target.value })}
               fullWidth
               required
             />
             <TextField
               label={t('adminUsers.fields.password')}
               type="password"
-              value={formData.password}
-              onChange={(e) => setFormData({ ...formData, password: e.target.value })}
+              value={createForm.password}
+              onChange={(e) => setCreateDraft({ ...createForm, password: e.target.value })}
               fullWidth
               required
             />
             <TextField
               label={t('adminUsers.fields.confirmPassword')}
               type="password"
-              value={formData.password_confirm}
-              onChange={(e) => setFormData({ ...formData, password_confirm: e.target.value })}
+              value={createForm.password_confirm}
+              onChange={(e) => setCreateDraft({ ...createForm, password_confirm: e.target.value })}
               fullWidth
               required
             />
             <TextField
               label={t('adminUsers.fields.storageQuotaGb')}
               type="number"
-              value={formData.storage_quota_gb}
-              onChange={(e) => setFormData({ ...formData, storage_quota_gb: parseInt(e.target.value) })}
+              value={createForm.storage_quota_gb}
+              onChange={(e) => setCreateDraft({ ...createForm, storage_quota_gb: parseInt(e.target.value) })}
               fullWidth
             />
             <TextField
               label={t('adminUsers.fields.maxChannels')}
               type="number"
-              value={formData.max_channels}
-              onChange={(e) => setFormData({ ...formData, max_channels: parseInt(e.target.value) })}
+              value={createForm.max_channels}
+              onChange={(e) => setCreateDraft({ ...createForm, max_channels: parseInt(e.target.value) })}
               fullWidth
             />
             <TextField
               label={t('adminUsers.fields.maxPlaylists')}
               type="number"
-              value={formData.max_playlists}
-              onChange={(e) => setFormData({ ...formData, max_playlists: parseInt(e.target.value) })}
+              value={createForm.max_playlists}
+              onChange={(e) => setCreateDraft({ ...createForm, max_playlists: parseInt(e.target.value) })}
               fullWidth
             />
             <TextField
               label={t('adminUsers.fields.notes')}
               multiline
               rows={3}
-              value={formData.user_notes}
-              onChange={(e) => setFormData({ ...formData, user_notes: e.target.value })}
+              value={createForm.user_notes}
+              onChange={(e) => setCreateDraft({ ...createForm, user_notes: e.target.value })}
               fullWidth
             />
             <FormControlLabel
               control={
                 <Switch
-                  checked={formData.is_admin}
-                  onChange={(e) => setFormData({ ...formData, is_admin: e.target.checked })}
+                  checked={createForm.is_admin}
+                  onChange={(e) => setCreateDraft({ ...createForm, is_admin: e.target.checked })}
                 />
               }
               label={t('adminUsers.fields.adminUser')}
@@ -527,8 +582,8 @@ const AdminUsersPage = () => {
             <FormControlLabel
               control={
                 <Switch
-                  checked={formData.is_active}
-                  onChange={(e) => setFormData({ ...formData, is_active: e.target.checked })}
+                  checked={createForm.is_active}
+                  onChange={(e) => setCreateDraft({ ...createForm, is_active: e.target.checked })}
                 />
               }
               label={t('adminUsers.fields.active')}
@@ -536,7 +591,7 @@ const AdminUsersPage = () => {
           </Box>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setCreateDialogOpen(false)}>{t('common.cancel')}</Button>
+          <Button onClick={() => setCreateDraft(null)}>{t('common.cancel')}</Button>
           <Button onClick={handleCreateUser} variant="contained">
             {t('adminUsers.actions.createUser')}
           </Button>
@@ -551,37 +606,37 @@ const AdminUsersPage = () => {
             <TextField
               label={t('adminUsers.fields.storageQuotaGb')}
               type="number"
-              value={formData.storage_quota_gb}
-              onChange={(e) => setFormData({ ...formData, storage_quota_gb: parseInt(e.target.value) })}
+              value={editDraft.storage_quota_gb}
+              onChange={(e) => setEditDraft({ ...editDraft, storage_quota_gb: parseInt(e.target.value) })}
               fullWidth
             />
             <TextField
               label={t('adminUsers.fields.maxChannels')}
               type="number"
-              value={formData.max_channels}
-              onChange={(e) => setFormData({ ...formData, max_channels: parseInt(e.target.value) })}
+              value={editDraft.max_channels}
+              onChange={(e) => setEditDraft({ ...editDraft, max_channels: parseInt(e.target.value) })}
               fullWidth
             />
             <TextField
               label={t('adminUsers.fields.maxPlaylists')}
               type="number"
-              value={formData.max_playlists}
-              onChange={(e) => setFormData({ ...formData, max_playlists: parseInt(e.target.value) })}
+              value={editDraft.max_playlists}
+              onChange={(e) => setEditDraft({ ...editDraft, max_playlists: parseInt(e.target.value) })}
               fullWidth
             />
             <TextField
               label={t('adminUsers.fields.notes')}
               multiline
               rows={3}
-              value={formData.user_notes}
-              onChange={(e) => setFormData({ ...formData, user_notes: e.target.value })}
+              value={editDraft.user_notes}
+              onChange={(e) => setEditDraft({ ...editDraft, user_notes: e.target.value })}
               fullWidth
             />
             <FormControlLabel
               control={
                 <Switch
-                  checked={formData.is_admin}
-                  onChange={(e) => setFormData({ ...formData, is_admin: e.target.checked })}
+                  checked={editDraft.is_admin}
+                  onChange={(e) => setEditDraft({ ...editDraft, is_admin: e.target.checked })}
                 />
               }
               label={t('adminUsers.fields.adminUser')}
@@ -589,8 +644,8 @@ const AdminUsersPage = () => {
             <FormControlLabel
               control={
                 <Switch
-                  checked={formData.is_active}
-                  onChange={(e) => setFormData({ ...formData, is_active: e.target.checked })}
+                  checked={editDraft.is_active}
+                  onChange={(e) => setEditDraft({ ...editDraft, is_active: e.target.checked })}
                 />
               }
               label={t('adminUsers.fields.active')}
@@ -600,15 +655,15 @@ const AdminUsersPage = () => {
                 <Button
                   variant="outlined"
                   color="warning"
-                  onClick={() => handleResetStorage(selectedUser)}
+                  onClick={() => handleRecalculateStorage(selectedUser)}
                   fullWidth
                 >
-                  {t('adminUsers.actions.resetStorage')}
+                  {t('adminUsers.actions.recalculateStorage')}
                 </Button>
                 <Button
                   variant="outlined"
                   color="warning"
-                  onClick={() => handleReset2FA(selectedUser)}
+                  onClick={() => setResetStatus('confirming')}
                   fullWidth
                 >
                   {t('adminUsers.actions.reset2fa')}
@@ -617,6 +672,13 @@ const AdminUsersPage = () => {
             )}
           </Box>
         </DialogContent>
+        {selectedUser && (resetStatus === 'success' || resetStatus === 'error') && (
+          <Alert severity={resetStatus} sx={{ mx: 3, overflowWrap: 'anywhere' }}>
+            {t(resetStatus === 'success' ? 'adminUsers.messages.twoFaReset' : 'adminUsers.errors.resetTwoFaFailed', {
+              username: selectedUser.username,
+            })}
+          </Alert>
+        )}
         <DialogActions>
           <Button onClick={() => setEditDialogOpen(false)}>{t('common.cancel')}</Button>
           <Button onClick={handleUpdateUser} variant="contained">
@@ -624,6 +686,20 @@ const AdminUsersPage = () => {
           </Button>
         </DialogActions>
       </Dialog>
+
+      {selectedUser && (
+        <ConfirmDialog
+          open={resetStatus === 'confirming' || resetStatus === 'pending'}
+          title={t('adminUsers.dialogs.reset2fa.title', { username: selectedUser.username })}
+          message={t('adminUsers.dialogs.reset2fa.message')}
+          confirmLabel={t('adminUsers.actions.reset2fa')}
+          busy={resetStatus === 'pending'}
+          onConfirm={handleReset2FA}
+          onCancel={() => {
+            if (resetStatus !== 'pending') setResetStatus('idle');
+          }}
+        />
+      )}
 
       {/* User Details Dialog */}
       <Dialog open={userDetailsOpen} onClose={() => setUserDetailsOpen(false)} maxWidth="md" fullWidth>

@@ -1,3 +1,4 @@
+import { useTrackEdits } from '../hooks/useFavoriteEdits';
 import { useState, useEffect, useRef } from 'react';
 import {
   Box,
@@ -34,6 +35,8 @@ import TrackActionsMenu from '../components/TrackActionsMenu';
 import TrackTable from '../components/TrackTable';
 import DownloadDialog from '../components/DownloadDialog';
 import type { Audio } from '../types';
+import { captureAccountRequest } from '../utils/accountRequests';
+import { bindExport, downloadOriginalTracks } from '../utils/trackExport';
 
 interface ChannelDetail {
   id: number;
@@ -52,6 +55,7 @@ interface ChannelDetail {
   status_display: string;
   error_message: string;
   active: boolean;
+  auto_disabled?: boolean;
   progress_percent: number;
   audio_files: Audio[];
   audio_count: number;
@@ -98,6 +102,7 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
   const [channel, setChannel] = useState<ChannelDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [account] = useState(captureAccountRequest);
   const active = useRef<AbortController | null>(null);
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -178,9 +183,30 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
     }
   };
 
-  const handleTracks = async (action: 'more' | 'play' | 'shuffle' | 'download', selected?: Audio) => {
+  const handleResume = async () => {
     const signal = active.current?.signal;
-    if (!channel || !signal || signal.aborted || busy) return;
+    if (!channel || !signal) {
+      return;
+    }
+    try {
+      await channelAPI.resume(channel.channel_id);
+      if (signal.aborted) return;
+      setSnackbarMessage(t('channels.messages.resumed'));
+      setSnackbarOpen(true);
+      refresh();
+    } catch {
+      if (signal.aborted) return;
+      setSnackbarMessage(t('channels.errors.resumeFailed'));
+      setSnackbarOpen(true);
+    }
+  };
+
+  const handleTracks = async (action: 'more' | 'play' | 'shuffle' | 'download', selected?: Audio) => {
+    const pageSignal = active.current?.signal;
+    if (!channel || !pageSignal || pageSignal.aborted || busy) return;
+    const batch = action === 'download' && account ? bindExport(account, pageSignal) : null;
+    if (action === 'download' && !batch?.isCurrent()) return;
+    const signal = batch?.signal ?? pageSignal;
     setBusy(true);
     setPageFailed(false);
     let page;
@@ -199,7 +225,7 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
       return;
     }
     const tracks = channel.audio_files.concat(added);
-    if (action === 'download') return handleDownloadAll(tracks, signal);
+    if (batch) return handleDownloadAll(tracks, batch);
     if (action === 'shuffle') tracks.sort(() => Math.random() - 0.5);
     setCurrentAudio(selected ?? tracks[0], tracks);
     if (!selected) {
@@ -209,7 +235,8 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
     }
   };
 
-  const handleDownloadAll = async (tracks: Audio[], signal: AbortSignal) => {
+  const handleDownloadAll = async (tracks: Audio[], batch: ReturnType<typeof bindExport>) => {
+    if (!batch.isCurrent()) return;
     const downloadableTracks = tracks.filter(audio => audio.file_path && audio.youtube_id);
     
     if (downloadableTracks.length === 0) {
@@ -221,29 +248,7 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
     setSnackbarMessage(t('channelDetail.messages.downloadingTracks', { count: downloadableTracks.length }));
     setSnackbarOpen(true);
     
-    // Download each track with authentication
-    for (const audio of downloadableTracks) {
-      if (signal.aborted) return;
-      try {
-        const blob = await audioAPI.downloadFile(audio.youtube_id!, signal);
-        if (signal.aborted) return;
-        const url = window.URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = audio.title || t('channelDetail.fallback.audioFilename');
-        link.style.display = 'none';
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        window.URL.revokeObjectURL(url);
-        
-        // Stagger downloads to prevent browser blocking
-        await new Promise(resolve => setTimeout(resolve, 500));
-      } catch (err) {
-        if (signal.aborted) return;
-        console.error(`Failed to download ${audio.title}:`, err);
-      }
-    }
+    await downloadOriginalTracks(downloadableTracks, t('channelDetail.fallback.audioFilename'), batch);
   };
 
   const handleTrackGone = (goneTrack: Audio) => {
@@ -259,8 +264,14 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
     });
   };
 
+
+  useTrackEdits(update => setChannel(prev => prev ? {
+    ...prev,
+    highlighted_audio: prev.highlighted_audio && update(prev.highlighted_audio),
+    audio_files: prev.audio_files.map(update),
+  } : prev));
   const handleTrackUpdate = (updatedTrack: Audio) => {
-    // Update the local state when a track is updated (e.g., favorite toggled)
+    // Update the local state when a track is updated
     setChannel(prev => {
       if (!prev?.audio_files) return prev;
       return {
@@ -415,6 +426,20 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
               )}
             </Box>
 
+            {channel.auto_disabled && (
+              <Alert
+                severity="warning"
+                sx={{ mt: 2 }}
+                action={
+                  <Button color="inherit" size="small" onClick={handleResume}>
+                    {t('channelCard.actions.resumeChannel')}
+                  </Button>
+                }
+              >
+                {t('channelCard.autoDisabled.notice')}
+              </Alert>
+            )}
+
             {/* Sync depth + manual backfill */}
             <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'center', mt: 2 }}>
               <FormControl size="small" sx={{ minWidth: 180 }}>
@@ -436,7 +461,7 @@ export default function ChannelDetailPage({ setCurrentAudio }: ChannelDetailPage
                 variant="outlined"
                 startIcon={<SyncIcon />}
                 onClick={handleBackfill}
-                disabled={channel.sync_status === 'syncing'}
+                disabled={channel.sync_status === 'syncing' || Boolean(channel.auto_disabled)}
               >
                 {t('channelDetail.syncDepth.backfill')}
               </Button>

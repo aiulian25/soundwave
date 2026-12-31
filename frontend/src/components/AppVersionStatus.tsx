@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Box,
   Typography,
@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next';
 import { versionAPI } from '../api/client';
 
 interface UpdateInfo {
+  checked: boolean;
   current_version: string;
   latest_version: string;
   update_available: boolean;
@@ -41,7 +42,7 @@ const UPDATE_COMMAND = 'docker compose pull && docker compose up -d';
  * app is up to date, red when a newer GitHub Release exists. Clicking it opens a
  * dialog (release notes + GitHub link; the update command only when an update is
  * available). The newer-version check is server-side + cached (common.update_check),
- * so this only reads one cached endpoint and shows just the version line if offline.
+ * so only an affirmative check can offer release guidance.
  */
 export default function AppVersionStatus() {
   const { t } = useTranslation();
@@ -51,31 +52,45 @@ export default function AppVersionStatus() {
   const [copied, setCopied] = useState(false);
   const copyResetRef = useRef<number | null>(null);
 
-  const loadInfo = useCallback(() => {
-    versionAPI
-      .getInfo()
-      .then((res) => setInfo(res.data))
-      .catch(() => {
-        /* offline / not logged in — show nothing, never error */
-      });
-  }, []);
-
   // Fetch on mount, and re-check when the tab becomes visible again or reconnects — so a
   // redeployed container's new version is picked up without a manual reload (the response is
   // also sent no-store server-side, so it is never served from a stale cache).
   useEffect(() => {
+    let request = 0;
+    const unavailable = () => {
+      request++;
+      setInfo(null);
+      setOpen(false);
+    };
+
+    const loadInfo = async () => {
+      if (!navigator.onLine) return unavailable();
+      const id = ++request;
+      try {
+        const { data } = await versionAPI.getInfo();
+        if (request !== id) return;
+        setInfo(data);
+        if (data?.checked !== true) setOpen(false);
+      } catch {
+        if (request === id) unavailable();
+      }
+    };
+
     loadInfo();
     const onVisible = () => {
       if (document.visibilityState === 'visible') loadInfo();
     };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('online', loadInfo);
+    window.addEventListener('offline', unavailable);
     return () => {
       document.removeEventListener('visibilitychange', onVisible);
+      request++;
       window.removeEventListener('online', loadInfo);
+      window.removeEventListener('offline', unavailable);
       if (copyResetRef.current) window.clearTimeout(copyResetRef.current);
     };
-  }, [loadInfo]);
+  }, []);
 
   const handleCopy = async () => {
     try {
@@ -101,7 +116,14 @@ export default function AppVersionStatus() {
     }
   };
 
-  if (!info) return null;
+  if (info?.checked !== true) {
+    return (
+      <Box sx={{ px: 2, pt: 1, pb: 0.5 }}>
+        {info?.current_version && <Typography variant="body2">V{info.current_version}</Typography>}
+        <Typography variant="caption" color="text.secondary">{t('appVersion.unavailable')}</Typography>
+      </Box>
+    );
+  }
 
   const updateAvailable = info.update_available;
   const color = updateAvailable ? theme.palette.error.main : theme.palette.info.main;

@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react';
-import { Fab, Zoom } from '@mui/material';
+import { useState, useEffect, useContext } from 'react';
+import { PageScroll } from '../context/PageScroll';
+import { Fab, Zoom, useMediaQuery } from '@mui/material';
 import KeyboardArrowUpIcon from '@mui/icons-material/KeyboardArrowUp';
 import { useTranslation } from 'react-i18next';
 
@@ -11,24 +12,24 @@ export default function ScrollToTop({ threshold = 300 }: ScrollToTopProps) {
   const { t } = useTranslation();
   const [visible, setVisible] = useState(false);
 
-  useEffect(() => {
-    const handleScroll = () => {
-      setVisible(window.scrollY > threshold);
-    };
+  const area = useContext(PageScroll);
+  const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
 
-    window.addEventListener('scroll', handleScroll);
-    return () => window.removeEventListener('scroll', handleScroll);
-  }, [threshold]);
+  useEffect(() => {
+    const element = area?.current;
+    if (!element) return;
+    const handleScroll = () => setVisible(element.scrollTop > threshold);
+    handleScroll();
+    element.addEventListener('scroll', handleScroll, { passive: true });
+    return () => element.removeEventListener('scroll', handleScroll);
+  }, [area, threshold]);
 
   const scrollToTop = () => {
-    window.scrollTo({
-      top: 0,
-      behavior: 'smooth'
-    });
+    area?.current?.scrollTo({ top: 0, behavior: reducedMotion ? 'instant' : 'smooth' });
   };
 
   return (
-    <Zoom in={visible}>
+    <Zoom in={visible} timeout={reducedMotion ? 0 : undefined}>
       <Fab
         color="primary"
         size="medium"

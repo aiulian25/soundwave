@@ -240,3 +240,70 @@ test('a "made available offline" download is served to <audio> while offline', a
   await remove('Saved B');
   expect(await stillPinned()).toBe(false);
 });
+
+test('cold offline fallback verifies pins and opens a playable saved playlist', async ({ page, context }) => {
+  await login(page);
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+  // Bootstrap under worker control without visiting the library or either saved-music route.
+  await page.reload();
+  await expect.poll(() => page.evaluate(async () =>
+    (await (await caches.open('soundwave-api-v3')).keys()).some(key => new URL(key.url).pathname === '/api/user/account/'))).toBe(true);
+  const url = `/api/audio/${E2E_TRACK_YOUTUBE_ID}/download/`;
+  const fill = await page.evaluate(async ({ url, id, title, path }) => {
+    const worker = (await navigator.serviceWorker.ready).active!;
+    const result = await new Promise(resolve => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = event => {
+        if (event.data.type === 'complete') resolve(event.data);
+      };
+      worker.postMessage({
+        type: 'CACHE_PLAYLIST', playlistId: 'cold', audioUrls: [url, '/api/audio/absent/download/'],
+      }, [channel.port2]);
+    });
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('soundwave-offline');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const tx = db.transaction('playlists', 'readwrite');
+    tx.objectStore('playlists').put({
+      id: 905, playlist_id: 'cold', title: 'Cold playlist', playlist_type: 'custom', channel_name: 'x',
+      offline: true, item_count: 2, downloaded_count: 1, lastSync: Date.now(),
+      items: [
+        { id: 1, position: 0, audio: { id: 1, youtube_id: id, title, file_path: path, duration: 10 } },
+        { id: 2, position: 1, audio: { id: 2, youtube_id: 'absent', title: 'Missing song' } },
+      ],
+    });
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    localStorage.setItem('soundwave_language', 'ro');
+    return result;
+  }, { url, id: E2E_TRACK_YOUTUBE_ID, title: E2E_TRACK_TITLE, path: E2E_TRACK_FILE_PATH });
+  expect(fill).toMatchObject({ cached: 1, failed: 1 });
+  expect(await page.evaluate(async () => Boolean(await caches.match('/library')))).toBe(false);
+  await context.setOffline(true);
+  await page.goto('/uncached-document');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'ro');
+  await expect(page.locator('#summaryStats')).toContainText('1 pies');
+  await expect(page.locator('#summaryList li')).toHaveText([E2E_TRACK_TITLE]);
+  await page.evaluate(() => localStorage.setItem('soundwave_language', 'en'));
+  await page.reload();
+  await expect(page.locator('#summaryStats')).toContainText('1 track');
+  await page.getByRole('link', { name: 'Open saved playlists' }).click();
+  await expect(page.getByText('Cold playlist', { exact: true })).toBeVisible();
+  await page.reload();
+  await page.getByText('Cold playlist', { exact: true }).click();
+  await page.getByRole('button', { name: 'Play All' }).click();
+  await expect(page.locator('audio')).toHaveAttribute('src', url);
+  await page.waitForFunction(() => (document.querySelector('audio')?.currentTime ?? 0) > 0.1);
+  await page.evaluate(async ([cache, url]) => (await caches.open(cache)).delete(url), [SW_PINNED_AUDIO_CACHE, url]);
+  await page.goto('/uncached-document');
+  await expect(page.locator('#summaryStats')).toContainText('No cached tracks');
+  await expect(page.locator('#summaryList li')).toHaveCount(0);
+  await page.addInitScript(() => Object.defineProperty(window, 'caches', { value: undefined }));
+  await page.reload();
+  await expect(page.locator('#summaryStats')).toContainText('Could not verify');
+});

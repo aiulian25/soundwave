@@ -184,6 +184,7 @@ export default function YearlyWrappedPage() {
                 icon={<ArtistIcon sx={{ fontSize: 32 }} />}
                 label={t('yearlyWrapped.stats.artistsDiscovered')}
                 value={wrapped.total_unique_artists.toString()}
+                subtitle={t('yearlyWrapped.stats.channels', { count: wrapped.total_unique_channels })}
                 color="warning.main"
               />
             </Grid>

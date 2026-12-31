@@ -28,8 +28,10 @@ import ImageIcon from '@mui/icons-material/Image';
 import { useTranslation } from 'react-i18next';
 import { exportJobAPI, playlistAPI } from '../api/client';
 import { useExportJob } from '../hooks/useExportJob';
+import { captureAccountRequest } from '../utils/accountRequests';
 import { exportErrorMessage } from '../utils/exportErrors';
 import { exportFilename } from '../utils/exportFilename';
+import { saveToDevice } from '../utils/trackExport';
 
 interface PlaylistExportDialogProps {
   open: boolean;
@@ -52,6 +54,7 @@ export default function PlaylistExportDialog({
   onExported,
 }: PlaylistExportDialogProps) {
   const { t } = useTranslation();
+  const [account] = useState(captureAccountRequest);
   const [format, setFormat] = useState<ExportFormat>('mp3');
   const [quality, setQuality] = useState<ExportQuality>('high');
   const [embedLyrics, setEmbedLyrics] = useState(true);
@@ -60,26 +63,31 @@ export default function PlaylistExportDialog({
   const [error, setError] = useState('');
   const [partialResult, setPartialResult] = useState<{ omitted: number; warned: number } | null>(null);
 
-  const { job, isActive: jobIsActive, follow: followJob, cancel: cancelJob } = useExportJob(playlistId, open);
+  const {
+    job,
+    isActive: jobIsActive,
+    statusUnavailable: jobStatusUnavailable,
+    follow: followJob,
+    refresh: checkJobAgain,
+    cancel: cancelJob,
+  } = useExportJob(playlistId, open);
+
+  const handleCancelJob = async () => {
+    setError('');
+    try {
+      await cancelJob();
+    } catch {
+      setError(t('playlistDetail.export.cancelFailed'));
+    }
+  };
   const jobIsReady = job?.status === 'ready';
   const jobOmitted = job?.summary?.omitted?.length ?? 0;
   const jobWarned = job?.summary?.warnings?.length ?? 0;
 
   const getQualityLabel = (value: ExportQuality) => t(`downloadDialog.quality.${value}`);
 
-  const triggerBrowserDownload = (data: BlobPart, filename: string) => {
-    const blob = new Blob([data], { type: 'application/zip' });
-    const url = window.URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.URL.revokeObjectURL(url);
-  };
-
   const handleExport = async () => {
+    if (!account?.isCurrent()) return;
     try {
       setExporting(true);
       setError('');
@@ -89,18 +97,19 @@ export default function PlaylistExportDialog({
         quality,
         embed_lyrics: embedLyrics,
         embed_artwork: embedArtwork,
-      });
+      }, account.signal);
+      if (!account.isCurrent()) return;
 
       // Too big for one request: the server took it on as a background export.
       if (response.status === 202) {
         const { job_id: jobId } = JSON.parse(await (response.data as Blob).text());
-        await followJob(jobId);
+        if (account.isCurrent()) followJob(jobId);
         return;
       }
 
       const filename = exportFilename(response.headers['content-disposition'], playlistTitle || 'playlist', 'zip');
 
-      triggerBrowserDownload(response.data, filename);
+      saveToDevice(new Blob([response.data], { type: 'application/zip' }), filename, account);
       onExported?.();
 
       // The ZIP is delivered either way; stay open so what is missing from it gets read.
@@ -112,9 +121,11 @@ export default function PlaylistExportDialog({
       }
       onClose();
     } catch (err: any) {
-      setError((await exportErrorMessage(err)) || t('playlistDetail.export.failed'));
+      if (!account.isCurrent()) return;
+      const message = await exportErrorMessage(err);
+      if (account.isCurrent()) setError(message || t('playlistDetail.export.failed'));
     } finally {
-      setExporting(false);
+      if (account.isCurrent()) setExporting(false);
     }
   };
 
@@ -204,7 +215,20 @@ export default function PlaylistExportDialog({
               </Typography>
             </Box>
           )}
+          {jobStatusUnavailable && (
+            <Alert
+              severity="warning"
+              action={
+                <Button color="inherit" size="small" onClick={checkJobAgain}>
+                  {t('playlistDetail.export.checkAgain')}
+                </Button>
+              }
+            >
+              {t('playlistDetail.export.statusUnavailable')}
+            </Alert>
+          )}
           {job?.status === 'failed' && <Alert severity="error">{job.error || t('playlistDetail.export.failed')}</Alert>}
+          {job?.status === 'expired' && <Alert severity="info">{t('playlistDetail.export.expired')}</Alert>}
           {jobIsReady && (jobOmitted > 0 || jobWarned > 0) && (
             <Alert severity="warning">{t('playlistDetail.export.partial', { omitted: jobOmitted, warned: jobWarned })}</Alert>
           )}
@@ -220,7 +244,7 @@ export default function PlaylistExportDialog({
           {t('common.close')}
         </Button>
         {jobIsActive && (
-          <Button color="error" onClick={() => cancelJob().catch(console.error)}>
+          <Button color="error" onClick={handleCancelJob}>
             {t('playlistDetail.export.cancelJob')}
           </Button>
         )}

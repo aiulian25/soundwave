@@ -27,13 +27,13 @@ export function setAuthEventsEnabled(enabled: boolean): void {
   authEventsEnabled = enabled;
 }
 
-export async function ensureCsrfCookie(): Promise<void> {
-  if (csrfBootstrapped) {
+export async function ensureCsrfCookie(signal?: AbortSignal): Promise<void> {
+  if (csrfBootstrapped && getCsrfToken()) {
     return;
   }
 
   try {
-    await api.get('/user/csrf/');
+    await api.get('/user/csrf/', { signal });
     csrfBootstrapped = true;
   } catch {
     // Best-effort; requests may still succeed if cookie already exists.
@@ -93,34 +93,37 @@ export const versionAPI = {
 // Audio API
 export const audioAPI = {
   list: (params?: any, config?: { signal?: AbortSignal }) => api.get('/audio/list/', { params, ...config }),
-  get: (youtubeId: string) => api.get(`/audio/${youtubeId}/`),
+  get: (youtubeId: string, signal?: AbortSignal) => api.get(`/audio/${youtubeId}/`, { signal }),
   delete: (youtubeId: string) => api.delete(`/audio/${youtubeId}/`),
   download: (youtubeId: string) => api.post(`/audio/${youtubeId}/`, { action: 'download' }),
   toggleFavorite: (youtubeId: string) => api.post(`/audio/${youtubeId}/`, { action: 'toggle_favorite' }),
   setRating: (youtubeId: string, rating: number) => api.post(`/audio/${youtubeId}/`, { action: 'set_rating', rating }),
   downloadFile: async (youtubeId: string, signal?: AbortSignal) => {
-    await ensureCsrfCookie();
+    await ensureCsrfCookie(signal);
+    // The best-effort cookie check also catches cancellation.
+    signal?.throwIfAborted();
     const response = await fetch(`/api/audio/${youtubeId}/download/`, {
       credentials: 'include',
       signal,
     });
-    if (!response.ok) throw new Error('Download failed');
+    if (!response.ok) throw Object.assign(new Error('Download failed'), { status: response.status });
     const blob = await response.blob();
     return blob;
   },
   getPlayer: (youtubeId: string) => api.get(`/audio/${youtubeId}/player/`),
   updateProgress: (youtubeId: string, data: any) => api.post(`/audio/${youtubeId}/progress/`, data),
   // Lyrics endpoints
-  getLyrics: (youtubeId: string) => api.get(`/audio/${youtubeId}/lyrics/`),
+  getLyrics: (youtubeId: string, signal?: AbortSignal) => api.get(`/audio/${youtubeId}/lyrics/`, { signal }),
   fetchLyrics: (youtubeId: string, force?: boolean) => api.post(`/audio/${youtubeId}/lyrics/fetch/`, { force }),
   updateLyrics: (youtubeId: string, data: any) => api.put(`/audio/${youtubeId}/lyrics/`, data),
-  saveLyricsTiming: (youtubeId: string, data: { synced_lyrics: string; base_revision: string }) =>
-    api.post(`/audio/${youtubeId}/lyrics/timing/`, data),
-  deleteLyrics: (youtubeId: string) => api.delete(`/audio/${youtubeId}/lyrics/`),
-  uploadLrcFile: (youtubeId: string, file: File) => {
+  saveLyricsTiming: (youtubeId: string, data: { synced_lyrics: string; base_revision: string }, signal?: AbortSignal) =>
+    api.post(`/audio/${youtubeId}/lyrics/timing/`, data, { signal }),
+  deleteLyrics: (youtubeId: string, signal?: AbortSignal) => api.delete(`/audio/${youtubeId}/lyrics/`, { signal }),
+  uploadLrcFile: (youtubeId: string, file: File, signal?: AbortSignal) => {
     const formData = new FormData();
     formData.append('lrc_file', file);
     return api.post(`/audio/${youtubeId}/lyrics/upload/`, formData, {
+      signal,
       headers: { 'Content-Type': 'multipart/form-data' },
     });
   },
@@ -152,6 +155,12 @@ export const channelAPI = {
   updateSyncDepth: (channelId: string, syncDepth: number) =>
     api.patch(`/channel/${channelId}/`, { sync_depth: syncDepth }),
   sync: (channelId: string) => api.post(`/channel/${channelId}/sync/`),
+  resume: (channelId: string) => api.post(`/channel/${channelId}/resume/`),
+};
+
+// What became of an accepted request to subscribe to a channel or playlist
+export const subscriptionAPI = {
+  state: (requestId: string) => api.get(`/subscription-requests/${requestId}/`),
 };
 
 // Playlist API
@@ -172,8 +181,9 @@ export const playlistAPI = {
   // Export the whole playlist as a single ZIP
   export: (
     playlistId: string,
-    data: { format: string; quality?: string; embed_lyrics?: boolean; embed_artwork?: boolean }
-  ) => api.post(`/playlist/${playlistId}/export/`, data, { responseType: 'blob' }),
+    data: { format: string; quality?: string; embed_lyrics?: boolean; embed_artwork?: boolean },
+    signal?: AbortSignal,
+  ) => api.post(`/playlist/${playlistId}/export/`, data, { responseType: 'blob', signal }),
 };
 
 // Background playlist exports
@@ -186,7 +196,8 @@ export const exportJobAPI = {
 
 export const artistAPI = {
   search: (term: string, config?: { signal?: AbortSignal }) => api.get('/audio/artists/', { params: { q: term }, ...config }),
-  tracks: (name: string) => api.get('/audio/artists/tracks/', { params: { name } }),
+  tracks: (name: string, page = 1, signal?: AbortSignal) =>
+    api.get('/audio/artists/tracks/', { params: { name, page }, signal }),
 };
 
 // Smart Playlist API
@@ -250,14 +261,26 @@ export const smartPlaylistAPI = {
 };
 
 // Download API
+function failedDownloadAction(path: string) {
+  return async (...args: [id?: number]) => {
+    // An explicitly supplied undefined would also serialize as a bulk request.
+    if (args.length === 0) return api.post(path, {});
+    const [id] = args;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) {
+      throw new RangeError('Expected a positive integer download ID');
+    }
+    return api.post(path, { id });
+  };
+}
+
 export const downloadAPI = {
-  list: (filter?: string) => api.get('/download/', { params: { filter } }),
+  list: (filter?: string, offset?: number) => api.get('/download/', { params: { filter, offset } }),
   add: (data: any) => api.post('/download/', data),
   clear: (filter?: string) => api.delete('/download/', { params: { filter } }),
   status: () => api.get('/download/status/'),
   cookieHealth: () => api.get('/download/cookie-health/'),
-  retry: (id?: number) => api.post('/download/retry/', id ? { id } : {}),
-  ignore: (id?: number) => api.post('/download/ignore/', id ? { id } : {}),
+  retry: failedDownloadAction('/download/retry/'),
+  ignore: failedDownloadAction('/download/ignore/'),
 };
 
 // Stats API
@@ -292,8 +315,8 @@ export const statsAPI = {
 
 // User API
 export const userAPI = {
-  login: (data: any) => api.post('/user/login/', data),
-  logout: () => api.post('/user/logout/'),
+  login: (data: any, signal?: AbortSignal) => api.post('/user/login/', data, { signal }),
+  logout: (signal?: AbortSignal) => api.post('/user/logout/', undefined, { signal }),
   account: () => api.get('/user/account/'),
   changePassword: (data: { current_password: string; new_password: string }) =>
     api.post('/user/change-password/', data),
@@ -303,7 +326,8 @@ export const userAPI = {
   // Passkeys
   passkeyAvailability: () => api.post('/user/passkeys/availability/'),
   passkeyLoginOptions: () => api.post('/user/passkeys/login/options/'),
-  passkeyLogin: (data: { credential: unknown }) => api.post('/user/passkeys/login/', data),
+  passkeyLogin: (data: { credential: unknown }, signal?: AbortSignal) =>
+    api.post('/user/passkeys/login/', data, { signal }),
   passkeys: () => api.get('/user/passkeys/'),
   passkeyEnrolOptions: (data: { password: string; two_factor_code: string }) =>
     api.post('/user/passkeys/options/', data),
@@ -342,6 +366,17 @@ export const userAPI = {
   deleteApiKey: (keyId: number) => api.delete(`/user/api-keys/${keyId}/`),
 };
 
+/** A lost response can leave a retry with no session. CSRF errors are not proof of logout. */
+export async function confirmLogout(signal: AbortSignal): Promise<boolean> {
+  try {
+    const response = await userAPI.logout(signal);
+    return response.status === 200 && response.data?.message === 'Logged out successfully';
+  } catch (error) {
+    return axios.isAxiosError(error) && error.response?.status === 401
+      && error.response.data?.detail === 'Authentication credentials were not provided.';
+  }
+}
+
 // App Settings API
 export const settingsAPI = {
   config: () => api.get('/appsettings/config/'),
@@ -354,7 +389,7 @@ export const settingsAPI = {
 // Playback Sync API - Cross-device playback continuity
 export const playbackSyncAPI = {
   // Get the user's last playback session
-  getSession: () => api.get('/playback-sync/'),
+  getSession: (signal?: AbortSignal) => api.get('/playback-sync/', { signal }),
   
   // Check if user has an active session (lightweight)
   checkStatus: () => api.get('/playback-sync/status/'),
@@ -370,13 +405,13 @@ export const playbackSyncAPI = {
     queue_index?: number;
     device_id?: string;
     device_name?: string;
-  }) => api.post('/playback-sync/', data),
+  }, signal?: AbortSignal) => api.post('/playback-sync/', data, { signal }),
   
   // The saved queue as tracks, in order, with the current track's index
-  getQueue: () => api.get('/playback-sync/queue/'),
+  getQueue: (signal?: AbortSignal) => api.get('/playback-sync/queue/', { signal }),
 
   // Clear the playback session
-  clearSession: () => api.delete('/playback-sync/'),
+  clearSession: (signal?: AbortSignal) => api.delete('/playback-sync/', { signal }),
 };
 
 // Smart Radio / Auto-DJ API

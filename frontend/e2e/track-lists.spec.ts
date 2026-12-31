@@ -81,11 +81,12 @@ async function open(browser: Browser, viewport: { width: number; height: number 
   });
   await page.route((url) => url.pathname.startsWith('/media/'), (route) =>
     route.fulfill({ status: 200, contentType: 'audio/wav', body: silentWav(TRACK_SECONDS) }));
+  let members = [...TRACKS];
   await page.route((url) => url.pathname.startsWith('/api/'), (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown, status = 200) =>
       route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
-    const playlistItems = TRACKS.map((audio, position) => ({ id: audio.id, position, added_date: '', audio }));
+    const playlistItems = members.map((audio, position) => ({ id: audio.id, position, added_date: '', audio }));
 
     if (/^\/api\/audio\/[^/]+\/artwork\/$/.test(url.pathname)) {
       return route.fulfill({ status: 200, contentType: 'image/png', body: PIXEL_PNG });
@@ -103,10 +104,14 @@ async function open(browser: Browser, viewport: { width: number; height: number 
     if (url.pathname === `/api/playlist/${PLAYLIST_ID}/`) {
       return json({
         id: 1, playlist_id: PLAYLIST_ID, title: 'Stub playlist', description: '', channel_name: 'x', thumbnail_url: '',
-        subscribed: false, playlist_type: 'custom', item_count: TRACKS.length, remote_total: TRACKS.length,
-        downloaded_count: TRACKS.length, progress_percent: 100, last_refresh: null, sync_status: 'success',
+        subscribed: false, playlist_type: 'custom', item_count: members.length, remote_total: members.length,
+        downloaded_count: members.length, progress_percent: 100, last_refresh: null, sync_status: 'success',
         status_display: 'Success', error_message: '', active: true,
       });
+    }
+    if (url.pathname === `/api/playlist/${PLAYLIST_ID}/items/` && route.request().method() === 'DELETE') {
+      members = members.filter(track => track.youtube_id !== route.request().postDataJSON().youtube_id);
+      return json({});
     }
     const isReadingPlaylistItems = url.pathname === `/api/playlist/${PLAYLIST_ID}/items/` && route.request().method() === 'GET';
     if (isReadingPlaylistItems) return json({ data: playlistItems, next: null });
@@ -218,6 +223,21 @@ for (const [label, viewport] of [['phone', PHONE], ['desktop', DESKTOP]] as cons
     });
   }
 }
+
+test('both library layouts keep radio without offering unsupported queue edits', async ({ browser }) => {
+  const { context, page } = await open(browser, DESKTOP, '/library', { remoteSession: null, foreignImageRequests: [] });
+  for (const layout of ['row', 'card']) {
+    if (layout === 'card') await page.getByRole('button', { name: 'Card view' }).click();
+    const track = page.getByTestId(`track-${layout}`).filter({ hasText: 'Song 2' });
+    await track.getByRole('button', { name: 'More actions' }).click();
+    const menu = page.getByRole('menu');
+    await expect(menu.getByText('Start Radio')).toBeVisible();
+    await expect(menu).not.toContainText(/Play Next|Add to Queue|trackActionsMenu\.actions\./);
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+  }
+  await context.close();
+});
 
 test('the chosen view is kept on this device, and playing from a card works', async ({ browser }) => {
   const stubs: Stubs = { remoteSession: null, foreignImageRequests: [] };
@@ -521,5 +541,87 @@ test('a long playlist shows its first tracks while the rest are still arriving',
   await expect(page.getByTestId('track-row')).toHaveCount(TRACKS.length);
   await expect(page.getByTestId('playlist-loading-more')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Play All' })).toBeEnabled();
+  await context.close();
+});
+
+test('player removal updates mounted favorites even on a lost save reply', async ({ browser }) => {
+  const { context, page } = await open(browser, DESKTOP, '/favorites', { remoteSession: null, foreignImageRequests: [] });
+  const song = { ...TRACKS[1] };
+  let writes = 0;
+  await page.route('**/api/audio/yt2/', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: song });
+    writes++;
+    song.is_favorite = !song.is_favorite;
+    return route.fulfill({ status: 502, json: {} });
+  });
+  const row = page.getByTestId('track-row').filter({ hasText: 'Song 2' });
+  await row.click();
+  await page.getByRole('button', { name: 'Track options' }).click();
+  await page.getByRole('menuitem', { name: 'Remove from Favorites' }).click();
+  await expect(row).toHaveCount(0);
+  expect(writes).toBe(1);
+  await context.close();
+});
+
+test('Home selects a seeded favorite using its details', async ({ browser }) => {
+  const { context, page } = await open(browser, DESKTOP, '/library', { remoteSession: null, foreignImageRequests: [] });
+  await page.route('**/api/stats/homepage/', route => route.fulfill({ json: {
+    recently_added: [track(1)], recently_played: [], continue_listening: [], made_for_you: [],
+  } }));
+  await page.goto('/');
+  await page.getByText('Song 1', { exact: true }).first().click();
+  await page.getByRole('button', { name: 'Track options' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Remove from Favorites' })).toBeVisible();
+  await context.close();
+});
+
+for (const path of ['/library', '/favorites']) {
+  test(path + ' distinguishes failed reads from empty and recovers', async ({ browser }) => {
+    const { page, context } = await open(browser, DESKTOP, path, { remoteSession: null, foreignImageRequests: [] });
+    let mode = 'error';
+    await page.route('**/api/audio/list/**', route => route.fulfill({
+      status: mode === 'error' ? 500 : 200, json: { data: mode === 'empty' ? [] : TRACKS, next: mode === 'broken' ? 1 : null },
+    }));
+    await page.reload();
+    const retry = page.getByRole('button', { name: 'Retry' });
+    const empty = path === '/library' ? page.getByTestId('empty-add-music') : page.getByText('No favorites yet');
+    await expect(retry).toBeVisible();
+    await expect(empty).toHaveCount(0);
+    mode = 'broken';
+    await retry.click();
+    await expect(retry).toBeVisible();
+    await expect(empty).toHaveCount(0);
+    mode = 'ok';
+    await retry.click();
+    await expect(page.getByTestId('track-row')).toHaveCount(3);
+    if (path === '/library') {
+      mode = 'error';
+      await page.getByTitle('Refresh library').click();
+      await expect(retry).toBeVisible();
+      await expect(page.getByTestId('track-row')).toHaveCount(3);
+      mode = 'empty';
+      await retry.click();
+    } else {
+      mode = 'empty';
+      await page.reload();
+    }
+    await expect(empty).toBeVisible();
+    await context.close();
+  });
+}
+
+test('failed playlist lookup does not claim nonmembership', async ({ browser }) => {
+  const { page, context } = await open(browser, DESKTOP, '/library', { remoteSession: null, foreignImageRequests: [] });
+  let failed = true;
+  await page.route('**/api/playlist/containing/yt2/', route => route.fulfill({ status: failed ? 500 : 200, json: { data: [] } }));
+  await openActionsOf(page, 'Song 2');
+  await page.getByRole('menuitem', { name: 'Find in Playlists' }).click();
+  const dialog = page.getByRole('dialog');
+  const retry = dialog.getByRole('button', { name: 'Retry' });
+  await expect(retry).toBeVisible();
+  await expect(dialog).not.toContainText('not in any playlist');
+  failed = false;
+  await retry.click();
+  await expect(dialog).toContainText('not in any playlist');
   await context.close();
 });

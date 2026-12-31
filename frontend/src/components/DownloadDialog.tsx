@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -30,10 +30,12 @@ import ImageIcon from '@mui/icons-material/Image';
 import HighQualityIcon from '@mui/icons-material/HighQuality';
 import { useTranslation } from 'react-i18next';
 import api from '../api/client';
+import { captureAccountRequest } from '../utils/accountRequests';
 import { exportErrorMessage } from '../utils/exportErrors';
 import { ORIGINAL_FORMAT, exportTrackToDevice, type ExportFormat, type ExportQuality } from '../utils/trackExport';
 
 interface ArtworkSource {
+  id: number;
   type: string;
   url: string;
   label: string;
@@ -68,8 +70,15 @@ interface DownloadDialogProps {
   title?: string;
 }
 
-export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDialogProps) {
+export default function DownloadDialog(props: DownloadDialogProps) {
+  if (!props.open || !props.youtubeId) return null;
+  return <TrackDownloadDialog key={props.youtubeId} {...props} />;
+}
+
+function TrackDownloadDialog({ open, onClose, youtubeId }: DownloadDialogProps) {
+  const active = useRef(false);
   const { t } = useTranslation();
+  const [account] = useState(captureAccountRequest);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
@@ -84,53 +93,57 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
   const [selectedArtwork, setSelectedArtwork] = useState('');
 
   useEffect(() => {
-    if (open && youtubeId) {
-      loadExportOptions();
-    }
-  }, [open, youtubeId]);
-
-  const loadExportOptions = async () => {
-    try {
-      setLoading(true);
-      setError('');
-      console.log(`[Export] Loading options for ${youtubeId}`);
-      const response = await api.get(`/audio/${youtubeId}/export/`);
-      console.log('[Export] Response:', response.data);
-      console.log(`[Export] has_lyrics=${response.data.has_lyrics}, has_synced=${response.data.has_synced_lyrics}`);
-      setOptions(response.data);
-      
-      // Set default artwork source
-      if (response.data.artwork_sources?.length > 0) {
-        setSelectedArtwork(response.data.artwork_sources[0].url);
+    if (!account?.isCurrent()) return;
+    active.current = true;
+    let ignore = false;
+    const load = async () => {
+      try {
+        const { data } = await api.get<ExportOptions>(`/audio/${youtubeId}/export/`, { signal: account.signal });
+        if (ignore || !account.isCurrent()) return;
+        if (!data || (data.youtube_id && data.youtube_id !== youtubeId)) return;
+        const sources = (data.artwork_sources ?? []).filter(art =>
+          Number.isSafeInteger(art.id) && art.id > 0 && art.url === `/api/audio/${youtubeId}/artwork/${art.id}/`,
+        );
+        setOptions({ ...data, artwork_sources: sources });
+        setSelectedArtwork(sources.length ? String(sources[0].id) : '');
+      } catch (err: any) {
+        if (!ignore && account.isCurrent()) {
+          setError(err.response?.data?.error || '');
+        }
+      } finally {
+        if (!ignore && account.isCurrent()) setLoading(false);
       }
-    } catch (err: any) {
-      console.error('[Export] Error:', err);
-      setError(err.response?.data?.error || t('downloadDialog.errors.loadOptionsFailed'));
-    } finally {
-      setLoading(false);
-    }
-  };
+    };
+    void load();
+    return () => {
+      ignore = true;
+      active.current = false;
+    };
+  }, [account, youtubeId]);
 
   const isOriginal = format === ORIGINAL_FORMAT;
   const trackTitle = options?.title || t('downloadDialog.fallback.audioFilename');
   const formatLabel = (isOriginal ? options?.current_format || '' : format).toUpperCase();
 
   const handleExport = async () => {
+    if (!options || loading || exporting || !account?.isCurrent()) return;
     try {
       setExporting(true);
       setError('');
       setExportWarnings([]);
 
-      const warnings = await exportTrackToDevice(
+      const { warnings } = await exportTrackToDevice(
         { youtube_id: youtubeId, title: trackTitle, audio_format: options?.current_format ?? '' },
         {
           format,
           quality: canKeepOriginal || quality !== 'original' ? quality : 'high',
           embedLyrics,
           embedArtwork,
-          artworkUrl: selectedArtwork,
+          artworkId: selectedArtwork ? Number(selectedArtwork) : undefined,
         },
+        account,
       );
+      if (!active.current || !account.isCurrent()) return;
       // The file is delivered either way; stay open so anything missing from it gets read.
       if (warnings.length > 0) {
         setExportWarnings(warnings);
@@ -138,10 +151,12 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
       }
       onClose();
     } catch (err: any) {
+      if (!active.current || !account.isCurrent()) return;
       console.error('Export failed:', err);
-      setError((await exportErrorMessage(err)) || t('downloadDialog.errors.exportFailed'));
+      const message = await exportErrorMessage(err);
+      if (account.isCurrent()) setError(message || t('downloadDialog.errors.exportFailed'));
     } finally {
-      setExporting(false);
+      if (account.isCurrent()) setExporting(false);
     }
   };
 
@@ -172,14 +187,14 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
           <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}>
             <CircularProgress />
           </Box>
-        ) : error && !options ? (
-          <Alert severity="error">{error}</Alert>
+        ) : !options ? (
+          <Alert severity="error">{error || t('downloadDialog.errors.loadOptionsFailed')}</Alert>
         ) : options ? (
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
             {/* Track Info */}
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
               <Avatar
-                src={options.artwork_sources?.[0]?.url}
+                src={options.artwork_sources.find(art => String(art.id) === selectedArtwork)?.url}
                 variant="rounded"
                 sx={{ width: 64, height: 64 }}
               >
@@ -352,8 +367,8 @@ export default function DownloadDialog({ open, onClose, youtubeId }: DownloadDia
                     onChange={(e) => setSelectedArtwork(e.target.value)}
                     label={t('downloadDialog.artwork.source')}
                   >
-                    {options.artwork_sources.map((art, idx) => (
-                      <MenuItem key={idx} value={art.url}>
+                    {options.artwork_sources.map(art => (
+                      <MenuItem key={art.id} value={String(art.id)}>
                         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                           <Avatar
                             src={art.url}

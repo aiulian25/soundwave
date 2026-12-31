@@ -1,5 +1,16 @@
 {
+  "readFailure": {
+    "retry": "Încearcă din nou",
+    "failed": "Lista nu a putut fi încărcată.",
+    "stale": "Actualizarea a eșuat. Sunt afișate ultimele rezultate încărcate."
+  },
+  "provider": {
+    "timeout": "Căutarea a expirat. Încearcă din nou.",
+    "unavailable": "Serviciul de căutare este indisponibil. Încearcă din nou mai târziu.",
+    "failed": "Căutarea a eșuat. Verifică termenii și încearcă din nou."
+  },
   "activity": {
+    "actionFailed": "Este posibil ca acțiunea să se fi aplicat doar unor descărcări. Verifică lista actualizată înainte de a reîncerca.",
     "title": "Activitate",
     "tooltip": "Activitate descărcări",
     "empty": "Nicio activitate de descărcare",
@@ -9,6 +20,8 @@
     "dismissAll": "Ignoră toate eșuate",
     "refresh": "Reîmprospătează",
     "error": "Activitatea nu a putut fi încărcată",
+    "showingSome": "Se afișează {{shown}} din {{total}}",
+    "showMore": "Arată mai multe",
     "status": {
       "pending": "În așteptare",
       "downloading": "Se descarcă",
@@ -22,8 +35,7 @@
     "welcomeBack": "Bine ai revenit",
     "username": "Nume utilizator",
     "password": "Parolă",
-    "twoFactorCode": "Cod de autentificare în doi pași",
-    "rememberPassword": "Reține parola",
+    "twoFactorCode": "Cod din aplicație sau de rezervă",
     "showPassword": "Afișează parola",
     "hidePassword": "Ascunde parola",
     "loginButton": "Autentificare",
@@ -36,7 +48,7 @@
     "attemptsRemainingOne": "A mai rămas 1 încercare înainte ca acest cont să fie blocat timp de 60 de minute.",
     "attemptsRemainingOther": "Au mai rămas {{count}} încercări înainte ca acest cont să fie blocat timp de 60 de minute.",
     "errors": {
-      "enter2fa": "Te rugăm să introduci codul de autentificare în doi pași",
+      "enter2fa": "Introdu codul de 6 cifre din aplicația de autentificare sau un cod de rezervă cu cratime.",
       "accountLocked": "Cont blocat temporar",
       "invalidCredentials": "Credențiale invalide",
       "invalidCredentialsOrCode": "Credențiale sau cod de verificare invalide",
@@ -53,6 +65,10 @@
     },
     "musicLover": "Iubitor de muzică",
     "logout": "Deconectare",
+    "logoutPending": "SoundWave este blocat în acest browser. Sesiunea ta pe server poate fi încă activă. Reconectează-te la internet sau reîncearcă deconectarea înainte de a da dispozitivul altcuiva.",
+    "logoutCleanup": "Te-ai deconectat de pe server. SoundWave nu a putut șterge toate datele contului din acest browser. Încearcă din nou înainte de a da dispozitivul altcuiva.",
+    "logoutRetry": "Reîncearcă deconectarea",
+    "logoutChecking": "Se deconectează…",
     "openDrawer": "Deschide meniul de navigare",
     "logoutConfirm": {
       "title": "Te deconectezi?",
@@ -325,9 +341,16 @@
     },
     "messages": {
       "subscriptionStarted": "Abonarea la canal a început",
+      "syncQueued": "Sincronizarea pentru {{name}} a fost pusă în coadă.",
+      "syncBusy": "{{name}} se sincronizează deja.",
+      "resumed": "Canal reluat. Sincronizarea automată este activă.",
       "subscribingToChannel": "✓ Te abonezi la {{channelName}}... Informațiile canalului și videoclipurile se descarcă în fundal."
     },
     "errors": {
+      "syncFailed": "Nu s-a putut porni sincronizarea pentru {{name}}.",
+      "loadFailed": "Lista canalelor nu a putut fi actualizată. Încearcă din nou.",
+      "unsubscribeFailed": "Nu s-au putut confirma toate dezabonările. Verifică lista actualizată.",
+      "resumeFailed": "Canalul nu a putut fi reluat",
       "subscribeFailed": "Abonarea la canal a eșuat"
     }
   },
@@ -359,11 +382,16 @@
       "syncStarted": "🔄 Sincronizarea a început! Serverul procesează în fundal...",
       "syncComplete": "✅ Sincronizare finalizată! {{downloaded}}/{{total}} melodii disponibile",
       "syncFailed": "❌ Sincronizarea a eșuat: {{error}}",
+      "syncStillRunning": "Sincronizarea este încă în curs. Cardul playlistului arată rezultatul când se termină.",
+      "syncNoResultYet": "Încă nu există un rezultat pentru această sincronizare. Verifică mai târziu cardul playlistului.",
+      "syncCheckFailed": "Rezultatul sincronizării nu a putut fi verificat. Reîncarcă pagina pentru a-l vedea.",
       "syncStartFailed": "❌ Pornirea sincronizării a eșuat: {{error}}",
       "forceRecheckStarted": "🔍 Reverificarea forțată a început — se redescarcă fișierele lipsă...",
       "forceRecheckFailed": "❌ Pornirea reverificării a eșuat: {{error}}"
     },
     "errors": {
+      "loadFailed": "Listele nu au putut fi încărcate.",
+      "removeFailed": "Lista „{{name}}” nu a putut fi eliminată.",
       "subscribeFailed": "Abonarea la playlist a eșuat",
       "unknownError": "Eroare necunoscută"
     }
@@ -385,6 +413,10 @@
       "jobProgress": "Export în fundal: {{done}} din {{total}} melodii",
       "jobContinues": "Poți închide. Exportul continuă, iar fișierul rămâne disponibil o oră.",
       "cancelJob": "Anulează exportul",
+      "cancelFailed": "Exportul nu a putut fi anulat. Încearcă din nou.",
+      "statusUnavailable": "Progresul exportului nu a putut fi citit. Exportul continuă pe server.",
+      "checkAgain": "Verifică din nou",
+      "expired": "Fișierul acestui export nu mai este disponibil. Exportă din nou pentru unul nou.",
       "downloadReady": "Descarcă ZIP",
       "summary_one": "{{count}} melodie descărcată va fi exportată.",
       "summary_few": "{{count}} melodii descărcate vor fi exportate.",
@@ -451,6 +483,8 @@
       "cacheCanceled": "Descărcarea offline a fost anulată",
       "forceRecheckStarted": "Reverificarea forțată a început — toate melodiile sunt verificate și fișierele lipsă se redescarcă...",
       "forceRecheckFailed": "Pornirea reverificării a eșuat: {{error}}",
+      "metadataProgress": "Metadatele playlistului",
+      "trackProgress": "Melodia {{number}}/{{total}}",
       "starting": "Se pornește...",
       "cachePartial": "✅ {{cached}} melodii în cache, {{failed}} au eșuat",
       "offlineDataRemoved": "Datele offline au fost eliminate",
@@ -473,6 +507,7 @@
       "notFound": "Playlistul nu a fost găsit",
       "noDownloadedTracksToSave": "Nu există melodii descărcate de salvat",
       "noTracksToCache": "Nu există melodii de pus în cache",
+      "workerUnavailable": "Salvarea offline nu este disponibilă. Reîncarcă pagina pentru a reîncerca.",
       "mustBeOnline": "Trebuie să fii online pentru a descărca în vederea utilizării offline",
       "noTracksDownloadedYet": "Nu există melodii descărcate încă. Descarcă melodiile mai întâi.",
       "cacheFailed": "Punerea playlistului în cache a eșuat",
@@ -587,6 +622,9 @@
       "tracksPlayed": "Melodii redate",
       "uniqueTracks": "{{count}} unice",
       "artistsDiscovered": "Artiști descoperiți",
+      "channels_one": "de pe {{count}} canal",
+      "channels_few": "de pe {{count}} canale",
+      "channels_other": "de pe {{count}} de canale",
       "longestStreak": "Cea mai lungă serie",
       "days_one": "{{count}} zi",
       "days_few": "{{count}} zile",
@@ -1109,33 +1147,32 @@
     },
     "requirements": "Cerințe: conexiune HTTPS, manifest valid, service worker",
     "cacheStorage": "Stocare cache",
-    "cacheDescription": "Datele din cache permit accesul offline la conținutul văzut anterior și îmbunătățesc timpii de încărcare.",
+    "cacheDescription": "Ștergerea tuturor datelor din cache elimină muzica salvată offline, fluxurile audio, imaginile, răspunsurile memorate și aplicația offline. Reconectează-te și salvează din nou listele pentru redare offline.",
+    "confirmClear": "Ștergi toate datele SoundWave din cache pe acest dispozitiv, inclusiv muzica salvată offline?",
     "actions": {
       "clearCache": "Golește cache-ul",
       "clearingCache": "Se golește cache-ul..."
     },
-    "notifications": {
-      "title": "Notificări",
-      "enable": "Activează notificările push",
-      "description": "Primește notificări despre descărcări, actualizări și altele"
-    },
     "features": {
       "title": "Funcții PWA",
-      "offlineMode": "Accesează conținutul din cache fără internet",
-      "backgroundSyncTitle": "Sincronizare în fundal",
-      "backgroundSync": "Sincronizează datele când conexiunea revine",
+      "offlineMode": "Deschide aplicația și playlisturile salvate pentru offline, fără internet",
+      "backgroundSyncTitle": "Sincronizare la reconectare",
+      "backgroundSync": "Redările înregistrate offline sunt trimise când aplicația este deschisă și din nou online",
       "audioCachingTitle": "Cache audio",
-      "audioCaching": "Pune fișierele audio în cache pentru redare offline",
-      "active": "Activ"
+      "audioCaching": "Păstrează audio pe acest dispozitiv pentru playlisturile pe care alegi să le salvezi offline",
+      "status": {
+        "ready": "Activ",
+        "installing": "Se configurează",
+        "unavailable": "Indisponibil",
+        "unsupported": "Nesuportat"
+      }
     },
     "alerts": {
       "installed": "Aplicația a fost instalată cu succes!",
       "installCancelled": "Instalarea a fost anulată sau nu este disponibilă",
       "cacheCleared": "Cache-ul a fost golit cu succes",
       "cacheClearFailed": "Golirea cache-ului a eșuat",
-      "cacheClearError": "Eroare la golirea cache-ului",
-      "notificationsEnabled": "Notificările au fost activate",
-      "notificationsDenied": "Permisiunea pentru notificări a fost refuzată"
+      "cacheClearError": "Eroare la golirea cache-ului"
     }
   },
   "userProfile": {
@@ -1189,6 +1226,7 @@
     }
   },
   "avatarDialog": {
+    "presetLabel": "Avatar presetat {{number}}",
     "title": "Alege avatarul",
     "sections": {
       "presets": "Avatare presetate",
@@ -1283,6 +1321,7 @@
       "playlistName": "Nume playlist"
     },
     "actions": {
+      "retryAdd": "Reîncearcă adăugarea",
       "creating": "Se creează...",
       "createAndAdd": "Creează și adaugă",
       "createNewPlaylist": "Creează playlist nou"
@@ -1292,6 +1331,7 @@
       "createdAndAdded": "S-a creat \"{{playlist}}\" și s-a adăugat melodia"
     },
     "errors": {
+      "createdButNotAdded": "Lista „{{playlist}}” a fost creată. Adăugarea piesei nu a putut fi confirmată.",
       "addFailed": "Adăugarea în playlist a eșuat",
       "createFailed": "Crearea playlistului a eșuat"
     },
@@ -1333,7 +1373,11 @@
     "waitingForSync": "Se așteaptă sincronizarea",
     "actions": {
       "syncChannel": "Sincronizează canalul",
-      "removeChannel": "Elimină canalul"
+      "removeChannel": "Elimină canalul",
+      "resumeChannel": "Reia canalul"
+    },
+    "autoDisabled": {
+      "notice": "Întrerupt după eșecuri repetate de sincronizare: YouTube nu a găsit acest canal. Reia pentru a încerca din nou sau elimină-l."
     },
     "status": {
       "inactive": "Inactiv"
@@ -1363,8 +1407,9 @@
     },
     "settings": {
       "varietyLevel": "Nivel varietate",
+      "saveFailed": "Nivelul de varietate nu a fost salvat. Mișcă glisorul pentru a reîncerca.",
       "varietyHelp": "Mai jos = piese similare, Mai sus = mai multă varietate",
-      "resetLearningData": "Resetează datele de învățare",
+      "resetLearningData": "Resetează doar preferințele pentru canale. Piesele omise anterior influențează în continuare recomandările.",
       "marks": {
         "similar": "Similar",
         "balanced": "Echilibrat",
@@ -1447,9 +1492,11 @@
       "applied": "✓ Aplicat: {{artist}} - {{album}} ({{year}})"
     },
     "errors": {
+      "tagsFailed": "Modificările au fost salvate în bibliotecă, dar fișierul audio nu a putut fi actualizat. Verifică spațiul liber și cota, apoi salvează din nou.",
       "noMatches": "Nu au fost găsite potriviri. Încearcă să ajustezi termenii de căutare.",
       "searchFailed": "Căutarea metadatelor a eșuat",
       "noMetadataFound": "Nu au fost găsite metadate",
+      "lowConfidence": "Cea mai apropiată potrivire, {{artist}} - {{title}}, nu este suficient de sigură pentru a fi aplicată. Caută și alege tu una.",
       "autoFetchFailed": "Preluarea automată a metadatelor a eșuat",
       "applyFailed": "Aplicarea metadatelor a eșuat",
       "saveFailed": "Salvarea metadatelor a eșuat"
@@ -1465,8 +1512,6 @@
   },
   "trackActionsMenu": {
     "actions": {
-      "playNext": "Redă următoarea",
-      "addToQueue": "Adaugă în coadă",
       "startRadio": "Pornește radio",
       "removeFromFavorites": "Elimină din favorite",
       "addToFavorites": "Adaugă la favorite",
@@ -1534,7 +1579,8 @@
       "memoriesCount_few": "{{count}} amintiri",
       "memoriesCount_other": "{{count}} de amintiri"
     },
-    "showingFirst50": "Se afișează primele 50 din {{count}} melodii",
+    "showAll": "Afișează toate cele {{total}} de redări",
+    "showLess": "Afișează mai puține redări",
     "actions": {
       "refresh": "Actualizează",
       "clear": "Șterge",
@@ -1568,6 +1614,10 @@
     "moreTracks_other": "+{{count}} de melodii în plus"
   },
   "offlineManager": {
+    "removal": {
+      "busy": "Fișierele offline sunt în uz. Încearcă din nou după terminarea salvării.",
+      "unsupported": "Acest browser nu poate coordona eliminarea între file. Activează Web Locks pentru a elimina în siguranță listele offline."
+    },
     "partialTrackCount": "{{available}} din {{total}} melodii se pot reda offline",
     "title": "Stocare offline",
     "subtitle": "Gestionează playlisturile puse în cache pentru redare offline",
@@ -1619,6 +1669,11 @@
   },
   "adminUsers": {
     "title": "Administrare utilizatori",
+    "pagination": {
+      "position": "Pagina {{page}} · {{total}} conturi",
+      "previous": "Pagina anterioară",
+      "next": "Pagina următoare"
+    },
     "actions": {
       "createUser": "Creează utilizator",
       "userDetails": "Detalii utilizator",
@@ -1626,8 +1681,8 @@
       "deactivate": "Dezactivează",
       "activate": "Activează",
       "deleteUser": "Șterge utilizator",
-      "resetStorage": "Resetează stocarea",
-      "reset2fa": "Resetează 2FA",
+      "recalculateStorage": "Recalculează stocarea",
+      "reset2fa": "Resetează 2FA și șterge cheile de acces",
       "saveChanges": "Salvează modificările",
       "deletePermanently": "Șterge permanent"
     },
@@ -1677,7 +1732,7 @@
       "lastLogin": "Ultima autentificare"
     },
     "values": {
-      "never": "Niciodată"
+      "never": "Nicio autentificare înregistrată"
     },
     "content": {
       "summary": "{{playlists}} playlisturi, {{audio}} audio",
@@ -1695,14 +1750,18 @@
       "edit": {
         "title": "Editează utilizator: {{username}}"
       },
+      "reset2fa": {
+        "title": "Resetezi 2FA și ștergi cheile de acces pentru {{username}}?",
+        "message": "Conectarea prin aplicația de autentificare va fi dezactivată, toate codurile de rezervă vor fi invalidate și toate cheile de acces vor fi șterse, chiar dacă 2FA este deja dezactivată. Resetarea este imediată și ireversibilă. Modificările profilului se salvează separat."
+      },
       "details": {
         "title": "Detalii utilizator: {{username}}"
       },
       "delete": {
         "title": "Ștergi utilizatorul?",
-        "warning": "Această acțiune este permanentă și nu poate fi anulată! Următoarele vor fi șterse:",
+        "warning": "Ștergerea contului este definitivă. Fișierele partajate rămân disponibile celorlalți utilizatori. Sunt afectate următoarele elemente:",
         "bullets": {
-          "audio": "• Toate fișierele audio",
+          "audio": "• Fișierele audio nepartajate",
           "playlists": "• Toate playlisturile",
           "channels": "• Toate canalele",
           "downloads": "• Toate descărcările",
@@ -1717,8 +1776,9 @@
       "userUpdated": "Utilizator actualizat cu succes",
       "userActivated": "Utilizator activat",
       "userDeactivated": "Utilizator dezactivat. Autentificările și cheile API sunt blocate; vor funcționa din nou dacă utilizatorul este reactivat.",
-      "storageReset": "Stocarea a fost resetată cu succes",
-      "twoFaReset": "2FA a fost resetat cu succes",
+      "storageRecalculated": "Utilizarea stocării a fost recalculată",
+      "twoFaReset": "2FA este dezactivată pentru {{username}}. Toate codurile de rezervă au fost invalidate și toate cheile de acces au fost șterse.",
+      "cleanupIncomplete": "Cont șters. Este posibil să fi rămas fișiere. Consultă jurnalele serverului și verifică spațiul de stocare. Nu repeta ștergerea.",
       "userDeleted": "Utilizator șters cu succes"
     },
     "errors": {
@@ -1726,8 +1786,8 @@
       "createUserFailed": "Crearea utilizatorului a eșuat",
       "updateUserFailed": "Actualizarea utilizatorului a eșuat",
       "toggleStatusFailed": "Schimbarea stării utilizatorului a eșuat",
-      "resetStorageFailed": "Resetarea stocării a eșuat",
-      "resetTwoFaFailed": "Resetarea 2FA a eșuat",
+      "recalculateStorageFailed": "Recalcularea stocării a eșuat",
+      "resetTwoFaFailed": "Nu s-au putut confirma resetarea 2FA și ștergerea cheilor de acces pentru {{username}}.",
       "deleteUserFailed": "Ștergerea utilizatorului a eșuat"
     }
   },
@@ -1877,6 +1937,8 @@
     },
     "errors": {
       "loadFailed": "Încărcarea playlistului a eșuat",
+      "invalidLimit": "Introdu un număr întreg între 1 și 1.000.000 sau lasă câmpul gol.",
+      "previewFailed": "Lista nu a putut fi previzualizată.",
       "saveRulesFailed": "Salvarea regulilor a eșuat"
     },
     "empty": {
@@ -1918,8 +1980,8 @@
     },
     "lazyLoadError": {
       "title": "Pagina nu a putut fi încărcată",
-      "description": "Posibil să fii offline sau aplicația tocmai s-a actualizat. Încearcă din nou.",
-      "retry": "Încearcă din nou"
+      "description": "Deschide altă pagină pentru a continua ascultarea. După reconectare, reîncarcă pagina pentru a reîncerca. Reîncărcarea întrerupe redarea.",
+      "retry": "Reîncarcă pagina"
     },
     "refresh": "Reîmprospătează",
     "remove": "Elimină",
@@ -1974,6 +2036,10 @@
     }
   },
   "startRadioMenu": {
+    "failed": "Radioul nu a pornit. Selectează din nou mixul pentru a reîncerca.",
+    "noFavorites": "Nu ai piese favorite. Adaugă o piesă la favorite și reîncearcă sau alege alt mix.",
+    "noEnergy": "Nu există piese eligibile cu analiza energiei disponibilă. Reîncearcă mai târziu sau alege alt mix.",
+    "empty": "Nicio piesă nu corespunde mixului. Reîncearcă mai târziu sau alege alt mix.",
     "title": "Pornește Radio",
     "orStartMix": "Sau pornește un mix",
     "modes": {
@@ -1987,11 +2053,11 @@
       },
       "favorites": {
         "label": "Mix favorite",
-        "description": "Cele mai ascultate piese"
+        "description": "Preferă melodiile marcate ca favorite"
       },
       "discovery": {
         "label": "Mod descoperire",
-        "description": "Explorează melodiile neascultate"
+        "description": "Preferă melodiile redate de mai puțin de trei ori"
       },
       "recent": {
         "label": "Adăugiri recente",
@@ -2029,24 +2095,42 @@
     "updateAction": "Actualizează",
     "updateTitle": "Actualizare disponibilă",
     "updateDescription": "O versiune nouă SoundWave este gata de instalare",
+    "updateFailed": "Noua versiune nu a putut fi încărcată. Încearcă din nou.",
     "offlineModeBadge": "Mod offline"
   },
   "settings": {
     "title": "Setări",
     "backup": {
       "title": "Backup și restaurare",
-      "description": "Salvează melodiile, playlisturile, regulile playlisturilor inteligente, favoritele și abonamentele la canale într-un singur fișier JSON de cel mult 20 MiB. Copiile mari au mai multe părți în același fișier. La restaurare, melodiile se descarcă din nou pe baza ID-urilor salvate, așa că videoclipurile șterse sau private pot fi indisponibile. Copia exclude fișierele media și locale, versurile tale, istoricul de ascultare și playlisturile inteligente predefinite. Pentru o copie completă, vezi docs/BACKUP_RESTORE.md.",
+      "description": "Salvează melodiile, playlisturile, regulile playlisturilor inteligente, favoritele și abonamentele la canale într-un singur fișier JSON de cel mult 20 MiB. Copiile mari au mai multe părți în același fișier. La restaurare, melodiile se descarcă din nou pe baza ID-urilor salvate, așa că videoclipurile șterse sau private pot fi indisponibile. Melodiile noi preiau numărul de redări și data ultimei redări. Melodiile existente își păstrează valorile. Copia exclude fișierele media și locale, versurile tale, evenimentele individuale de ascultare, realizările și playlisturile inteligente predefinite. Pentru o copie completă, vezi docs/BACKUP_RESTORE.md.",
       "create": "Creează backup",
       "restore": "Restaurează din fișier",
       "summary": "Previzualizare restaurare",
       "confirm": "Aplică restaurarea",
       "created": "Backup descărcat",
       "createFailed": "Backup-ul nu a putut fi creat",
+      "refreshFailed": "Restaurarea s-a încheiat, dar preferințele nu s-au actualizat. Reîncearcă încărcarea setărilor înainte de a le modifica.",
       "restored": "Restaurarea a pornit",
       "downloadsDeferred": "Biblioteca a fost restaurată. Descărcările în așteptare vor fi reluate automat.",
       "restoreFailed": "Restaurarea a eșuat",
       "invalidFile": "Alege un fișier de backup SoundWave valid (.json)",
       "tooLarge": "Fișierul depășește limita de 20 MiB. Păstrează originalul și consultă docs/BACKUP_RESTORE.md pentru opțiunile de recuperare.",
+      "warnings": {
+        "systemPlaylists": "Playlisturile inteligente de sistem sunt gestionate de destinație și vor fi omise.",
+        "invalidChannels": "Canalele cu ID-uri nevalide vor fi omise.",
+        "playlistType": "Playlisturile fără tip vor folosi YouTube.",
+        "channelQuality": "Pentru canalele fără o calitate de descărcare specificată se va folosi calitatea automată.",
+        "syncDepth": "Adâncimea de sincronizare nesuportată a canalelor va fi setată la 50.",
+        "ratings": "Evaluările nevalide vor fi considerate absente.",
+        "dates": "Datele nevalide ale melodiilor vor fi înlocuite cu valorile implicite.",
+        "settings": "Setările necunoscute sau de tip greșit vor fi omise.",
+        "existingTracks": "Melodiile existente își păstrează metadatele și evaluările. Se adaugă marcajele de favorit și evaluările lipsă.",
+        "existingChannels": "Canalele existente își păstrează setările.",
+        "pauseInfo": "Copia nu indică starea de pauză pentru unele canale dezabonate. Copiile noi rămân dezactivate și ascunse, dar ocupă locuri în limita de canale. Consultă ghidul de restaurare pentru recuperare.",
+        "existingRules": "Playlisturile inteligente existente cu același nume își păstrează regulile.",
+        "existingPlaylists": "Playlisturile existente își păstrează setările și pozițiile. Se adaugă doar melodiile lipsă.",
+        "largeLegacy": "Păstrează originalul. Înregistrările mari din copii vechi pot depăși limitele unui export nou."
+      },
       "legacyRecovery": "Această copie mai veche necesită recuperare. Verifică previzualizarea înainte de restaurare. Fișierul original va rămâne neschimbat.",
       "counts": {
         "playlists": "Playlist-uri: {{count}} noi din {{total}}",
@@ -2070,6 +2154,8 @@
       "glowHint": "Ignorat pe ecrane mici, unde efectul consumă mult din procesorul grafic și baterie."
     },
     "twoFactor": {
+      "checking": "Se verifică starea autentificării în doi pași…",
+      "statusFailed": "Nu s-a putut confirma starea autentificării în doi pași. Reîncearcă verificarea fără a repeta modificările.",
       "title": "Autentificare în doi pași",
       "description": "Adaugă un nivel suplimentar de securitate contului tău. Va trebui să introduci un cod din aplicația de autentificare la conectare.",
       "enabled": "Activat",
@@ -2107,6 +2193,9 @@
       "backupCodesRemaining_other": "{{count}} de coduri de rezervă rămase"
     },
     "apiKeys": {
+      "copyManually": "Copierea a eșuat. Selectează cheia de mai sus și copiaz-o manual înainte de a părăsi pagina.",
+      "readFailed": "Nu s-a putut actualiza lista de chei. Cheile afișate pot fi neactualizate.",
+      "neverUsed": "Niciodată",
       "title": "Chei API",
       "createKeyButton": "Creează cheie",
       "description": "Creează chei API pentru widgeturi externe de tablou de bord (cum ar fi Homepage). Cheile sunt compatibile cu formatul widget TubeArchivist.",
@@ -2149,7 +2238,7 @@
         "title": "Normalizare volum",
         "enable": "Normalizează volumul redării",
         "target": "Țintă: {{value}} LUFS",
-        "hint": "Aduce piesele la un volum constant, ca melodiile line și cele puternice să se audă la fel. Afectează doar piesele analizate."
+        "hint": "Aduce piesele la un volum constant, ca melodiile line și cele puternice să se audă la fel. Afectează doar piesele analizate. După ce o piesă a fost nivelată, ecranul rămâne aprins în timpul redării până la închiderea playerului, la fel ca în cazul egalizatorului și al vizualizatorului."
       },
       "audioQuality": {
         "title": "Calitate audio la descărcare",
@@ -2182,7 +2271,8 @@
         "cacheSize": "Dimensiune cache",
         "maxSize": "Dimensiune maximă",
         "clearing": "Se golește...",
-        "clearButton": "Golește cache-ul"
+        "unavailable": "Estimarea memoriei cache pentru fluxuri nu este disponibilă",
+        "clearButton": "Șterge doar fluxurile audio"
       },
       "keepScreenOn": "Menține ecranul aprins în timpul redării",
       "keepScreenOnHint": "Consumă mai multă baterie. Dezactivat implicit; ecranul se poate stinge și muzica continuă."
@@ -2251,15 +2341,9 @@
       "processingFiles_one": "Se procesează {{count}} fișier...",
       "processingFiles_few": "Se procesează {{count}} fișiere...",
       "processingFiles_other": "Se procesează {{count}} de fișiere...",
-      "addedFiles_one": "A fost adăugat {{count}} fișier!",
-      "addedFiles_few": "Au fost adăugate {{count}} fișiere!",
-      "addedFiles_other": "Au fost adăugate {{count}} de fișiere!",
-      "processingAudioFiles_one": "Se procesează {{count}} fișier audio...",
-      "processingAudioFiles_few": "Se procesează {{count}} fișiere audio...",
-      "processingAudioFiles_other": "Se procesează {{count}} de fișiere audio...",
-      "successfullyAdded_one": "A fost adăugat {{count}} fișier din folder!",
-      "successfullyAdded_few": "Au fost adăugate {{count}} fișiere din folder!",
-      "successfullyAdded_other": "Au fost adăugate {{count}} de fișiere din folder!"
+      "importSummary": "Adăugate {{added}} · Omise {{skipped}} · Eșuate {{failed}}",
+      "refreshFailed": "Fișiere salvate. Reîmprospătează lista fără a le importa din nou.",
+      "readFailed": "Lista fișierelor locale nu a putut fi încărcată. Încearcă să o reîmprospătezi."
     },
     "confirmations": {
       "removeFile": "Elimini acest fișier din bibliotecă?",
@@ -2323,6 +2407,7 @@
     }
   },
   "appVersion": {
+    "unavailable": "Starea actualizărilor nu este disponibilă",
     "label": "SoundWave",
     "updateButton": "Actualizare",
     "tooltip": "Actualizare disponibilă",
@@ -2350,11 +2435,14 @@
     "add": "Adaugă o cheie de acces",
     "added": "Cheie de acces adăugată",
     "removed": "Cheie de acces ștearsă",
+    "refreshList": "Reîncarcă lista",
     "addedOn": "Adăugată {{date}}",
     "lastUsed": "Folosită ultima dată {{date}}",
     "neverUsed": "Nefolosită încă",
     "otherAddress": "Creată pentru {{address}}",
     "removeLabel": "Șterge cheia de acces {{name}}",
+    "checkingAvailability": "Se verifică dacă poți adăuga o cheie de acces…",
+    "retryAvailability": "Verifică din nou",
     "unavailableBrowser": "Acest browser nu suportă chei de acces.",
     "unavailableHere": "Cheile de acces necesită deschiderea aplicației de la o adresă HTTPS cu nume de domeniu sau de pe localhost, iar adresa trebuie să fie în SW_HOST sau CORS_ALLOWED_ORIGINS.",
     "addDialog": {
@@ -2372,6 +2460,8 @@
     },
     "errors": {
       "generic": "Ceva nu a mers cu cheia de acces. Te rugăm să încerci din nou.",
+      "availability": "Nu s-a putut verifica dacă poți adăuga o cheie de acces.",
+      "listRefresh": "Nu s-a putut actualiza lista cheilor de acces. Este posibil să nu fie la zi.",
       "passkey_step_up_failed": "Parola sau codul este incorect.",
       "passkey_locked": "Prea multe încercări eșuate. Te rugăm să încerci mai târziu.",
       "passkey_refused": "Cheia de acces nu a fost acceptată.",
@@ -2410,8 +2500,15 @@
       "downloadQueued": "Piesa este în coada de descărcare.",
       "alreadyDownloading": "Această piesă se descarcă deja.",
       "alreadyInLibrary": "Această piesă este deja în biblioteca ta.",
-      "subscribedToPlaylist": "Te-ai abonat. Playlistul apare în scurt timp, iar piesele se descarcă în fundal.",
-      "subscribedToChannel": "Te-ai abonat. Canalul apare în scurt timp, iar piesele se descarcă în fundal."
+      "subscriptionRequested": "Abonare solicitată. Vei vedea aici dacă a reușit."
+    },
+    "subscription": {
+      "created": "Abonat. Sincronizarea automată este activă.",
+      "already_present": "Ești deja abonat la aceasta.",
+      "limit_reached": "Neabonat: ai atins limita de abonamente.",
+      "failed": "Neabonat: YouTube nu a oferit detalii pentru acest link. Verifică-l și încearcă din nou.",
+      "unknown": "Abonarea durează mai mult decât era de așteptat. Verifică mai târziu Canale sau Playlisturi.",
+      "tryAgain": "Încearcă din nou"
     },
     "errors": {
       "refused": "Acest link nu a putut fi adăugat. Verifică dacă se deschide într-un browser, apoi încearcă din nou."
@@ -2475,6 +2572,64 @@
       "hide": "Ascunde",
       "show": "Arată progresul exportului",
       "retryFailed": "Reîncearcă cele eșuate ({{count}})"
+    }
+  },
+  "smartRules": {
+    "fields": {
+      "title": "Titlu",
+      "artist": "Artist",
+      "album": "Album",
+      "genre": "Gen",
+      "channel_name": "Numele canalului",
+      "year": "An",
+      "play_count": "Număr de redări",
+      "last_played": "Ultima redare",
+      "downloaded_date": "Data adăugării",
+      "duration": "Durată (secunde)",
+      "rating": "Evaluare (stele)",
+      "is_favorite": "Este favorită"
+    },
+    "operators": {
+      "contains": "Conține",
+      "not_contains": "Nu conține",
+      "equals": "Este egal cu",
+      "not_equals": "Nu este egal cu",
+      "starts_with": "Începe cu",
+      "ends_with": "Se termină cu",
+      "greater_than": "Mai mare decât",
+      "less_than": "Mai mic decât",
+      "greater_equal": "Mai mare sau egal cu",
+      "less_equal": "Mai mic sau egal cu",
+      "between": "Între",
+      "in_last_days": "În ultimele N zile",
+      "not_in_last_days": "Nu în ultimele N zile",
+      "before_date": "Înainte de dată",
+      "after_date": "După dată",
+      "is_true": "Este adevărat",
+      "is_false": "Este fals",
+      "is_set": "Este completat",
+      "is_not_set": "Nu este completat"
+    },
+    "orderBy": {
+      "title": "Titlu (A-Z)",
+      "-title": "Titlu (Z-A)",
+      "artist": "Artist (A-Z)",
+      "-artist": "Artist (Z-A)",
+      "channel_name": "Canal (A-Z)",
+      "-channel_name": "Canal (Z-A)",
+      "downloaded_date": "Data adăugării (cele mai vechi întâi)",
+      "-downloaded_date": "Data adăugării (cele mai noi întâi)",
+      "play_count": "Număr de redări (cele mai puțin redate)",
+      "-play_count": "Număr de redări (cele mai redate)",
+      "last_played": "Ultima redare (cele mai vechi întâi)",
+      "-last_played": "Ultima redare (cele mai recente)",
+      "duration": "Durată (cele mai scurte întâi)",
+      "-duration": "Durată (cele mai lungi întâi)",
+      "year": "An (cele mai vechi întâi)",
+      "-year": "An (cele mai noi întâi)",
+      "rating": "Evaluare (cele mai mici întâi)",
+      "-rating": "Evaluare (cele mai mari întâi)",
+      "random": "Aleatoriu"
     }
   }
 }

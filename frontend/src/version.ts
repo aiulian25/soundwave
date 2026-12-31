@@ -1,4 +1,3 @@
-// Frontend app version. Keep in sync with backend/config/version.py (APP_VERSION)
-// and bump on every release. Used to cache-bust the fetched translation files so
-// new/changed strings always load after an update instead of serving a stale copy.
-export const APP_VERSION = '1.26.0';
+// Vite derives this translation cache key from the server version or standalone dictionaries.
+declare const __APP_VERSION__: string;
+export const APP_VERSION = __APP_VERSION__;

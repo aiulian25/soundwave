@@ -1,4 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useTrackEdits } from '../hooks/useFavoriteEdits';
+import SmartDraftControls, { smartDefinition, type DraftOptions } from '../components/SmartDraftControls';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   Box,
@@ -23,7 +25,6 @@ import {
   InputLabel,
   Paper,
   Divider,
-  Grid,
 } from '@mui/material';
 import {
   PlayArrow as PlayIcon,
@@ -33,12 +34,12 @@ import {
   AutoAwesome as AutoAwesomeIcon,
   Tune as TuneIcon,
   Remove as RemoveIcon,
-  Preview as PreviewIcon,
 } from '@mui/icons-material';
 import { useTranslation } from 'react-i18next';
 import { formatDuration } from '../utils/formatDuration';
 import { smartPlaylistAPI } from '../api/client';
 import { fetchSmartPlaylistTracks } from '../utils/fetchAll';
+import { ruleWithField, applicableOperators, choiceLabel, operatorTakesSecondValue, operatorTakesValue } from '../utils/smartRules';
 import { ruleErrorsFromResponse, type RuleFieldErrors } from '../utils/smartRuleErrors';
 import TrackActionsMenu from '../components/TrackActionsMenu';
 import TrackTable from '../components/TrackTable';
@@ -63,34 +64,48 @@ export default function SmartPlaylistDetailPage({ setCurrentAudio }: SmartPlayli
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [choices, setChoices] = useState<SmartPlaylistChoices | null>(null);
   const [editingRules, setEditingRules] = useState<SmartPlaylistRule[]>([]);
-  const [editingMatchMode, setEditingMatchMode] = useState<'all' | 'any'>('all');
-  const [editingOrderBy, setEditingOrderBy] = useState('-downloaded_date');
-  const [editingLimit, setEditingLimit] = useState<number | ''>('');
-  const [previewCount, setPreviewCount] = useState<number | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
+  const [options, setOptions] = useState<DraftOptions>({ match_mode: 'all', order_by: '-downloaded_date', limit: '' });
+  const definition = smartDefinition(editingRules, options);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [ruleErrors, setRuleErrors] = useState<RuleFieldErrors[]>([]);
 
-  useEffect(() => {
-    if (playlistId) {
-      loadPlaylist();
-      loadChoices();
-    }
-  }, [playlistId]);
+  const activeList = useRef<string>();
+  const request = useRef<AbortController>();
+  const seed = useRef<number | null>(null);
 
-  const loadPlaylist = async () => {
+  const loadPlaylist = useCallback(async () => {
+    if (!playlistId || activeList.current !== playlistId) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     try {
       setLoading(true);
-      const { playlist: loadedPlaylist, tracks: loadedTracks } = await fetchSmartPlaylistTracks(parseInt(playlistId!));
-      setPlaylist(loadedPlaylist);
-      setTracks(loadedTracks);
+      const result = await fetchSmartPlaylistTracks(Number(playlistId), controller.signal, seed.current);
+      if (controller.signal.aborted) return;
+      seed.current = result.seed;
+      setPlaylist(result.playlist);
+      setTracks(result.tracks);
       setError('');
     } catch (err: any) {
-      console.error('Failed to load smart playlist:', err);
+      if (controller.signal.aborted) return;
       setError(err.response?.data?.detail || t('smartPlaylistDetail.errors.loadFailed'));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  };
+  }, [playlistId, t]);
+
+  useEffect(() => {
+    activeList.current = playlistId;
+    seed.current = null;
+    setEditDialogOpen(false);
+    loadPlaylist();
+    loadChoices();
+    return () => {
+      activeList.current = undefined;
+      request.current?.abort();
+    };
+  }, [playlistId, loadPlaylist]);
+  useTrackEdits(() => { void loadPlaylist(); });
 
   const loadChoices = async () => {
     try {
@@ -117,25 +132,19 @@ export default function SmartPlaylistDetailPage({ setCurrentAudio }: SmartPlayli
     setCurrentAudio(queue[startIndex], queue);
   };
 
-  const handleTrackUpdate = (updatedTrack: Audio) => {
-    // Update the track in the list when updated (e.g., favorite toggled)
-    setTracks(prev =>
-      prev.map(t =>
-        t.youtube_id === updatedTrack.youtube_id ? updatedTrack : t
-      )
-    );
-  };
-
   const openEditDialog = async () => {
     if (!playlist) return;
     
     try {
       const response = await smartPlaylistAPI.get(playlist.id);
+      if (activeList.current !== playlistId) return;
       const fullPlaylist = response.data as SmartPlaylist;
       setEditingRules(fullPlaylist.rules || []);
-      setEditingMatchMode(fullPlaylist.match_mode);
-      setEditingOrderBy(fullPlaylist.order_by);
-      setEditingLimit(fullPlaylist.limit || '');
+      setOptions({
+        match_mode: fullPlaylist.match_mode,
+        order_by: fullPlaylist.order_by,
+        limit: fullPlaylist.limit?.toString() ?? '',
+      });
       setRuleErrors([]);
       setEditDialogOpen(true);
     } catch (err) {
@@ -159,66 +168,27 @@ export default function SmartPlaylistDetailPage({ setCurrentAudio }: SmartPlayli
     setRuleErrors((errors) => errors.map((ruleError, i) => (i === index ? {} : ruleError)));
     setEditingRules(
       editingRules.map((rule, i) =>
-        i === index ? { ...rule, [field]: value } : rule
+        i !== index ? rule : field === 'field' ? ruleWithField(choices, rule, value) : { ...rule, [field]: value }
       )
     );
   };
 
-  const handlePreview = async () => {
-    setPreviewLoading(true);
-    try {
-      const response = await smartPlaylistAPI.preview({
-        rules: editingRules.map(r => ({
-          field: r.field,
-          operator: r.operator,
-          value: r.value,
-          value_2: r.value_2,
-        })),
-        match_mode: editingMatchMode,
-        order_by: editingOrderBy,
-        limit: editingLimit ? parseInt(editingLimit.toString()) : null,
-      });
-      setPreviewCount(response.data.total_count);
-      setRuleErrors([]);
-    } catch (err: any) {
-      console.error('Failed to preview:', err);
-      setRuleErrors(ruleErrorsFromResponse(err.response?.data, t));
-    } finally {
-      setPreviewLoading(false);
-    }
-  };
-
   const handleSaveRules = async () => {
-    if (!playlist) return;
+    if (!playlist || !definition) return;
 
     try {
-      await smartPlaylistAPI.update(playlist.id, {
-        rules: editingRules.map(r => ({
-          field: r.field,
-          operator: r.operator,
-          value: r.value,
-          value_2: r.value_2,
-        })),
-        match_mode: editingMatchMode,
-        order_by: editingOrderBy,
-        limit: editingLimit ? parseInt(editingLimit.toString()) : null,
-      });
+      await smartPlaylistAPI.update(playlist.id, definition);
+      setSaveFailed(false);
       setEditDialogOpen(false);
       setSnackbarMessage(t('smartPlaylistDetail.messages.rulesUpdated'));
       setSnackbarOpen(true);
       loadPlaylist(); // Reload to get updated tracks
     } catch (err: any) {
-      console.error('Failed to save rules:', err);
+      setSaveFailed(true);
       setRuleErrors(ruleErrorsFromResponse(err.response?.data, t));
       setSnackbarMessage(err.response?.data?.limit?.[0] || t('smartPlaylistDetail.errors.saveRulesFailed'));
       setSnackbarOpen(true);
     }
-  };
-
-  const getApplicableOperators = (fieldName: string): string[] => {
-    if (!choices) return [];
-    const fieldType = choices.field_types[fieldName];
-    return choices.operator_groups[fieldType] || [];
   };
 
   if (loading) {
@@ -359,8 +329,8 @@ export default function SmartPlaylistDetailPage({ setCurrentAudio }: SmartPlayli
           renderActions={(track) => (
             <TrackActionsMenu
               track={track}
-              onTrackUpdate={handleTrackUpdate}
-              onTrackDeleted={(deletedTrack) => setTracks(prev => prev.filter(kept => kept.youtube_id !== deletedTrack.youtube_id))}
+              onTrackUpdate={loadPlaylist}
+              onTrackDeleted={loadPlaylist}
             />
           )}
         />
@@ -375,21 +345,6 @@ export default function SmartPlaylistDetailPage({ setCurrentAudio }: SmartPlayli
           </Box>
         </DialogTitle>
         <DialogContent dividers>
-          {/* Match Mode */}
-          <Box sx={{ mb: 3 }}>
-            <FormControl fullWidth size="small">
-              <InputLabel>{t('smartPlaylistDetail.dialog.matchMode')}</InputLabel>
-              <Select
-                value={editingMatchMode}
-                onChange={(e) => setEditingMatchMode(e.target.value as 'all' | 'any')}
-                label={t('smartPlaylistDetail.dialog.matchMode')}
-              >
-                <MenuItem value="all">{t('smartPlaylistDetail.dialog.matchAllRules')}</MenuItem>
-                <MenuItem value="any">{t('smartPlaylistDetail.dialog.matchAnyRules')}</MenuItem>
-              </Select>
-            </FormControl>
-          </Box>
-
           {/* Rules */}
           <Typography variant="subtitle2" sx={{ mb: 1 }}>{t('smartPlaylistDetail.dialog.rules')}</Typography>
           {editingRules.length === 0 ? (
@@ -408,7 +363,7 @@ export default function SmartPlaylistDetailPage({ setCurrentAudio }: SmartPlayli
                       label={t('smartPlaylistDetail.dialog.field')}
                     >
                       {choices?.fields.map((f) => (
-                        <MenuItem key={f.value} value={f.value}>{f.label}</MenuItem>
+                        <MenuItem key={f.value} value={f.value}>{choiceLabel(t, 'fields', f)}</MenuItem>
                       ))}
                     </Select>
                     {ruleErrors[index]?.field && <FormHelperText>{ruleErrors[index].field}</FormHelperText>}
@@ -422,15 +377,15 @@ export default function SmartPlaylistDetailPage({ setCurrentAudio }: SmartPlayli
                       label={t('smartPlaylistDetail.dialog.operator')}
                     >
                       {choices?.operators
-                        .filter((op) => getApplicableOperators(rule.field).includes(op.value))
+                        .filter((op) => applicableOperators(choices, rule.field).includes(op.value))
                         .map((op) => (
-                          <MenuItem key={op.value} value={op.value}>{op.label}</MenuItem>
+                          <MenuItem key={op.value} value={op.value}>{choiceLabel(t, 'operators', op)}</MenuItem>
                         ))}
                     </Select>
                     {ruleErrors[index]?.operator && <FormHelperText>{ruleErrors[index].operator}</FormHelperText>}
                   </FormControl>
 
-                  {!['is_true', 'is_false', 'is_set', 'is_not_set'].includes(rule.operator) && (
+                  {operatorTakesValue(rule.operator) && (
                     <TextField
                       size="small"
                       label={t('smartPlaylistDetail.dialog.value')}
@@ -442,7 +397,7 @@ export default function SmartPlaylistDetailPage({ setCurrentAudio }: SmartPlayli
                     />
                   )}
 
-                  {rule.operator === 'between' && (
+                  {operatorTakesSecondValue(rule.operator) && (
                     <TextField
                       size="small"
                       label={t('smartPlaylistDetail.dialog.to')}
@@ -468,55 +423,12 @@ export default function SmartPlaylistDetailPage({ setCurrentAudio }: SmartPlayli
 
           <Divider sx={{ my: 3 }} />
 
-          {/* Order By and Limit */}
-          <Grid container spacing={2}>
-            <Grid item xs={12} sm={6}>
-              <FormControl fullWidth size="small">
-                <InputLabel>{t('smartPlaylistDetail.dialog.orderBy')}</InputLabel>
-                <Select
-                  value={editingOrderBy}
-                  onChange={(e) => setEditingOrderBy(e.target.value)}
-                  label={t('smartPlaylistDetail.dialog.orderBy')}
-                >
-                  {choices?.order_by_options.map((opt) => (
-                    <MenuItem key={opt.value} value={opt.value}>{opt.label}</MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
-            </Grid>
-            <Grid item xs={12} sm={6}>
-              <TextField
-                fullWidth
-                size="small"
-                label={t('smartPlaylistDetail.dialog.limit')}
-                type="number"
-                value={editingLimit}
-                onChange={(e) => setEditingLimit(e.target.value ? parseInt(e.target.value) : '')}
-                InputProps={{ inputProps: { min: 1 } }}
-              />
-            </Grid>
-          </Grid>
-
-          {/* Preview */}
-          <Box sx={{ mt: 3, display: 'flex', alignItems: 'center', gap: 2 }}>
-            <Button
-              variant="outlined"
-              startIcon={previewLoading ? <CircularProgress size={16} /> : <PreviewIcon />}
-              onClick={handlePreview}
-              disabled={previewLoading}
-            >
-              {t('smartPlaylistDetail.dialog.preview')}
-            </Button>
-            {previewCount !== null && (
-              <Typography variant="body2" color="text.secondary">
-                {t('smartPlaylistDetail.dialog.previewMatchCount', { count: previewCount })}
-              </Typography>
-            )}
-          </Box>
+          {editDialogOpen && <SmartDraftControls choices={choices} options={options} onChange={setOptions}
+            definition={definition} onErrors={setRuleErrors} />}
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setEditDialogOpen(false)}>{t('common.cancel')}</Button>
-          <Button onClick={handleSaveRules} variant="contained">
+          <Button disabled={!definition} onClick={handleSaveRules} variant="contained">
             {t('smartPlaylistDetail.actions.saveRules')}
           </Button>
         </DialogActions>
@@ -528,7 +440,7 @@ export default function SmartPlaylistDetailPage({ setCurrentAudio }: SmartPlayli
         autoHideDuration={4000}
         onClose={() => setSnackbarOpen(false)}
       >
-        <Alert severity="success" onClose={() => setSnackbarOpen(false)}>
+        <Alert severity={saveFailed ? 'error' : 'success'} onClose={() => setSnackbarOpen(false)}>
           {snackbarMessage}
         </Alert>
       </Snackbar>

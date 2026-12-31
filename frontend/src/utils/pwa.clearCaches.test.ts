@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pwaManager } from './pwa';
 
 const ACCOUNT_CACHES = ['soundwave-api-v3', 'soundwave-audio-v3', 'soundwave-stream-v1', 'soundwave-images-v5'];
-const SHELL_CACHE = 'soundwave-v20';
+const SHELL_CACHE = 'soundwave-v21';
 const OLD_SHELL = 'soundwave-v19';
 const LEGACY_ACCOUNT = ['soundwave-api-v1', 'soundwave-audio-v2', 'soundwave-images-v4'];
 const UNRELATED = [

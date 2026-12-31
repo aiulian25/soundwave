@@ -221,7 +221,7 @@ export default function AudioVisualizer({
           drawSpectrum(ctx, data, primaryColor, width, height);
           break;
         case 'oscilloscope':
-          drawOscilloscope(ctx, data, primaryColor, width, height);
+          drawOscilloscope(ctx, data, primaryColor, width, height, showGlow);
           break;
         case 'galaxy':
           drawGalaxy(ctx, data, primaryColor, width, height, timeRef.current);
@@ -296,8 +296,7 @@ function drawBarsClassic(
   for (let i = 0; i < bufferLength; i++) {
     const barHeight = data[i] * height * 0.9;
     const x = i * barWidth;
-    const hue = (i / bufferLength) * 60 + 170;
-    ctx.fillStyle = `hsl(${hue}, 70%, 50%)`;
+    ctx.fillStyle = colors[i % colors.length];
     ctx.fillRect(x, height - barHeight, barWidth - 1, barHeight);
   }
 }
@@ -317,8 +316,7 @@ function drawBarsMirrored(
   for (let i = 0; i < bufferLength; i++) {
     const barHeight = data[i] * height * 0.45;
     const x = i * barWidth;
-    const hue = (i / bufferLength) * 60 + 170;
-    ctx.fillStyle = `hsl(${hue}, 70%, 50%)`;
+    ctx.fillStyle = colors[i % colors.length];
     ctx.fillRect(x, centerY - barHeight, barWidth - 1, barHeight * 2);
   }
 }
@@ -351,8 +349,7 @@ function drawBarsCircular(
       centerX + Math.cos(angle) * (innerRadius + barHeight),
       centerY + Math.sin(angle) * (innerRadius + barHeight)
     );
-    const hue = (i / numBars) * 60 + 170;
-    ctx.strokeStyle = `hsl(${hue}, 70%, 50%)`;
+    ctx.strokeStyle = colors[dataIndex % colors.length];
     ctx.lineWidth = 3;
     ctx.stroke();
   }
@@ -461,8 +458,7 @@ function drawCircleBars(
     ctx.beginPath();
     ctx.moveTo(centerX + Math.cos(angle) * innerR, centerY + Math.sin(angle) * innerR);
     ctx.lineTo(centerX + Math.cos(angle) * (innerR + barH), centerY + Math.sin(angle) * (innerR + barH));
-    const hue = 175 + data[dataIndex] * 30;
-    ctx.strokeStyle = `hsl(${hue}, 70%, 50%)`;
+    ctx.strokeStyle = colors[dataIndex % colors.length];
     ctx.lineWidth = 3;
     ctx.stroke();
   }
@@ -597,7 +593,8 @@ function drawOscilloscope(
   data: number[],
   color: string,
   width: number,
-  height: number
+  height: number,
+  showGlow: boolean
 ) {
   const centerY = height / 2;
   const bufferLength = data.length;
@@ -614,7 +611,7 @@ function drawOscilloscope(
   ctx.lineWidth = 2;
   ctx.stroke();
   
-  // Glow effect
+  if (!showGlow) return;
   ctx.shadowColor = color;
   ctx.shadowBlur = 8;
   ctx.stroke();
@@ -679,9 +676,11 @@ function drawFlower(
       petalLength * 0.2, petalLength * 0.6,
       angle, 0, Math.PI * 2
     );
-    const hue = 175 + (p / petalCount) * 30;
-    ctx.fillStyle = `hsla(${hue}, 70%, 50%, ${0.3 + data[dataIndex] * 0.4})`;
+    ctx.save();
+    ctx.globalAlpha = 0.3 + data[dataIndex] * 0.4;
+    ctx.fillStyle = colors[dataIndex % colors.length];
     ctx.fill();
+    ctx.restore();
   }
 }
 

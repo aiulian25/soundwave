@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react';
+import { providerError } from './providerError';
+import { useState, useLayoutEffect, useRef } from 'react';
 import {
   Box,
   Button,
@@ -48,6 +49,9 @@ interface MetadataResult {
   confidence: number;
 }
 
+const APPLIED_OUTCOME = 'applied';
+const LOW_CONFIDENCE_OUTCOME = 'low_confidence';
+
 interface MetadataEditorProps {
   audio: Audio;
   open: boolean;
@@ -55,7 +59,12 @@ interface MetadataEditorProps {
   onUpdate?: (updatedAudio: Audio) => void;
 }
 
-export default function MetadataEditor({ audio, open, onClose, onUpdate }: MetadataEditorProps) {
+export default function MetadataEditor(props: MetadataEditorProps) {
+  if (!props.open) return null;
+  return <TrackMetadata key={`${props.audio.id}:${props.audio.youtube_id}`} {...props} />;
+}
+
+function TrackMetadata({ audio, open, onClose, onUpdate }: MetadataEditorProps) {
   const { t } = useTranslation();
   const [loading, setLoading] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -74,24 +83,33 @@ export default function MetadataEditor({ audio, open, onClose, onUpdate }: Metad
   const [searchTitle, setSearchTitle] = useState(audio.title);
   const [searchArtist, setSearchArtist] = useState(audio.artist || audio.channel_name || '');
 
-  useEffect(() => {
-    if (open) {
-      setArtist(audio.artist || '');
-      setAlbum(audio.album || '');
-      setYear(audio.year?.toString() || '');
-      setGenre(audio.genre || '');
-      setSearchTitle(audio.title);
-      setSearchArtist(audio.artist || audio.channel_name || '');
-      setResults([]);
-      setError(null);
-      setSuccess(null);
-      setEditMode(false);
+  // Same-track parent updates preserve the form and the save notice.
+  const searchRevision = useRef(0);
+  const saveRevision = useRef(0);
+  useLayoutEffect(() => () => {
+    searchRevision.current++;
+    saveRevision.current++;
+  }, []);
+
+  const invalidateSearch = () => {
+    searchRevision.current++;
+    setSearching(false);
+    setResults([]);
+    setError(null);
+  };
+
+  const reportSave = (status: string | undefined, message: string) => {
+    if (status === 'failed') {
+      setError(t('metadataEditor.errors.tagsFailed'));
+    } else {
+      setSuccess(message);
     }
-  }, [open, audio]);
+  };
 
   const handleSearch = async () => {
     if (!audio.youtube_id) return;
     
+    const request = ++searchRevision.current;
     setSearching(true);
     setError(null);
     setResults([]);
@@ -101,55 +119,65 @@ export default function MetadataEditor({ audio, open, onClose, onUpdate }: Metad
         title: searchTitle,
         artist: searchArtist,
       });
+      if (request !== searchRevision.current) return;
       setResults(response.data.results || []);
       if (response.data.results.length === 0) {
         setError(t('metadataEditor.errors.noMatches'));
       }
     } catch (err) {
-      setError(t('metadataEditor.errors.searchFailed'));
+      if (request !== searchRevision.current) return;
+      setError(t(providerError(err) ?? 'metadataEditor.errors.searchFailed'));
       console.error('Metadata search error:', err);
     } finally {
-      setSearching(false);
+      if (request === searchRevision.current) setSearching(false);
     }
   };
 
   const handleAutoFetch = async () => {
     if (!audio.youtube_id) return;
     
+    const request = ++saveRevision.current;
     setLoading(true);
     setError(null);
     setSuccess(null);
     
     try {
       const response = await audioAPI.autoFetchMetadata(audio.youtube_id);
-      console.log('[MetadataEditor] Auto-fetch response:', response.data);
-      if (response.data.audio) {
-        const updated = response.data.audio;
-        setSuccess(t('metadataEditor.messages.foundMatch', {
-          artist: updated.artist || t('metadataEditor.unknown.artist'),
-          album: updated.album || t('metadataEditor.unknown.album'),
-          year: updated.year || '?',
-        }));
-        onUpdate?.(updated);
-        // Update local state
-        setArtist(updated.artist || '');
-        setAlbum(updated.album || '');
-        setYear(updated.year?.toString() || '');
-        setGenre(updated.genre || '');
-      } else {
-        setError(response.data.message || t('metadataEditor.errors.noMetadataFound'));
+      if (request !== saveRevision.current) return;
+      // Every answer carries the track, so only the stated outcome says whether it changed.
+      const { outcome, audio: updated, best_match: closest } = response.data;
+      if (outcome === LOW_CONFIDENCE_OUTCOME) {
+        setError(t('metadataEditor.errors.lowConfidence', { title: closest?.title ?? '', artist: closest?.artist ?? '' }));
+        return;
       }
+      if (outcome !== APPLIED_OUTCOME || !updated) {
+        setError(t('metadataEditor.errors.noMetadataFound'));
+        return;
+      }
+      reportSave(response.data.tag_status, t('metadataEditor.messages.foundMatch', {
+        artist: updated.artist || t('metadataEditor.unknown.artist'),
+        album: updated.album || t('metadataEditor.unknown.album'),
+        year: updated.year || '?',
+      }));
+      onUpdate?.(updated);
+      // Update local state
+      setArtist(updated.artist || '');
+      setAlbum(updated.album || '');
+      setYear(updated.year?.toString() || '');
+      setGenre(updated.genre || '');
     } catch (err) {
-      setError(t('metadataEditor.errors.autoFetchFailed'));
+      if (request !== saveRevision.current) return;
+      setError(t(providerError(err) ?? 'metadataEditor.errors.autoFetchFailed'));
       console.error('Auto-fetch error:', err);
     } finally {
-      setLoading(false);
+      if (request === saveRevision.current) setLoading(false);
     }
   };
 
   const handleApplyResult = async (result: MetadataResult) => {
     if (!audio.youtube_id || !result.musicbrainz_id) return;
     
+    const request = ++saveRevision.current;
     setLoading(true);
     setError(null);
     setSuccess(null);
@@ -159,10 +187,11 @@ export default function MetadataEditor({ audio, open, onClose, onUpdate }: Metad
       const response = await audioAPI.applyMetadata(audio.youtube_id, {
         musicbrainz_id: result.musicbrainz_id,
       });
+      if (request !== saveRevision.current) return;
       console.log('[MetadataEditor] Apply response:', response.data);
       if (response.data.audio) {
         const updated = response.data.audio;
-        setSuccess(t('metadataEditor.messages.applied', {
+        reportSave(response.data.tag_status, t('metadataEditor.messages.applied', {
           artist: updated.artist || t('metadataEditor.unknown.artist'),
           album: updated.album || t('metadataEditor.unknown.album'),
           year: updated.year || '?',
@@ -174,16 +203,25 @@ export default function MetadataEditor({ audio, open, onClose, onUpdate }: Metad
         setGenre(updated.genre || '');
       }
     } catch (err) {
-      setError(t('metadataEditor.errors.applyFailed'));
+      if (request !== saveRevision.current) return;
+      setError(t(providerError(err) ?? 'metadataEditor.errors.applyFailed'));
       console.error('Apply metadata error:', err);
     } finally {
-      setLoading(false);
+      if (request === saveRevision.current) setLoading(false);
     }
   };
 
   const handleSaveManual = async () => {
     if (!audio.youtube_id) return;
     
+    const releaseYear = year === '' ? null : Number(year);
+    if (releaseYear !== null && !Number.isSafeInteger(releaseYear)) {
+      setSuccess(null);
+      setError(t('metadataEditor.errors.saveFailed'));
+      return;
+    }
+
+    const request = ++saveRevision.current;
     setLoading(true);
     setError(null);
     setSuccess(null);
@@ -192,20 +230,22 @@ export default function MetadataEditor({ audio, open, onClose, onUpdate }: Metad
       const response = await audioAPI.applyMetadata(audio.youtube_id, {
         artist,
         album,
-        year: year ? parseInt(year) : null,
+        year: releaseYear,
         genre,
         source: 'manual',
       });
+      if (request !== saveRevision.current) return;
       if (response.data.audio) {
-        setSuccess(t('metadataEditor.messages.saved'));
+        reportSave(response.data.tag_status, t('metadataEditor.messages.saved'));
         onUpdate?.(response.data.audio);
         setEditMode(false);
       }
     } catch (err) {
+      if (request !== saveRevision.current) return;
       setError(t('metadataEditor.errors.saveFailed'));
       console.error('Save metadata error:', err);
     } finally {
-      setLoading(false);
+      if (request === saveRevision.current) setLoading(false);
     }
   };
 
@@ -239,7 +279,6 @@ export default function MetadataEditor({ audio, open, onClose, onUpdate }: Metad
         {/* Current Track Info */}
         <Box sx={{ mb: 3 }}>
           <Typography variant="subtitle2" color="text.secondary" gutterBottom>
-            Track
             {t('metadataEditor.sections.track')}
           </Typography>
           <ScrollingText variant="body1" fontWeight={500}>
@@ -254,7 +293,6 @@ export default function MetadataEditor({ audio, open, onClose, onUpdate }: Metad
         <Box sx={{ mb: 3, p: 2, bgcolor: 'background.default', borderRadius: 1 }}>
           <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
             <Typography variant="subtitle2" color="text.secondary">
-              Current Metadata
               {t('metadataEditor.sections.currentMetadata')}
             </Typography>
             <Button
@@ -365,14 +403,14 @@ export default function MetadataEditor({ audio, open, onClose, onUpdate }: Metad
             <TextField
               label={t('metadataEditor.fields.title')}
               value={searchTitle}
-              onChange={(e) => setSearchTitle(e.target.value)}
+              onChange={(e) => { invalidateSearch(); setSearchTitle(e.target.value); }}
               size="small"
               fullWidth
             />
             <TextField
               label={t('metadataEditor.fields.artist')}
               value={searchArtist}
-              onChange={(e) => setSearchArtist(e.target.value)}
+              onChange={(e) => { invalidateSearch(); setSearchArtist(e.target.value); }}
               size="small"
               fullWidth
             />

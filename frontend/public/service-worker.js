@@ -1,5 +1,5 @@
 /* eslint-disable no-restricted-globals */
-const CACHE_NAME = 'soundwave-v20';
+const CACHE_NAME = 'soundwave-v21';
 const API_CACHE_NAME = 'soundwave-api-v3';
 const AUDIO_CACHE_NAME = 'soundwave-audio-v3'; // PINNED only: "Make available offline" downloads
 const STREAM_CACHE_NAME = 'soundwave-stream-v1'; // EVICTABLE: casual + prefetched streams
@@ -38,7 +38,11 @@ const CURRENT_CACHES = new Set([CACHE_NAME, API_CACHE_NAME, AUDIO_CACHE_NAME, ST
 
 // The only API responses kept for offline use. Anything else (API keys, 2FA, passkeys,
 // admin lists) goes straight to the network and never reaches Cache Storage.
-const OFFLINE_API_RE = /^\/api\/(v1\/)?(audio\/|playlist\/|channel\/|stats\/|version\/|user\/account\/|user\/config\/)/;
+const OFFLINE_API_RE = /^\/api\/(v1\/)?(audio\/|playlist\/|channel\/|stats\/|user\/account\/|user\/config\/)/;
+
+// Only the page's IndexedDB store can verify the owner of offline lyrics.
+// Both the track and router URLs can return text for different accounts at the same URL.
+const LYRICS_API_RE = /^\/api\/(?:v1\/)?audio\/(?:[^/]+\/)?lyrics(?:\/|$)/;
 
 const OLD_SHAPE_LIST_RE = /^\/api\/(v1\/)?(audio\/list|channel)\/$/;
 
@@ -74,7 +78,8 @@ async function pruneNonOfflineApiEntries() {
   try {
     const cache = await caches.open(API_CACHE_NAME);
     const keys = await cache.keys();
-    const isStale = (pathname) => !OFFLINE_API_RE.test(pathname) || OLD_SHAPE_LIST_RE.test(pathname);
+    const isStale = (pathname) =>
+      !OFFLINE_API_RE.test(pathname) || LYRICS_API_RE.test(pathname) || OLD_SHAPE_LIST_RE.test(pathname);
     await Promise.all(
       keys
         .filter((request) => isStale(new URL(request.url).pathname))
@@ -90,8 +95,9 @@ const STATIC_ASSETS = [
   '/',
   '/index.html',
   '/offline.html',
+  '/assets/offline-summary.js',
   '/manifest.json',
-  '/favicon.ico',
+  '/img/favicon.ico',
   '/locales/en/translation.json',
   '/locales/ro/translation.json',
 ];
@@ -129,6 +135,16 @@ self.addEventListener('activate', (event) => {
   debugLog('[Service Worker] Activating...');
   event.waitUntil(
     deleteCaches((name) => isSoundWaveCache(name) && !CURRENT_CACHES.has(name))
+      .then(async () => {
+        // Drop old branding (including HTML cached as an ICO) without evicting offline covers.
+        if (!(await caches.keys()).includes(IMAGE_CACHE_NAME)) return;
+        const images = await caches.open(IMAGE_CACHE_NAME);
+        for (const request of await images.keys()) {
+          if (/^\/(?:favicon\.ico$|img\/(?:favicon\.ico$|logo\.png$|icons\/))/.test(new URL(request.url).pathname)) {
+            await images.delete(request);
+          }
+        }
+      })
       .then(() => pruneCasualFromPinnedCache())
       .then(() => pruneNonOfflineApiEntries())
       .then(() => {
@@ -163,6 +179,8 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') {
     return;
   }
+
+  if (LYRICS_API_RE.test(url.pathname)) return;
 
   // The app asks with a version per release, so the version installed with the shell answers
   // offline; without it a reload right after an upgrade shows raw translation keys.
@@ -270,6 +288,11 @@ async function networkFirstStrategy(request, cacheName) {
     // Return offline page for navigation requests.
     if (request.mode === 'navigate' || request.destination === 'document') {
       const cache = await caches.open(CACHE_NAME);
+      const path = new URL(request.url).pathname;
+      if (path === '/offline' || path.startsWith('/playlists/')) {
+        const shell = await cache.match('/index.html');
+        if (shell) return shell;
+      }
       const offlinePage = await cache.match('/offline.html');
       if (offlinePage) {
         return offlinePage;
@@ -449,6 +472,15 @@ async function audioCacheFirstStrategy(request) {
   if (cachedResponse) {
     debugLog('[Service Worker] Serving cached audio:', url.pathname);
     
+    // Older FLAC pins have an MP3 header. Preserve the offline bytes and cache key.
+    const disposition = cachedResponse.headers.get('Content-Disposition') || '';
+    if (cachedResponse.headers.get('Content-Type') === 'audio/mpeg' &&
+        /filename\*?=[^;]*\.flac"?(?:;|$)/i.test(disposition)) {
+      const headers = new Headers(cachedResponse.headers);
+      headers.set('Content-Type', 'audio/flac');
+      cachedResponse = new Response(cachedResponse.body, { headers, status: cachedResponse.status });
+    }
+
     // Handle range requests for cached audio (critical for iOS Safari)
     if (rangeHeader) {
       return handleRangeRequest(cachedResponse, rangeHeader);
@@ -569,42 +601,6 @@ async function staleWhileRevalidateStrategy(request, cacheName) {
   return cachedResponse || fetchPromise;
 }
 
-// Push notifications
-self.addEventListener('push', (event) => {
-  debugLog('[Service Worker] Push notification received');
-  
-  const data = event.data ? event.data.json() : {};
-  const title = data.title || 'SoundWave';
-  const options = {
-    body: data.body || 'New content available',
-    icon: '/img/icons/icon-192x192.png',
-    badge: '/img/icons/icon-72x72.png',
-    vibrate: [200, 100, 200],
-    data: data.url || '/',
-    actions: [
-      { action: 'open', title: 'Open' },
-      { action: 'close', title: 'Close' },
-    ],
-  };
-  
-  event.waitUntil(
-    self.registration.showNotification(title, options)
-  );
-});
-
-// Notification click
-self.addEventListener('notificationclick', (event) => {
-  debugLog('[Service Worker] Notification clicked');
-  event.notification.close();
-  
-  if (event.action === 'open' || !event.action) {
-    const urlToOpen = event.notification.data || '/';
-    event.waitUntil(
-      clients.openWindow(urlToOpen)
-    );
-  }
-});
-
 // Message handling for cache management
 self.addEventListener('message', (event) => {
   debugLog('[Service Worker] Message received:', event.data);
@@ -698,12 +694,15 @@ self.addEventListener('message', (event) => {
           let completedItems = 0;
           
           // Helper to send progress updates
-          const sendProgress = (currentItem, status) => {
+          const sendProgress = (currentItem, status, trackNumber = 0) => {
             event.ports[0].postMessage({
               type: 'progress',
               current: completedItems,
               total: totalItems,
               currentItem,
+              itemCode: trackNumber ? 'track' : 'metadata',
+              trackNumber,
+              trackTotal: audioUrls.length,
               status,
               percent: Math.round((completedItems / totalItems) * 100)
             });
@@ -739,14 +738,14 @@ self.addEventListener('message', (event) => {
             const trackNum = i + 1;
             const trackName = `Track ${trackNum}/${audioUrls.length}`;
             
-            sendProgress(trackName, 'downloading');
+            sendProgress(trackName, 'downloading', trackNum);
             
             try {
               // Saving again after an interruption only fetches what is still missing.
               if (await audioCache.match(url)) {
                 results.audioFiles.push(url);
                 completedItems++;
-                sendProgress(trackName, 'done');
+                sendProgress(trackName, 'done', trackNum);
                 continue;
               }
 
@@ -775,7 +774,7 @@ self.addEventListener('message', (event) => {
             }
             
             completedItems++;
-            sendProgress(trackName, results.audioFiles.includes(url) ? 'done' : 'failed');
+            sendProgress(trackName, results.audioFiles.includes(url) ? 'done' : 'failed', trackNum);
           }
           
           debugLog('[Service Worker] Playlist caching complete:', results);

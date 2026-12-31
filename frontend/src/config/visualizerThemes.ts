@@ -368,19 +368,6 @@ export function getLyricsColors(themeId: string, isLightMode: boolean = false, m
   };
 }
 
-// Get color at position for gradient
-export function getGradientColor(scheme: VisualizerColorScheme, position: number, themeColor?: string): string {
-  if (scheme === 'theme' && themeColor) {
-    return themeColor;
-  }
-  
-  const colors = colorSchemeGradients[scheme];
-  if (!colors.length) return themeColor || '#5C6BC0';
-  
-  const index = Math.floor(position * (colors.length - 1));
-  return colors[Math.min(index, colors.length - 1)];
-}
-
 // Get multiple colors for a visualization
 export function getColorArray(scheme: VisualizerColorScheme, count: number, themeColor?: string): string[] {
   if (scheme === 'theme' && themeColor) {
@@ -418,43 +405,11 @@ function interpolateColor(color1: string, color2: string, factor: number): strin
   return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
 }
 
-// Visualizer style display names
-export const visualizerStyleNames: Record<VisualizerStyle, string> = {
-  'bars-classic': 'Bars Classic',
-  'bars-mirrored': 'Bars Mirrored',
-  'bars-circular': 'Bars Circular',
-  'wave-line': 'Wave Line',
-  'wave-fill': 'Wave Fill',
-  'circle-pulse': 'Circle Pulse',
-  'circle-bars': 'Circle Bars',
-  'particles': 'Particles',
-  'dna-helix': 'DNA Helix',
-  'spectrum': 'Spectrum',
-  'oscilloscope': 'Oscilloscope',
-  'galaxy': 'Galaxy',
-  'flower': 'Flower',
-  'matrix-rain': 'Matrix Rain',
-  'aurora': 'Aurora',
-  'radial-bars': 'Radial Metallic ✨',
-};
-
-// Color scheme display names
-export const colorSchemeNames: Record<VisualizerColorScheme, string> = {
-  'theme': 'Theme Color',
-  'rainbow': 'Rainbow',
-  'fire': 'Fire',
-  'ocean': 'Ocean',
-  'neon': 'Neon',
-  'sunset': 'Sunset',
-  'aurora': 'Aurora',
-  'monochrome': 'Monochrome',
-  'purple-blue-green': 'Purple Blue Green',
-};
-
 // Default visualizer theme ID - Radial Metallic (kept from original)
 export const DEFAULT_VISUALIZER_THEME = 'radial-metallic';
 
 // Get theme by ID
 export function getVisualizerTheme(themeId: string): VisualizerTheme {
-  return visualizerThemes.find(t => t.id === themeId) || visualizerThemes[0];
+  const id = themeId === 'rounded-bars' ? DEFAULT_VISUALIZER_THEME : themeId;
+  return visualizerThemes.find(t => t.id === id) ?? visualizerThemes.find(t => t.id === DEFAULT_VISUALIZER_THEME)!;
 }

@@ -1,3 +1,4 @@
+import SmartDraftControls, { smartDefinition, type DraftOptions } from '../components/SmartDraftControls';
 import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -50,6 +51,14 @@ import { useConfirm } from '../components/ConfirmDialog';
 import { smartPlaylistAPI } from '../api/client';
 import { fetchSmartPlaylistTracks } from '../utils/fetchAll';
 import { firstRuleError, ruleErrorsFromResponse } from '../utils/smartRuleErrors';
+import {
+  applicableOperators,
+  choiceLabel,
+  operatorTakesSecondValue,
+  operatorTakesValue,
+  ruleWithField,
+  type RuleDraft,
+} from '../utils/smartRules';
 import type { SmartPlaylist, SmartPlaylistChoices, Audio } from '../types';
 import ScrollToTop from '../components/ScrollToTop';
 
@@ -64,6 +73,12 @@ const RULE_PRESETS = [
   { key: 'shortTracks', rules: [{ field: 'duration', operator: 'less_than', value: '180' }], order_by: 'duration', limit: null },
   { key: 'customRules', rules: [], order_by: '-downloaded_date', limit: null },
 ];
+
+const presetOptions = (index: number): DraftOptions => ({
+  match_mode: 'all',
+  order_by: RULE_PRESETS[index].order_by,
+  limit: RULE_PRESETS[index].limit?.toString() ?? '',
+});
 
 // Icon mapping for smart playlists
 const ICON_MAP: Record<string, React.ReactNode> = {
@@ -90,10 +105,11 @@ export default function SmartPlaylistsPage({ setCurrentAudio }: SmartPlaylistsPa
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [newPlaylistDescription, setNewPlaylistDescription] = useState('');
+  const [options, setOptions] = useState(() => presetOptions(0));
   const [selectedPreset, setSelectedPreset] = useState(0);
   const [customRuleValue, setCustomRuleValue] = useState('');
   const [choices, setChoices] = useState<SmartPlaylistChoices | null>(null);
-  const [customRules, setCustomRules] = useState<Array<{ field: string; operator: string; value: string; value_2?: string }>>([]);
+  const [customRules, setCustomRules] = useState<RuleDraft[]>([]);
   const [snackbar, setSnackbar] = useState<{ open: boolean; message: string; severity: 'success' | 'error' | 'info' }>({
     open: false,
     message: '',
@@ -131,6 +147,7 @@ export default function SmartPlaylistsPage({ setCurrentAudio }: SmartPlaylistsPa
     setNewPlaylistName('');
     setNewPlaylistDescription('');
     setSelectedPreset(0);
+    setOptions(presetOptions(0));
     setCustomRuleValue('');
     setCustomRules([{ field: 'genre', operator: 'contains', value: '' }]);
   };
@@ -140,24 +157,19 @@ export default function SmartPlaylistsPage({ setCurrentAudio }: SmartPlaylistsPa
     setCreateDialogOpen(true);
   };
 
+  const preset = RULE_PRESETS[selectedPreset];
+  const rules = preset.key === 'customRules' ? customRules : preset.rules.map(rule =>
+    ['byGenre', 'byArtist'].includes(preset.key) ? { ...rule, value: customRuleValue.trim() } : rule
+  );
+  const definition = smartDefinition(rules, options);
+
   const handleCreatePlaylist = async () => {
     if (!newPlaylistName.trim()) {
       setSnackbar({ open: true, message: t('smartPlaylists.errors.enterName'), severity: 'error' });
       return;
     }
 
-    const preset = RULE_PRESETS[selectedPreset];
-    let rules = [...preset.rules];
-    
-    // For presets that need a value (genre, artist)
-    if (['byGenre', 'byArtist'].includes(preset.key) && customRuleValue.trim()) {
-      rules = rules.map(r => ({ ...r, value: customRuleValue.trim() }));
-    }
-    
-    // For custom rules mode
-    if (selectedPreset === RULE_PRESETS.length - 1) {
-      rules = customRules.filter(r => r.value.trim() || r.operator === 'is_true' || r.operator === 'is_false');
-    }
+    if (!definition) return;
 
     // Warn if no rules (will match all tracks)
     if (rules.length === 0) {
@@ -172,9 +184,7 @@ export default function SmartPlaylistsPage({ setCurrentAudio }: SmartPlaylistsPa
       const response = await smartPlaylistAPI.create({
         name: newPlaylistName,
         description: newPlaylistDescription,
-        order_by: preset.order_by,
-        limit: preset.limit,
-        rules: rules,
+        ...definition,
       });
       resetCreateDialog();
       setCreateDialogOpen(false);
@@ -507,6 +517,7 @@ export default function SmartPlaylistsPage({ setCurrentAudio }: SmartPlaylistsPa
             value={selectedPreset}
             onChange={(e) => {
               setSelectedPreset(Number(e.target.value));
+              setOptions(presetOptions(Number(e.target.value)));
               setCustomRuleValue('');
             }}
           >
@@ -543,13 +554,13 @@ export default function SmartPlaylistsPage({ setCurrentAudio }: SmartPlaylistsPa
                       value={rule.field}
                       label={t('smartPlaylists.customRules.field')}
                       onChange={(e) => {
-                        const updated = [...customRules];
-                        updated[index].field = e.target.value;
-                        setCustomRules(updated);
+                        setCustomRules(
+                          customRules.map((row, i) => (i === index ? ruleWithField(choices, row, e.target.value) : row)),
+                        );
                       }}
                     >
                       {choices.fields.map((field) => (
-                        <MenuItem key={field.value} value={field.value}>{field.label}</MenuItem>
+                        <MenuItem key={field.value} value={field.value}>{choiceLabel(t, 'fields', field)}</MenuItem>
                       ))}
                     </Select>
                   </FormControl>
@@ -564,12 +575,14 @@ export default function SmartPlaylistsPage({ setCurrentAudio }: SmartPlaylistsPa
                         setCustomRules(updated);
                       }}
                     >
-                      {choices.operators.map((op) => (
-                        <MenuItem key={op.value} value={op.value}>{op.label}</MenuItem>
-                      ))}
+                      {choices.operators
+                        .filter((op) => applicableOperators(choices, rule.field).includes(op.value))
+                        .map((op) => (
+                          <MenuItem key={op.value} value={op.value}>{choiceLabel(t, 'operators', op)}</MenuItem>
+                        ))}
                     </Select>
                   </FormControl>
-                  {!['is_true', 'is_false', 'is_set', 'is_not_set'].includes(rule.operator) && (
+                  {operatorTakesValue(rule.operator) && (
                     <TextField
                       size="small"
                       placeholder={t('smartPlaylists.customRules.value')}
@@ -582,13 +595,22 @@ export default function SmartPlaylistsPage({ setCurrentAudio }: SmartPlaylistsPa
                       sx={{ flex: 1 }}
                     />
                   )}
+                  {operatorTakesSecondValue(rule.operator) && (
+                    <TextField
+                      size="small"
+                      placeholder={t('smartPlaylistDetail.dialog.to')}
+                      value={rule.value_2 || ''}
+                      onChange={(e) => {
+                        setCustomRules(
+                          customRules.map((row, i) => (i === index ? { ...row, value_2: e.target.value } : row)),
+                        );
+                      }}
+                      sx={{ flex: 1 }}
+                    />
+                  )}
                   <IconButton aria-label={t('common.remove')}
                     size="small"
-                    onClick={() => {
-                      const updated = customRules.filter((_, i) => i !== index);
-                      setCustomRules(updated.length ? updated : [{ field: 'genre', operator: 'contains', value: '' }]);
-                    }}
-                    disabled={customRules.length === 1}
+                    onClick={() => setCustomRules(customRules.filter((_, i) => i !== index))}
                   >
                     <RemoveIcon />
                   </IconButton>
@@ -604,13 +626,15 @@ export default function SmartPlaylistsPage({ setCurrentAudio }: SmartPlaylistsPa
             </Box>
           )}
           
+          {createDialogOpen && <SmartDraftControls choices={choices} options={options} onChange={setOptions}
+            definition={definition} />}
           <Alert severity="info" sx={{ mt: 2 }}>
             {t('smartPlaylists.createDialog.info')}
           </Alert>
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setCreateDialogOpen(false)}>{t('common.cancel')}</Button>
-          <Button onClick={handleCreatePlaylist} variant="contained">
+          <Button disabled={!definition} onClick={handleCreatePlaylist} variant="contained">
             {t('smartPlaylists.actions.create')}
           </Button>
         </DialogActions>

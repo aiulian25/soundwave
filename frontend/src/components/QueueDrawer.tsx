@@ -1,3 +1,4 @@
+import { playbackKey } from '../utils/playbackKey';
 /**
  * Queue Drawer Component
  * 
@@ -76,7 +77,7 @@ function QueueDrawer({
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down('md'));
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
-  const focusAfterMove = useRef<{ trackId: number; direction: 'up' | 'down' } | null>(null);
+  const focusAfterMove = useRef<{ index: number; direction: 'up' | 'down' } | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   
   const upcomingTracks = queue.slice(currentIndex + 1);
@@ -117,8 +118,8 @@ function QueueDrawer({
   
   // The same action as dragging, for keyboards and touch. The moved row is rebuilt, so focus is
   // put back on its button, or on the other one when it has just reached the end of the list.
-  const moveTrack = (track: Audio, fromIndex: number, toIndex: number, direction: 'up' | 'down') => {
-    focusAfterMove.current = { trackId: track.id, direction };
+  const moveTrack = (fromIndex: number, toIndex: number, direction: 'up' | 'down') => {
+    focusAfterMove.current = { index: toIndex, direction };
     onReorderTrack(fromIndex, toIndex);
   };
 
@@ -128,7 +129,7 @@ function QueueDrawer({
     focusAfterMove.current = null;
 
     const button = (direction: string) =>
-      document.querySelector<HTMLButtonElement>(`[data-queue-move="${target.trackId}-${direction}"]`);
+      document.querySelector<HTMLButtonElement>(`[data-queue-move="${target.index}-${direction}"]`);
     const same = button(target.direction);
     const other = button(target.direction === 'up' ? 'down' : 'up');
     (same && !same.disabled ? same : other)?.focus();
@@ -148,7 +149,7 @@ function QueueDrawer({
     
     return (
       <ListItem
-        key={`${track.id}-${index}`}
+        key={`${playbackKey(track)}-${index}`}
         draggable={canDrag}
         onDragStart={(e) => handleDragStart(e, index)}
         onDragOver={(e) => handleDragOver(e, index)}
@@ -270,18 +271,18 @@ function QueueDrawer({
             <IconButton
               size="small"
               aria-label={t('player.a11y.moveUp', { title: track.title })}
-              data-queue-move={`${track.id}-up`}
+              data-queue-move={`${index}-up`}
               disabled={index <= currentIndex + 1}
-              onClick={() => moveTrack(track, index, index - 1, 'up')}
+              onClick={() => moveTrack(index, index - 1, 'up')}
             >
               <KeyboardArrowUpIcon fontSize="small" />
             </IconButton>
             <IconButton
               size="small"
               aria-label={t('player.a11y.moveDown', { title: track.title })}
-              data-queue-move={`${track.id}-down`}
+              data-queue-move={`${index}-down`}
               disabled={index >= queue.length - 1}
-              onClick={() => moveTrack(track, index, index + 1, 'down')}
+              onClick={() => moveTrack(index, index + 1, 'down')}
             >
               <KeyboardArrowDownIcon fontSize="small" />
             </IconButton>

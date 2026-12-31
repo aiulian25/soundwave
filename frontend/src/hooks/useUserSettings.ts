@@ -2,8 +2,11 @@
  * Custom hook for managing user settings with backend persistence
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import api from '../api/client';
+import { DEFAULT_VISUALIZER_THEME, getVisualizerTheme } from '../config/visualizerThemes';
+import { readEqualizer } from '../config/equalizer';
+import { dataOwner, pendingLogout } from '../utils/accountData';
 
 export type AudioQuality = 'original' | 'low' | 'medium' | 'high' | 'best';
 
@@ -15,7 +18,6 @@ export interface UserSettings {
   smart_shuffle_enabled: boolean;
   smart_shuffle_history_size: number;
   audio_quality: AudioQuality;
-  items_per_page: number;
   // Visualizer settings
   visualizer_theme: string;
   visualizer_enabled: boolean;
@@ -38,9 +40,7 @@ const DEFAULT_SETTINGS: UserSettings = {
   smart_shuffle_enabled: true,
   smart_shuffle_history_size: 10,
   audio_quality: 'original',
-  items_per_page: 50,
-  // Visualizer defaults - rounded-bars is user favorite
-  visualizer_theme: 'rounded-bars',
+  visualizer_theme: DEFAULT_VISUALIZER_THEME,
   visualizer_enabled: true,
   visualizer_glow: true,
   // Playback defaults
@@ -52,95 +52,168 @@ const DEFAULT_SETTINGS: UserSettings = {
   extra_settings: {},
 };
 
-/** A field an older server omits keeps its intended default instead of becoming undefined. */
-const withDefaults = (fromServer: Partial<UserSettings>): UserSettings => ({ ...DEFAULT_SETTINGS, ...fromServer });
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+
+/** Old rows can predate validation. Recover each field independently without saving on load. */
+function withDefaults(fromServer: Partial<UserSettings>): UserSettings {
+  const result = { ...DEFAULT_SETTINGS, ...fromServer };
+  result.visualizer_theme = getVisualizerTheme(result.visualizer_theme).id;
+  if (!Number.isInteger(result.volume) || result.volume < 0 || result.volume > 100) {
+    result.volume = DEFAULT_SETTINGS.volume;
+  }
+  const history = result.smart_shuffle_history_size;
+  if (!Number.isInteger(history) || history < 5 || history > 50) {
+    result.smart_shuffle_history_size = DEFAULT_SETTINGS.smart_shuffle_history_size;
+  }
+  if (![3, 5, 10].includes(result.seek_duration)) result.seek_duration = DEFAULT_SETTINGS.seek_duration;
+  if (!['none', 'one', 'all'].includes(result.repeat_mode)) result.repeat_mode = DEFAULT_SETTINGS.repeat_mode;
+  for (const key of ['shuffle_enabled', 'smart_shuffle_enabled', 'visualizer_enabled', 'visualizer_glow', 'prefetch_enabled'] as const) {
+    if (typeof result[key] !== 'boolean') result[key] = DEFAULT_SETTINGS[key];
+  }
+  if (typeof result.playback_sync_enabled !== 'boolean') result.playback_sync_enabled = false;
+
+  const extras = isObject(result.extra_settings) ? { ...result.extra_settings } : {};
+  if ('equalizer' in extras) extras.equalizer = readEqualizer(extras.equalizer);
+  if (typeof extras.keep_screen_on !== 'boolean') delete extras.keep_screen_on;
+  if (isObject(extras.normalization)) {
+    const normalization = { ...extras.normalization };
+    if (typeof normalization.enabled !== 'boolean') delete normalization.enabled;
+    if (typeof normalization.targetLufs !== 'number' || ![-14, -16, -18, -23].includes(normalization.targetLufs)) {
+      delete normalization.targetLufs;
+    }
+    extras.normalization = normalization;
+  } else {
+    delete extras.normalization;
+  }
+  result.extra_settings = extras;
+  return result;
+}
+
+type SettingsLoad = { owner: string | null; revision: number };
+export type ConfirmedSettings = SettingsLoad & { extras: UserSettings['extra_settings'] };
+type LoadedSettings = ConfirmedSettings & { playbackSync: boolean };
 
 export const useUserSettings = () => {
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
-  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [restorePending, setRestorePending] = useState(false);
+  const [loaded, setLoaded] = useState<LoadedSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  // The provider stays mounted across sign-ins, including a return to the same owner.
+  const revision = useRef(0);
+  const settingsOwner = useRef<string | null>(null);
+  const invalidateRequests = useCallback(() => { revision.current++; }, []);
+  const isCurrent = useCallback((request: SettingsLoad) =>
+    request.revision === revision.current && request.owner === dataOwner() && !pendingLogout(), []);
+
+  const clearSettings = useCallback(() => {
+    invalidateRequests();
+    settingsOwner.current = null;
+    setRestorePending(false);
+    setLoaded(null);
+    setSettings(DEFAULT_SETTINGS);
+    setError(null);
+    setLoading(false);
+  }, [invalidateRequests]);
+
   // Load settings from backend
-  const loadSettings = useCallback(async () => {
+  const loadSettings = useCallback(async (afterRestore = false) => {
+    invalidateRequests();
+    const request = { owner: dataOwner(), revision: revision.current };
+    // Hide the last account's preferences without changing volume on a same-account refresh.
+    if (settingsOwner.current !== request.owner) setSettings(DEFAULT_SETTINGS);
+    if (afterRestore || settingsOwner.current !== request.owner) setRestorePending(afterRestore);
+    settingsOwner.current = request.owner;
+    setLoaded(null);
     try {
       setLoading(true);
       setError(null);
       const response = await api.get('/user/config/');
-      console.log('[Settings] Loaded from backend:', response.data);
-      const loaded = withDefaults(response.data);
-      setSettings(loaded);
-      setSettingsLoaded(true);
-      return loaded;
+      if (!isCurrent(request)) return null;
+      if (afterRestore && !isObject(response.data?.extra_settings)) {
+        throw new Error('Missing restored preferences');
+      }
+      const config = withDefaults(response.data);
+      setRestorePending(false);
+      setSettings(config);
+      setLoaded({ ...request, extras: config.extra_settings, playbackSync: config.playback_sync_enabled });
+      return config;
     } catch (err: any) {
+      if (!isCurrent(request)) return null;
       console.error('Failed to load user settings:', err);
       setError(err?.message || 'Failed to load settings');
-      // Use defaults on error
-      setSettings(DEFAULT_SETTINGS);
-      setSettingsLoaded(false);
+      if (!afterRestore) setSettings(DEFAULT_SETTINGS);
       return null;
     } finally {
-      setLoading(false);
+      if (request.revision === revision.current) setLoading(false);
     }
-  }, []);
+  }, [invalidateRequests, isCurrent]);
 
   // Save settings to backend
-  const saveSettings = useCallback(async (newSettings: Partial<UserSettings>) => {
+  const saveSettings = useCallback(async (newSettings: Partial<UserSettings>, reloadOnFailure = false) => {
+    if (!loaded || !isCurrent(loaded)) return false;
+    const request = loaded;
     try {
       const response = await api.post('/user/config/', newSettings);
-      setSettings(withDefaults(response.data.config));
+      if (!isCurrent(request)) return false;
+      const config = withDefaults(response.data.config);
+      setSettings(config);
+      setLoaded(previous => previous && {
+        ...previous, extras: config.extra_settings, playbackSync: config.playback_sync_enabled,
+      });
       return true;
     } catch (err: any) {
+      if (!isCurrent(request)) return false;
       console.error('Failed to save user settings:', err);
       setError(err?.message || 'Failed to save settings');
+      if (reloadOnFailure) await loadSettings();
       return false;
     }
-  }, []);
+  }, [loaded, isCurrent, loadSettings]);
 
   // Update a single setting
   const updateSetting = useCallback(async <K extends keyof UserSettings>(
     key: K,
     value: UserSettings[K]
   ) => {
+    // A delayed control can still hold the previous login's callback.
+    if (!loaded || !isCurrent(loaded)) return false;
     // Optimistic update
-    setSettings((prev) => ({ ...prev, [key]: value }));
+    setSettings((prev) => withDefaults({ ...prev, [key]: value }));
     
-    // Save to backend
-    const success = await saveSettings({ [key]: value });
-    
-    // Revert on failure
-    if (!success) {
-      await loadSettings();
-    }
-    
-    return success;
-  }, [saveSettings, loadSettings]);
+    return saveSettings({ [key]: value }, true);
+  }, [loaded, isCurrent, saveSettings]);
 
   // Update extra setting (nested in extra_settings object)
   const updateExtraSetting = useCallback(async (key: string, value: any) => {
-    const newExtraSettings = { ...settings.extra_settings, [key]: value };
+    // Every edit sends all extra settings, including both subscription orders.
+    if (!loaded?.owner || !isCurrent(loaded)) return false;
+    // Player controls know only their own fields. Keep extensions from newer clients.
+    const previous = settings.extra_settings[key];
+    const next = (key === 'equalizer' || key === 'normalization') && isObject(previous) && isObject(value)
+      ? { ...previous, ...value } : value;
+    const newExtraSettings = { ...settings.extra_settings, [key]: next };
     return await updateSetting('extra_settings', newExtraSettings);
-  }, [settings.extra_settings, updateSetting]);
+  }, [loaded, isCurrent, settings.extra_settings, updateSetting]);
 
   // Get extra setting
   const getExtraSetting = useCallback((key: string, defaultValue: any = null) => {
     return settings.extra_settings[key] ?? defaultValue;
   }, [settings.extra_settings]);
 
-  // Load settings on mount - only if authenticated
   useEffect(() => {
-    loadSettings().catch(() => {
-      // Use defaults when unauthenticated
-      setSettings(DEFAULT_SETTINGS);
-      setLoading(false);
-    });
-  }, [loadSettings]);
+    void loadSettings();
+    return invalidateRequests;
+  }, [loadSettings, invalidateRequests]);
 
   return {
     settings,
-    // Off until the account's real preference is known: an opted-out user must send nothing
-    // during the moment the defaults are still showing.
-    playbackSyncEnabled: settingsLoaded && settings.playback_sync_enabled,
+    // Stop immediately on opt-out, but wait for confirmation before starting sync.
+    playbackSyncEnabled: !!loaded?.playbackSync && settings.playback_sync_enabled,
+    confirmedSettings: loaded,
+    restorePending,
     loading,
     error,
     updateSetting,
@@ -148,5 +221,6 @@ export const useUserSettings = () => {
     getExtraSetting,
     saveSettings,
     loadSettings,
+    clearSettings,
   };
 };

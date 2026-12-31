@@ -50,7 +50,9 @@ describe('local file object URLs', () => {
     localFileUrl(localFile('b'));
 
     releaseAllLocalFileUrls();
+    releaseAllLocalFileUrls();
 
     expect(revoke).toHaveBeenCalledTimes(2);
+    expect(revoke).not.toHaveBeenCalledWith(localFileUrl(localFile('a')));
   });
 });

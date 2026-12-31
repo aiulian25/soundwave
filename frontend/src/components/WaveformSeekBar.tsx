@@ -15,15 +15,18 @@ import ChapterMarkers from './ChapterMarkers';
 interface WaveformSeekBarProps {
   currentTime: number;
   duration: number;
-  onSeek: (time: number) => void;
+  onSeek?: (time: number) => void;
+  disabled?: boolean;
   onSeekCommitted: (time: number) => void;
   streamUrl?: string;
   chapters?: Chapter[] | null;
 }
 
 function WaveformSeekBar({
-  currentTime,
+  currentTime: playbackTime,
   duration,
+  disabled = false,
+  streamUrl,
   onSeek,
   onSeekCommitted,
   chapters,
@@ -31,7 +34,9 @@ function WaveformSeekBar({
   const theme = useTheme();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const [isDragging, setIsDragging] = useState(false);
+  const activePointer = useRef<number | null>(null);
+  const [preview, setPreview] = useState<number | null>(null);
+  const currentTime = preview ?? playbackTime;
   const [hoverPosition, setHoverPosition] = useState<number | null>(null);
   const sizeRef = useRef({ width: 0, height: 0 });
 
@@ -148,82 +153,62 @@ function WaveformSeekBar({
     drawWaveform();
   }, [drawWaveform]);
 
-  // Handle mouse/touch interactions
-  const getPositionFromEvent = useCallback((e: React.MouseEvent | React.TouchEvent | MouseEvent | TouchEvent): number => {
-    const container = containerRef.current;
-    if (!container) return 0;
+  // Captured pointers can move outside the bar without a pointerleave event.
+  const positionAt = (event: React.PointerEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || event.clientX < rect.left || event.clientX > rect.right ||
+        event.clientY < rect.top || event.clientY > rect.bottom) return null;
+    return (event.clientX - rect.left) / rect.width;
+  };
 
-    const rect = container.getBoundingClientRect();
-    let clientX: number;
-    
-    if ('touches' in e) {
-      clientX = e.touches[0]?.clientX || (e as TouchEvent).changedTouches?.[0]?.clientX || 0;
-    } else {
-      clientX = (e as MouseEvent).clientX;
-    }
-
-    const x = clientX - rect.left;
-    return Math.max(0, Math.min(1, x / rect.width));
+  const cancelDrag = useCallback(() => {
+    const id = activePointer.current;
+    activePointer.current = null;
+    const bar = containerRef.current;
+    if (id !== null && bar?.hasPointerCapture(id)) bar.releasePointerCapture(id);
+    setPreview(null);
+    setHoverPosition(null);
   }, []);
 
-  const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    setIsDragging(true);
-    const position = getPositionFromEvent(e);
-    const time = position * duration;
-    onSeek(time);
-  }, [duration, onSeek, getPositionFromEvent]);
+  useEffect(() => {
+    cancelDrag();
+  }, [cancelDrag, disabled, streamUrl]);
 
-  const handleMouseMove = useCallback((e: React.MouseEvent) => {
-    const position = getPositionFromEvent(e);
+  const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (disabled || duration <= 0 || event.button !== 0 || !event.isPrimary || activePointer.current !== null) return;
+    const position = positionAt(event);
+    if (position === null) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    activePointer.current = event.pointerId;
+    setPreview(position * duration);
+    onSeek?.(position * duration);
+  };
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (disabled || !event.isPrimary) return;
+    const position = positionAt(event);
+    if (activePointer.current === null) {
+      if (event.pointerType === 'mouse') setHoverPosition(position);
+      return;
+    }
+    if (activePointer.current !== event.pointerId) return;
+    if (position === null) return cancelDrag();
     setHoverPosition(position);
-    
-    if (isDragging) {
-      const time = position * duration;
-      onSeek(time);
-    }
-  }, [isDragging, duration, onSeek, getPositionFromEvent]);
+    setPreview(position * duration);
+    onSeek?.(position * duration);
+  };
 
-  const handleMouseUp = useCallback((e: React.MouseEvent) => {
-    if (isDragging) {
-      const position = getPositionFromEvent(e);
-      const time = position * duration;
-      onSeekCommitted(time);
-      setIsDragging(false);
-    }
-  }, [isDragging, duration, onSeekCommitted, getPositionFromEvent]);
+  const handlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointer.current !== event.pointerId) return;
+    const position = positionAt(event);
+    cancelDrag();
+    if (!disabled && position !== null) onSeekCommitted(position * duration);
+  };
 
-  const handleMouseLeave = useCallback(() => {
-    setHoverPosition(null);
-    if (isDragging) {
-      setIsDragging(false);
-    }
-  }, [isDragging]);
-
-  // Touch handlers
-  const handleTouchStart = useCallback((e: React.TouchEvent) => {
-    setIsDragging(true);
-    const position = getPositionFromEvent(e);
-    const time = position * duration;
-    onSeek(time);
-  }, [duration, onSeek, getPositionFromEvent]);
-
-  const handleTouchMove = useCallback((e: React.TouchEvent) => {
-    if (isDragging) {
-      const position = getPositionFromEvent(e);
-      const time = position * duration;
-      onSeek(time);
-    }
-  }, [isDragging, duration, onSeek, getPositionFromEvent]);
-
-  const handleTouchEnd = useCallback((e: React.TouchEvent) => {
-    if (isDragging) {
-      const position = getPositionFromEvent(e);
-      const time = position * duration;
-      onSeekCommitted(time);
-      setIsDragging(false);
-    }
-  }, [isDragging, duration, onSeekCommitted, getPositionFromEvent]);
+  const handlePointerCancel = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointer.current === null || activePointer.current === event.pointerId) cancelDrag();
+  };
 
   // Format time for hover tooltip
   const formatTime = (seconds: number): string => {
@@ -242,17 +227,18 @@ function WaveformSeekBar({
       {/* Waveform container */}
       <Box
         ref={containerRef}
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseLeave}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
+        data-no-swipe
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerLeave={handlePointerCancel}
+        onPointerCancel={handlePointerCancel}
+        onLostPointerCapture={handlePointerCancel}
         sx={{
+          touchAction: 'none',
           position: 'relative',
           height: 48,
-          cursor: 'pointer',
+          cursor: disabled ? 'default' : 'pointer',
           borderRadius: 1,
           overflow: 'hidden',
           '&:hover': {
@@ -290,7 +276,7 @@ function WaveformSeekBar({
             boxShadow: theme.palette.mode === 'dark' 
               ? '0 0 10px rgba(255, 255, 255, 0.5)'
               : `0 0 10px ${theme.palette.primary.main}40`,
-            opacity: isDragging ? 1 : 0,
+            opacity: preview !== null ? 1 : 0,
             transition: 'opacity 0.2s',
             pointerEvents: 'none',
             zIndex: 2,

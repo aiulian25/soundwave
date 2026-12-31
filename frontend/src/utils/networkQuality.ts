@@ -230,7 +230,7 @@ export class ExponentialBackoff {
   private baseDelay: number;
   private maxDelay: number;
   private failures: number = 0;
-  private lastFailure: number = 0;
+  private nextAttemptAt: number = 0;
   
   constructor(baseDelay: number = 1000, maxDelay: number = 60000) {
     this.baseDelay = baseDelay;
@@ -242,13 +242,13 @@ export class ExponentialBackoff {
    */
   recordFailure(): number {
     this.failures++;
-    this.lastFailure = Date.now();
     
     // Exponential backoff with jitter
     const exponentialDelay = this.baseDelay * Math.pow(2, Math.min(this.failures - 1, 10));
     const jitter = Math.random() * 0.3 * exponentialDelay;
     const delay = Math.min(exponentialDelay + jitter, this.maxDelay);
     
+    this.nextAttemptAt = Date.now() + delay;
     return delay;
   }
   
@@ -256,20 +256,14 @@ export class ExponentialBackoff {
    * Record a success, reset failure count
    */
   recordSuccess(): void {
-    this.failures = 0;
-    this.lastFailure = 0;
+    this.reset();
   }
   
   /**
    * Check if we should attempt now (based on backoff)
    */
   shouldAttempt(): boolean {
-    if (this.failures === 0) return true;
-    
-    const delay = this.baseDelay * Math.pow(2, Math.min(this.failures - 1, 10));
-    const timeSinceFailure = Date.now() - this.lastFailure;
-    
-    return timeSinceFailure >= delay;
+    return this.failures === 0 || Date.now() >= this.nextAttemptAt;
   }
   
   /**
@@ -284,7 +278,7 @@ export class ExponentialBackoff {
    */
   reset(): void {
     this.failures = 0;
-    this.lastFailure = 0;
+    this.nextAttemptAt = 0;
   }
 }
 

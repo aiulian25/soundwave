@@ -2,6 +2,8 @@
  * Offline storage manager using IndexedDB for complex data
  */
 
+import { captureAccountRequest } from './accountRequests';
+
 const DB_NAME = 'soundwave-offline';
 const DB_VERSION = 4; // Increment version to add a store
 const STORES = {
@@ -292,8 +294,8 @@ class OfflineStorageManager {
     return this.get(STORES.LYRICS_TIMING_DRAFTS, youtubeId);
   }
 
-  async removeLyricsTimingDraft(youtubeId: string, expectedDraftId?: string): Promise<void> {
-    if (expectedDraftId === undefined) return this.delete(STORES.LYRICS_TIMING_DRAFTS, youtubeId);
+  async removeLyricsTimingDraft(youtubeId: string, expectedDraftId: string): Promise<void> {
+    if (!expectedDraftId) return;
 
     // A different tab can replace the draft while the server is replying.
     // Compare and delete in one transaction so a write cannot slip between them.
@@ -320,20 +322,26 @@ class OfflineStorageManager {
   /**
    * Lyrics-specific methods for offline access
    */
-  async saveLyrics(youtubeId: string, lyricsData: any): Promise<void> {
-    await this.put(STORES.LYRICS, {
-      youtube_id: youtubeId,
-      ...lyricsData,
-      cachedAt: Date.now(),
+  async saveLyrics(youtubeId: string, lyricsData: any, account = captureAccountRequest()): Promise<void> {
+    // Opening the database can outlive a sign-out. Check inside the write transaction.
+    await this.write(STORES.LYRICS, store => {
+      if (!account?.isCurrent()) return;
+      store.put({ ...lyricsData, youtube_id: youtubeId, owner: account.owner, cachedAt: Date.now() });
     });
   }
 
-  async getLyrics(youtubeId: string): Promise<any> {
-    return await this.get(STORES.LYRICS, youtubeId);
+  async getLyrics(youtubeId: string, account = captureAccountRequest()): Promise<any> {
+    if (!account?.isCurrent()) return undefined;
+    const row = await this.get(STORES.LYRICS, youtubeId);
+    // Older entries have no reliable owner. Treat them as a miss until refreshed.
+    if (!account.isCurrent() || (row && row.owner !== account.owner)) return undefined;
+    return row;
   }
 
-  async removeLyrics(youtubeId: string): Promise<void> {
-    await this.delete(STORES.LYRICS, youtubeId);
+  async removeLyrics(youtubeId: string, account = captureAccountRequest()): Promise<void> {
+    await this.write(STORES.LYRICS, store => {
+      if (account?.isCurrent()) store.delete(youtubeId);
+    });
   }
 }
 

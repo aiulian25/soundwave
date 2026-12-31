@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { offlineStorage } from './offlineStorage';
 import { offlineAudioInventory, removeOfflinePlaylist, saveOfflinePlaylist } from './offlineLibrary';
 
@@ -14,12 +14,14 @@ const WORKER_SOURCE = readFileSync(resolve(__dirname, '../../public/service-work
 const ORIGIN = 'https://soundwave.test';
 const API_CACHE = 'soundwave-api-v3';
 const AUDIO_CACHE = 'soundwave-audio-v3';
-const SHELL_CACHE = 'soundwave-v20';
+const SHELL_CACHE = 'soundwave-v21';
 const IMAGE_CACHE = 'soundwave-images-v5';
 const IMAGE_CACHE_MAX_ENTRIES = Number(WORKER_SOURCE.match(/IMAGE_CACHE_MAX_ENTRIES = (\d+)/)?.[1]);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function fakeCaches(fetchImplementation: (...args: any[]) => Promise<any>) {
+type FetchImplementation = (...args: any[]) => Promise<any>;
+
+function fakeCaches(fetchImplementation: FetchImplementation) {
   const stores = new Map<string, Map<string, unknown>>();
   const keyOf = (key: any) => (typeof key === 'string' ? new URL(key, ORIGIN).href : key.url);
   const open = async (name: string) => {
@@ -55,7 +57,7 @@ function okResponse() {
   return { status: 200, ok: true, clone() { return this; } };
 }
 
-function loadWorker(fetchImplementation: (...args: any[]) => Promise<any>) {
+function loadWorker(fetchImplementation: FetchImplementation) {
   const caches = fakeCaches(fetchImplementation);
   const listeners: Record<string, (event: any) => void> = {};
   const self = {
@@ -112,10 +114,10 @@ function deferred() {
 }
 
 describe('service worker account isolation', () => {
-  let fetchMock: ReturnType<typeof vi.fn>;
+  let fetchMock: Mock<FetchImplementation>;
 
   beforeEach(() => {
-    fetchMock = vi.fn().mockImplementation(async () => okResponse());
+    fetchMock = vi.fn<FetchImplementation>().mockImplementation(async () => okResponse());
   });
 
   it('keeps offline-useful API responses', async () => {
@@ -145,6 +147,32 @@ describe('service worker account isolation', () => {
     paths.forEach((path) => expect(worker.get(path)).toBeUndefined());
     await settle();
     expect(worker.caches.stores.get(API_CACHE)).toBeUndefined();
+  });
+
+  const lyricsPaths = [
+    '/api/audio/X/lyrics/',
+    '/api/v1/audio/X/lyrics/suggestions/?q=test',
+    '/api/audio/X/lyrics/download/?type=txt',
+    '/api/v1/audio/X/lyrics/download/?type=lrc',
+    '/api/audio/lyrics/X/',
+  ];
+
+  it('bypasses unowned lyrics and attachments even if a previous worker cached them', async () => {
+    const worker = loadWorker(fetchMock);
+    const cache = await worker.caches.api.open(API_CACHE);
+    for (const path of lyricsPaths) {
+      await cache.put(path, new Response('previous account'));
+      expect(worker.get(path)).toBeUndefined();
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('prunes legacy lyrics on activation without removing the same track’s metadata', async () => {
+    const worker = loadWorker(fetchMock);
+    const cache = await worker.caches.api.open(API_CACHE);
+    for (const path of [...lyricsPaths, '/api/audio/X/']) await cache.put(path, okResponse());
+    await worker.activate();
+    expect([...worker.caches.stores.get(API_CACHE)!.keys()]).toEqual([`${ORIGIN}/api/audio/X/`]);
   });
 
   it('a response in flight during a clear is not written into the emptied cache', async () => {
@@ -220,6 +248,29 @@ describe('service worker account isolation', () => {
     expect([...worker.caches.stores.keys()]).toEqual([SHELL_CACHE]);
   });
 
+  it('evicts stale branding while keeping offline artwork during activation', async () => {
+    const worker = loadWorker(fetchMock);
+    const cache = await worker.caches.api.open(IMAGE_CACHE);
+    const cover = '/api/audio/X/artwork/';
+    for (const path of ['/favicon.ico', '/img/favicon.ico', '/img/icons/apple-touch-icon.png', cover]) {
+      await cache.put(path, okResponse());
+    }
+    await worker.activate();
+    expect([...worker.caches.stores.get(IMAGE_CACHE)!.keys()]).toEqual([ORIGIN + cover]);
+  });
+
+  it('bypasses version checks offline and prunes old results without losing account data', async () => {
+    const worker = loadWorker(vi.fn().mockRejectedValue(new Error('offline')));
+    const cache = await worker.caches.api.open(API_CACHE);
+    await cache.put('/api/user/account/', okResponse());
+    for (const path of ['/api/version/', '/api/v1/version/?old=1']) {
+      await cache.put(path, okResponse());
+      expect(worker.get(path)).toBeUndefined();
+    }
+    await worker.activate();
+    expect([...worker.caches.stores.get(API_CACHE)!.keys()]).toEqual([`${ORIGIN}/api/user/account/`]);
+  });
+
   it('activation prunes sensitive entries an older version stored, and keeps the rest', async () => {
     const worker = loadWorker(fetchMock);
     const cache = await worker.caches.api.open(API_CACHE);
@@ -238,6 +289,19 @@ describe('service worker account isolation', () => {
 describe('device downloads and explicit offline saves', () => {
   const url = '/api/audio/X/download/';
   const bytes = '0123456789';
+
+  it.each(['flac', 'mp3'])('serves legacy pinned %s with accurate full and range headers', async (ext) => {
+    const worker = loadWorker(async () => { throw new Error('offline'); });
+    const cache = await worker.caches.api.open(AUDIO_CACHE);
+    for (const range of [false, true]) {
+      await cache.put(url, new Response(bytes, { headers: {
+        'Content-Disposition': `attachment; filename="Song.${ext}"`, 'Content-Type': 'audio/mpeg',
+      } }));
+      const response = await worker.get(url, new Headers(range ? { Range: 'bytes=2-4' } : {})) as Response;
+      expect(response.headers.get('Content-Type')).toBe(ext === 'flac' ? 'audio/flac' : 'audio/mpeg');
+      expect(await response.text()).toBe(range ? '234' : bytes);
+    }
+  });
 
   it.each([url, '/api/v1/audio/X/download/'])('returns full and partial files without retaining %s', async (path) => {
     const worker = loadWorker(async (request: Request) => request.headers.has('range')
@@ -272,6 +336,9 @@ describe('device downloads and explicit offline saves', () => {
     const worker = loadWorker(fetchMock);
     const mixes = [1, 2].map(id => ({ id, playlist_id: `PL${id}`, items: [{ audio: { youtube_id: 'X' } }] }));
     let saved: typeof mixes = [];
+    vi.stubGlobal('navigator', { locks: {
+      request: (_name: string, _options: LockOptions, run: (lock: object) => Promise<void>) => run({}),
+    } });
     vi.stubGlobal('caches', worker.caches.api);
     vi.mocked(offlineStorage.getOfflinePlaylists).mockImplementation(async () => saved);
     vi.mocked(offlineStorage.savePlaylist).mockImplementation(async playlist => { saved.push(playlist); });
@@ -317,6 +384,12 @@ describe('service worker offline playlists', () => {
 
     const reply = await worker.message(fill([X, Y]));
 
+    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
+      itemCode: 'metadata', currentItem: 'Playlist metadata', current: 0, total: 3,
+    }));
+    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
+      itemCode: 'track', trackNumber: 2, trackTotal: 2, currentItem: 'Track 2/2', status: 'failed',
+    }));
     expect(lastReply(reply)).toMatchObject({ type: 'complete', success: true, cached: 1, failed: 1, canceled: false });
     expect([...worker.caches.stores.get(AUDIO_CACHE)!.keys()]).toEqual([`${ORIGIN}${X}`]);
   });
@@ -464,7 +537,7 @@ describe('service worker install', () => {
 
     await worker.install();
 
-    for (const path of ['/index.html', '/offline.html', ENTRY_SCRIPT, '/assets/index-abc.css', '/locales/ro/translation.json']) {
+    for (const path of ['/index.html', '/offline.html', '/assets/offline-summary.js', ENTRY_SCRIPT, '/assets/index-abc.css', '/locales/ro/translation.json']) {
       expect(shellEntry(worker, path), path).toBeTruthy();
     }
     expect(worker.self.skipWaiting).toHaveBeenCalled();

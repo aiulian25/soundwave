@@ -12,6 +12,7 @@
  */
 
 import { Audio } from '../types';
+import { captureAccountRequest } from './accountRequests';
 import { downloadFilename } from './exportFilename';
 import { getNetworkInfo, shouldPrefetch, getPrefetchCount, apiBackoffs } from './networkQuality';
 
@@ -20,7 +21,7 @@ import { getNetworkInfo, shouldPrefetch, getPrefetchCount, apiBackoffs } from '.
 const LEGACY_DB_NAME = 'soundwave-audio-cache';
 
 // MUST match the cache names in public/service-worker.js — the SW owns these Cache
-// Storage buckets; reading the wrong name made the offline-cache index always empty.
+// Storage buckets for pinned downloads and casual streams.
 const SW_AUDIO_CACHE_NAME = 'soundwave-audio-v3'; // PINNED downloads
 const SW_STREAM_CACHE_NAME = 'soundwave-stream-v1'; // EVICTABLE casual + prefetched streams
 const SW_API_CACHE_NAME = 'soundwave-api-v3';
@@ -44,7 +45,6 @@ const CACHE_CONFIG = {
 };
 
 class AudioCacheManager {
-  private prefetchQueue: Set<string> = new Set();
   private prefetchingInProgress: Set<string> = new Set();
   private initialized = false;
 
@@ -116,7 +116,7 @@ class AudioCacheManager {
    * Network-aware: respects connection quality and save-data mode. No audio bytes pass
    * through the JS heap — the SW fetches and caches the stream itself.
    */
-  async prefetchTrack(audio: Audio, priority: 'high' | 'normal' | 'low' = 'normal'): Promise<void> {
+  async prefetchTrack(audio: Audio, priority: 'high' | 'normal' | 'low' = 'normal', current = () => true): Promise<void> {
     const youtubeId = audio.youtube_id;
 
     // Skip local files (no youtube_id)
@@ -143,7 +143,7 @@ class AudioCacheManager {
     this.prefetchingInProgress.add(youtubeId);
     try {
       // Already durably available (pinned) — nothing to prefetch.
-      if (await this.isAvailableOffline(youtubeId)) return;
+      if (await this.isAvailableOffline(youtubeId) || !current()) return;
 
       const networkInfo = getNetworkInfo();
       console.log(`[AudioCache] Prefetching (${priority}, network: ${networkInfo.quality}): ${audio.title}`);
@@ -153,23 +153,28 @@ class AudioCacheManager {
       let streamUrl = this.buildDirectUrl(audio);
       if (!streamUrl) {
         const response = await fetch(`/api/audio/${youtubeId}/player/`, { credentials: 'include' });
+        if (!current()) return;
         if (!response.ok) {
           apiBackoffs.prefetch.recordFailure();
           throw new Error('Failed to get stream URL');
         }
         const data = await response.json();
+        if (!current()) return;
         streamUrl = data.stream_url;
         if (!streamUrl) throw new Error('No stream URL returned');
       }
 
       // Already cached as a casual stream? Done.
-      if (await this.isStreamCached(streamUrl)) {
+      const cached = await this.isStreamCached(streamUrl);
+      if (!current()) return;
+      if (cached) {
         apiBackoffs.prefetch.recordSuccess();
         return;
       }
 
       // Have the SW fetch + cache the stream into the evictable STREAM_CACHE.
       const ok = await this.postToServiceWorker({ type: 'PREFETCH_STREAM', url: streamUrl });
+      if (!current()) return;
       if (ok) {
         apiBackoffs.prefetch.recordSuccess();
       } else {
@@ -179,14 +184,13 @@ class AudioCacheManager {
       console.error(`[AudioCache] Failed to prefetch ${audio.title}:`, error);
     } finally {
       this.prefetchingInProgress.delete(youtubeId);
-      this.prefetchQueue.delete(youtubeId);
     }
   }
 
   /**
    * Intelligent prefetch based on queue position and network quality.
    */
-  async prefetchUpcoming(queue: Audio[], currentIndex: number, shuffleEnabled: boolean = false): Promise<void> {
+  async prefetchUpcoming(queue: Audio[], currentIndex: number, shuffleEnabled: boolean = false, current = () => true): Promise<void> {
     if (queue.length === 0) return;
 
     // Get network-aware prefetch count
@@ -211,23 +215,21 @@ class AudioCacheManager {
       }
     }
 
-    // Only add random tracks on good+ connections (not on moderate/poor)
-    if (shuffleEnabled && queue.length > 5 && networkInfo.quality === 'excellent') {
-      const randomIndices = new Set<number>();
-      while (randomIndices.size < Math.min(1, queue.length - currentIndex - 1)) {
-        const randomIndex = Math.floor(Math.random() * queue.length);
-        if (randomIndex !== currentIndex && !tracksToPrefetch.find((t) => t.id === queue[randomIndex].id)) {
-          randomIndices.add(randomIndex);
-        }
+    // Repeated positions can leave no extra track to warm, even in a long queue.
+    if (shuffleEnabled && queue.length > 5 && tracksToPrefetch.length > 0 && networkInfo.quality === 'excellent') {
+      const upcomingIds = new Set(tracksToPrefetch.map(track => track.id));
+      const candidates = queue.filter((track, index) => index !== currentIndex && !upcomingIds.has(track.id));
+      if (candidates.length > 0) {
+        tracksToPrefetch.push(candidates[Math.floor(Math.random() * candidates.length)]);
       }
-      randomIndices.forEach((idx) => tracksToPrefetch.push(queue[idx]));
     }
 
     // Always prefetch one track at a time. Higher-quality networks just prefetch more.
     const fastNetwork = networkInfo.quality === 'excellent' || networkInfo.quality === 'good';
     for (let i = 0; i < tracksToPrefetch.length; i++) {
       const priority = fastNetwork ? (i === 0 ? 'high' : i < 2 ? 'normal' : 'low') : 'high';
-      await this.prefetchTrack(tracksToPrefetch[i], priority);
+      if (!current()) return;
+      await this.prefetchTrack(tracksToPrefetch[i], priority, current);
     }
   }
 
@@ -235,42 +237,28 @@ class AudioCacheManager {
    * Cache statistics for the (evictable) casual stream cache — what the settings UI shows
    * and the "clear cache" button manages. Pinned downloads are managed per-playlist.
    */
-  async getCacheStats(): Promise<{ count: number; totalSize: number }> {
-    let count = 0;
+  async getCacheStats(): Promise<{ count: number; totalSize: number | null }> {
+    if (!window.caches) throw new Error('Cache Storage unavailable');
+    const cache = await caches.open(SW_STREAM_CACHE_NAME);
+    const keys = await cache.keys();
     let totalSize = 0;
-    try {
-      if ('caches' in window) {
-        const cache = await caches.open(SW_STREAM_CACHE_NAME);
-        const keys = await cache.keys();
-        count = keys.length;
-        for (const req of keys) {
-          const res = await cache.match(req);
-          totalSize += res ? Number(res.headers.get('content-length')) || 0 : 0;
-        }
-      }
-    } catch (error) {
-      console.error('[AudioCache] Failed to read cache stats:', error);
+    for (const req of keys) {
+      const length = (await cache.match(req))?.headers.get('content-length');
+      if (!length || !/^\d+$/.test(length)) return { count: keys.length, totalSize: null };
+      totalSize += Number(length);
+      if (!Number.isSafeInteger(totalSize)) return { count: keys.length, totalSize: null };
     }
-    return { count, totalSize };
+    return { count: keys.length, totalSize };
   }
 
-  /** Forget what was known about the previous account's caches. */
-  resetIndex(): void {
-    this.prefetchQueue.clear();
-  }
 
   /**
    * Clear the casual stream cache (does not touch pinned "available offline" downloads).
    */
   async clearCache(): Promise<void> {
-    try {
-      if ('caches' in window) {
-        await caches.delete(SW_STREAM_CACHE_NAME);
-        console.log('[AudioCache] Stream cache cleared');
-      }
-    } catch (error) {
-      console.error('[AudioCache] Failed to clear stream cache:', error);
-    }
+    if (!window.caches) throw new Error('Cache Storage unavailable');
+    // A false result means the bucket was already absent. Rejections reach the caller.
+    await caches.delete(SW_STREAM_CACHE_NAME);
   }
 
   /**
@@ -339,10 +327,11 @@ class AudioCacheManager {
     await cache.delete(download.request);
   }
 
-  async forgetLyricsResponse(youtubeId: string): Promise<void> {
+  async forgetLyricsResponse(youtubeId: string, account = captureAccountRequest()): Promise<void> {
     if (!('caches' in window)) return;
 
     const cache = await caches.open(SW_API_CACHE_NAME);
+    if (!account?.isCurrent()) return;
     await cache.delete(`/api/audio/${youtubeId}/lyrics/`);
   }
 }

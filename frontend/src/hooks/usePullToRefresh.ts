@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 interface Options {
   /** Distance (px) the user must pull before a release triggers a refresh. */
@@ -23,12 +23,11 @@ export function usePullToRefresh(
   onRefresh: () => void | Promise<void>,
   { threshold = 70, maxPull = 110, resistance = 0.5, disabled = false }: Options = {},
 ) {
-  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [root, rootRef] = useState<HTMLDivElement | null>(null);
   const [pullDistance, setPullDistance] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
-    const root = rootRef.current;
     if (!root || disabled) return;
 
     // The actual scrollable element is the app content area (overflow:auto ancestor).
@@ -45,6 +44,11 @@ export function usePullToRefresh(
     const scrollTopOf = () =>
       scroller === window ? window.scrollY : (scroller as HTMLElement).scrollTop;
 
+    let distance = 0;
+    const updateDistance = (next: number) => {
+      distance = next;
+      setPullDistance(next);
+    };
     let startY = 0;
     let pulling = false;
     let active = true; // refreshing guard captured per-effect
@@ -66,50 +70,50 @@ export function usePullToRefresh(
       if (delta > 0 && scrollTopOf() <= 0) {
         // We're pulling the page down from the top — take over from native scroll/overscroll.
         e.preventDefault();
-        setPullDistance(Math.min(delta * resistance, maxPull));
+        updateDistance(Math.min(delta * resistance, maxPull));
       } else if (delta <= 0) {
         pulling = false;
-        setPullDistance(0);
+        updateDistance(0);
       }
     };
 
     const onTouchEnd = async () => {
       if (!pulling) return;
       pulling = false;
-      if (pullDistanceRef.current >= threshold && !refreshing) {
+      if (distance >= threshold && !refreshing && scrollTopOf() <= 0) {
         setRefreshing(true);
-        setPullDistance(threshold);
+        updateDistance(threshold);
         try {
           await onRefresh();
         } finally {
           // onRefresh typically reloads the page; reset defensively if it doesn't.
           setRefreshing(false);
-          setPullDistance(0);
+          updateDistance(0);
         }
       } else {
-        setPullDistance(0);
+        updateDistance(0);
       }
+    };
+
+    const cancel = () => {
+      pulling = false;
+      updateDistance(0);
     };
 
     // touchmove must be non-passive so we can preventDefault the native pull-to-refresh.
     scroller.addEventListener('touchstart', onTouchStart as EventListener, { passive: true });
     scroller.addEventListener('touchmove', onTouchMove as EventListener, { passive: false });
     scroller.addEventListener('touchend', onTouchEnd as EventListener, { passive: true });
-    scroller.addEventListener('touchcancel', onTouchEnd as EventListener, { passive: true });
+    scroller.addEventListener('touchcancel', cancel as EventListener, { passive: true });
 
     return () => {
       active = false;
       scroller.removeEventListener('touchstart', onTouchStart as EventListener);
       scroller.removeEventListener('touchmove', onTouchMove as EventListener);
       scroller.removeEventListener('touchend', onTouchEnd as EventListener);
-      scroller.removeEventListener('touchcancel', onTouchEnd as EventListener);
+      scroller.removeEventListener('touchcancel', cancel as EventListener);
     };
-    // pullDistance is read via a ref inside handlers to avoid re-subscribing each frame.
-  }, [onRefresh, threshold, maxPull, resistance, disabled, refreshing]);
-
-  // Keep a ref of the latest pullDistance for the touchend closure.
-  const pullDistanceRef = useRef(pullDistance);
-  pullDistanceRef.current = pullDistance;
+  }, [root, onRefresh, threshold, maxPull, resistance, disabled, refreshing]);
 
   return { rootRef, pullDistance, refreshing, threshold };
 }

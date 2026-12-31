@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fakes = vi.hoisted(() => ({
   playlists: [] as any[],
@@ -66,6 +66,24 @@ describe('removing a saved playlist', () => {
     fakes.playlists = [playlist(1, 'A', ['X', 'Y']), playlist(2, 'B', ['Y', 'Z'])];
   });
 
+  beforeEach(() => {
+    vi.stubGlobal('navigator', { locks: {
+      request: (_name: string, options: LockOptions, run: (lock: object) => Promise<void>) => {
+        expect(options).toMatchObject({ mode: 'exclusive', ifAvailable: true });
+        return run({});
+      },
+    } });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('leaves pins and manifests alone when cross-tab locks are unavailable', async () => {
+    vi.stubGlobal('navigator', {});
+    const remove = vi.fn();
+    await expect(removeOfflinePlaylist({ id: 1, playlist_id: 'A' }, remove)).rejects.toMatchObject({ reason: 'unsupported' });
+    expect(remove).not.toHaveBeenCalled();
+    expect(fakes.playlists).toHaveLength(2);
+  });
+
   it('keeps audio another saved playlist needs', async () => {
     const removeCached = vi.fn(async () => true);
 
@@ -119,7 +137,7 @@ describe('offline availability', () => {
 
     const [verified] = await verifiedOfflinePlaylists();
 
-    expect(verified.downloaded_count).toBe(1);
+    expect(verified).toMatchObject({ downloaded_count: 1, item_count: 2, progress_percent: 50 });
   });
 
   it('an unknown playlist is absent', async () => {
@@ -144,6 +162,18 @@ describe('offline availability', () => {
 });
 
 describe('offline lyrics', () => {
+  beforeEach(() => {
+    localStorage.setItem('soundwave_data_owner', '1');
+    return () => localStorage.removeItem('soundwave_data_owner');
+  });
+
+  it('does not invalidate the next owner’s cache after a previous write finishes', async () => {
+    const saving = replaceOfflineLyrics('X', { plain_lyrics: 'edit' });
+    localStorage.setItem('soundwave_data_owner', '2');
+    await saving;
+    expect(fakes.steps).toEqual(['save']);
+  });
+
   it('replacing stores the new text and drops the old stored response', async () => {
     await replaceOfflineLyrics('X', { plain_lyrics: 'new' });
 

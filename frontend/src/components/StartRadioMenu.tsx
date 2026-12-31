@@ -5,6 +5,7 @@
  * Allows choosing the radio mode: Track Radio, Artist Radio, etc.
  */
 
+import { useState } from 'react';
 import {
   Menu,
   MenuItem,
@@ -88,8 +89,13 @@ const autoDjCurves: Array<{ curve: RadioCurve; labelKey: string }> = [
   { curve: 'winddown', labelKey: 'radio.autodj.curves.windDown' },
 ];
 
-export default function StartRadioMenu({ anchorEl, open, onClose, track }: StartRadioMenuProps) {
+export default function StartRadioMenu(props: StartRadioMenuProps) {
+  return <MixChoices key={String(props.open)} {...props} />;
+}
+
+function MixChoices({ anchorEl, open, onClose, track }: StartRadioMenuProps) {
   const { t } = useTranslation();
+  const [notice, setNotice] = useState('');
   const { startRadio, isLoading } = useRadio();
   
   const handleStartRadio = async (mode: RadioMode, curve?: RadioCurve) => {
@@ -101,8 +107,14 @@ export default function StartRadioMenu({ anchorEl, open, onClose, track }: Start
       seedChannelId = track.channel_id;
     }
 
-    await startRadio(mode, seedYoutubeId, seedChannelId, 50, curve);
-    onClose();
+    setNotice('');
+    const result = await startRadio(mode, seedYoutubeId, seedChannelId, 50, curve);
+    if (result === 'started') onClose();
+    if (result === 'failed') setNotice('startRadioMenu.failed');
+    if (result === 'empty') {
+      setNotice(mode === 'favorites' ? 'startRadioMenu.noFavorites'
+        : mode === 'autodj' ? 'startRadioMenu.noEnergy' : 'startRadioMenu.empty');
+    }
   };
   
   return (
@@ -118,6 +130,11 @@ export default function StartRadioMenu({ anchorEl, open, onClose, track }: Start
         {t('startRadioMenu.title')}
       </Typography>
       
+      {notice && (
+        <Typography role="alert" color="error" variant="body2" sx={{ px: 2 }}>
+          {t(notice)}
+        </Typography>
+      )}
       {track && (
         <>
           {radioModes

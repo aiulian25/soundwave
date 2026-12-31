@@ -14,7 +14,7 @@ export async function extractMetadata(file: File): Promise<Partial<LocalAudioFil
           const tags = tag.tags;
           const metadata: Partial<LocalAudioFile> = {
             title: tags.title || file.name.replace(/\.[^/.]+$/, ''),
-            artist: tags.artist || 'Unknown Artist',
+            artist: tags.artist || '',
             album: tags.album || '',
             year: tags.year ? parseInt(tags.year) : null,
             genre: tags.genre || '',
@@ -35,7 +35,7 @@ export async function extractMetadata(file: File): Promise<Partial<LocalAudioFil
           // Fallback to basic metadata
           resolve({
             title: file.name.replace(/\.[^/.]+$/, ''),
-            artist: 'Unknown Artist',
+            artist: '',
             album: '',
             year: null,
             genre: '',
@@ -46,7 +46,7 @@ export async function extractMetadata(file: File): Promise<Partial<LocalAudioFil
       // No jsmediatags available, use basic metadata
       resolve({
         title: file.name.replace(/\.[^/.]+$/, ''),
-        artist: 'Unknown Artist',
+        artist: '',
         album: '',
         year: null,
         genre: '',

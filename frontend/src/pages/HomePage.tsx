@@ -1,3 +1,4 @@
+import ReadFailure from '../components/ReadFailure';
 import { Box, Button, Typography, IconButton, LinearProgress, Chip, alpha, Tooltip, CircularProgress } from '@mui/material';
 import AddIcon from '@mui/icons-material/Add';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
@@ -10,10 +11,22 @@ import { pwaManager } from '../utils/pwa';
 import { usePullToRefresh } from '../hooks/usePullToRefresh';
 import type { Audio } from '../types';
 import ScrollingText from '../components/ScrollingText';
+import TrackThumbnail from '../components/TrackThumbnail';
 import { NowPlayingBadge } from '../components/NowPlayingIndicator';
 import { useIsNowPlaying } from '../context/NowPlayingContext';
 import { useAddMusic } from '../context/AddMusicContext';
 import { nowPlayingArtworkSx, nowPlayingItemSx, nowPlayingTitleSx } from '../theme/nowPlaying';
+
+const CONTINUE_LISTENING_ARTWORK_SIZE = 56;
+/** The cards fill their frame; this only sizes the music note shown when there is no image. */
+const CARD_FALLBACK_ICON_BASIS = 96;
+const cardArtworkSx = {
+  width: '100%',
+  height: '100%',
+  borderRadius: 0,
+  boxShadow: 'none',
+  transition: 'transform 0.5s ease',
+};
 
 // Types for homepage data
 interface ContinueListeningItem {
@@ -96,6 +109,7 @@ export default function HomePage({ setCurrentAudio }: HomePageProps) {
   const openAddMusic = useAddMusic();
   const isNowPlaying = useIsNowPlaying();
   const [data, setData] = useState<HomepageData | null>(null);
+  const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -140,7 +154,9 @@ export default function HomePage({ setCurrentAudio }: HomePageProps) {
       
       const response = await statsAPI.homepage();
       setData(response.data);
+      setFailed(false);
     } catch (error) {
+      setFailed(true);
       console.error('Failed to load homepage data:', error);
     } finally {
       setLoading(false);
@@ -233,6 +249,7 @@ export default function HomePage({ setCurrentAudio }: HomePageProps) {
 
   return (
     <Box ref={rootRef} data-testid="home-root" sx={{ pb: 4, position: 'relative' }}>
+      {failed && !refreshing && <ReadFailure retry={loadData} stale={!!data} />}
       {/* Pull-to-refresh indicator (Home only): drag down at the top to update the app */}
       {(pullDistance > 0 || pulling) && (
         <Box
@@ -321,15 +338,10 @@ export default function HomePage({ setCurrentAudio }: HomePageProps) {
                 }}
               >
                 <Box sx={{ position: 'relative', flexShrink: 0 }}>
-                  <Box
-                    sx={{
-                      width: 56,
-                      height: 56,
-                      borderRadius: 2,
-                      backgroundImage: `url(${item.thumbnail_url || '/placeholder.jpg'})`,
-                      backgroundSize: 'cover',
-                      backgroundPosition: 'center',
-                    }}
+                  <TrackThumbnail
+                    src={item.thumbnail_url}
+                    size={CONTINUE_LISTENING_ARTWORK_SIZE}
+                    sx={{ borderRadius: 2, boxShadow: 'none' }}
                   />
                   <IconButton aria-label={t('player.a11y.play')}
                     className="play-button"
@@ -460,16 +472,11 @@ export default function HomePage({ setCurrentAudio }: HomePageProps) {
                       '& .MuiChip-label': { px: 1 },
                     }}
                   />
-                  <Box
+                  <TrackThumbnail
                     className="card-image"
-                    sx={{
-                      width: '100%',
-                      height: '100%',
-                      backgroundImage: `url(${item.thumbnail_url || '/placeholder.jpg'})`,
-                      backgroundSize: 'cover',
-                      backgroundPosition: 'center',
-                      transition: 'transform 0.5s ease',
-                    }}
+                    src={item.thumbnail_url}
+                    size={CARD_FALLBACK_ICON_BASIS}
+                    sx={cardArtworkSx}
                   />
                   <Box
                     sx={{
@@ -574,16 +581,11 @@ export default function HomePage({ setCurrentAudio }: HomePageProps) {
                     ...(isNowPlaying(item.youtube_id) && nowPlayingArtworkSx),
                   }}
                 >
-                  <Box
+                  <TrackThumbnail
                     className="card-image"
-                    sx={{
-                      width: '100%',
-                      height: '100%',
-                      backgroundImage: `url(${item.thumbnail_url || '/placeholder.jpg'})`,
-                      backgroundSize: 'cover',
-                      backgroundPosition: 'center',
-                      transition: 'transform 0.5s ease',
-                    }}
+                    src={item.thumbnail_url}
+                    size={CARD_FALLBACK_ICON_BASIS}
+                    sx={cardArtworkSx}
                   />
                   <Box
                     sx={{
@@ -685,16 +687,11 @@ export default function HomePage({ setCurrentAudio }: HomePageProps) {
                     ...(isNowPlaying(item.youtube_id) && nowPlayingArtworkSx),
                   }}
                 >
-                  <Box
+                  <TrackThumbnail
                     className="card-image"
-                    sx={{
-                      width: '100%',
-                      height: '100%',
-                      backgroundImage: `url(${item.thumbnail_url || '/placeholder.jpg'})`,
-                      backgroundSize: 'cover',
-                      backgroundPosition: 'center',
-                      transition: 'transform 0.5s ease',
-                    }}
+                    src={item.thumbnail_url}
+                    size={CARD_FALLBACK_ICON_BASIS}
+                    sx={cardArtworkSx}
                   />
                   <Box
                     sx={{
@@ -742,7 +739,7 @@ export default function HomePage({ setCurrentAudio }: HomePageProps) {
       )}
 
       {/* Empty State */}
-      {!loading && data && 
+      {!loading && !failed && data &&
         !data.continue_listening?.length && 
         !data.made_for_you?.length && 
         !data.recently_played?.length && 

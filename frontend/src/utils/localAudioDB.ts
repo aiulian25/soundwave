@@ -114,13 +114,16 @@ export class LocalAudioDB {
     const transaction = this.db!.transaction([STORE_NAME], 'readwrite');
     const store = transaction.objectStore(STORE_NAME);
 
-    for (const file of files) {
-      store.put(file);
-    }
-
     return new Promise((resolve, reject) => {
       transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error ?? new DOMException('Import aborted', 'AbortError'));
+      try {
+        for (const file of files) store.put(file);
+      } catch (error) {
+        // A synchronous clone error must roll back earlier queued writes too.
+        transaction.abort();
+        reject(error);
+      }
     });
   }
 

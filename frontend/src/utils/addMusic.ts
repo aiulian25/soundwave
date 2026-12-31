@@ -1,22 +1,28 @@
 import { channelAPI, downloadAPI, playlistAPI } from '../api/client';
+import { trackSubscription } from './subscriptionRequests';
 
 export type AddMusicRequest = { kind: 'track' | 'playlist' | 'channel'; url: string };
 export type AddMusicOutcome =
   | 'downloadQueued'
   | 'alreadyDownloading'
   | 'alreadyInLibrary'
-  | 'subscribedToPlaylist'
-  | 'subscribedToChannel';
+  | 'subscriptionRequested';
 
-/** Sends a link to where it belongs: one track to the download queue, the rest to a subscription. */
+/**
+ * Sends a link to where it belongs: one track to the download queue, the rest to a subscription.
+ * The server only accepts a subscription; a worker creates it later, so it is reported as requested
+ * and followed up (see useSubscriptionOutcomes).
+ */
 export async function addMusic(request: AddMusicRequest): Promise<AddMusicOutcome> {
   if (request.kind === 'playlist') {
-    await playlistAPI.create({ url: request.url });
-    return 'subscribedToPlaylist';
+    const response = await playlistAPI.create({ url: request.url });
+    trackSubscription({ requestId: response.data?.request_id, kind: request.kind, link: request.url });
+    return 'subscriptionRequested';
   }
   if (request.kind === 'channel') {
-    await channelAPI.subscribe({ url: request.url });
-    return 'subscribedToChannel';
+    const response = await channelAPI.subscribe({ url: request.url });
+    trackSubscription({ requestId: response.data?.request_id, kind: request.kind, link: request.url });
+    return 'subscriptionRequested';
   }
 
   const response = await downloadAPI.add({ urls: [request.url], auto_start: true });

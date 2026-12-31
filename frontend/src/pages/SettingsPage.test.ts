@@ -1,4 +1,4 @@
-import { act, createElement } from 'react';
+import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -53,7 +53,7 @@ describe('two-factor settings', () => {
       codeInput().dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-  const openSettings = async (enabled: boolean) => {
+  const openSettings = async (enabled: boolean, strict = false) => {
     server.twoFactorStatus.mockResolvedValue({ data: { enabled, backup_codes_count: 10 } });
     server.twoFactorDisable.mockReset().mockResolvedValue({ data: {} });
     server.twoFactorSetup.mockReset().mockResolvedValue({
@@ -64,13 +64,62 @@ describe('two-factor settings', () => {
     page = document.body.appendChild(document.createElement('div'));
     root = createRoot(page);
     await act(async () => {
-      root.render(createElement(MemoryRouter, null, createElement(SettingsPage)));
+      const settings = createElement(MemoryRouter, null, createElement(SettingsPage));
+      root.render(strict ? createElement(StrictMode, null, settings) : settings);
     });
   };
 
   afterEach(() => {
     act(() => root.unmount());
     page.remove();
+  });
+
+  it('waits for a confirmed status and ignores a late older read', async () => {
+    let finish!: (value: unknown) => void;
+    server.twoFactorStatus.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await openSettings(true, true);
+    expect(button(OPEN_DISABLE_DIALOG)).toBeTruthy();
+    await act(async () => finish({ data: { enabled: false, backup_codes_count: 0 } }));
+    expect(button(ENABLE)).toBeUndefined();
+    expect(button(OPEN_DISABLE_DIALOG)).toBeTruthy();
+  });
+
+  it('offers only a status retry after a pending read fails', async () => {
+    let reject!: () => void;
+    server.twoFactorStatus.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    await openSettings(true);
+    expect(shown()).toContain('settings.twoFactor.checking');
+    expect(button(ENABLE)).toBeUndefined();
+    await act(async () => reject());
+    expect(shown()).toContain('settings.twoFactor.statusFailed');
+    expect(button(ENABLE)).toBeUndefined();
+    await press('common.retry');
+    expect(button(OPEN_DISABLE_DIALOG)).toBeTruthy();
+    expect(server.twoFactorSetup).not.toHaveBeenCalled();
+  });
+
+  it.each([null, { enabled: 'false' }, { enabled: true, backup_codes_count: -1 }])(
+    'gates settings on malformed status %j', async data => {
+      server.twoFactorStatus.mockResolvedValueOnce({ data });
+      await openSettings(false);
+      expect(button('common.retry')).toBeTruthy();
+      expect(button(ENABLE)).toBeUndefined();
+      expect(button(REGENERATE)).toBeUndefined();
+    },
+  );
+
+  it('retains a committed disable and retries only the status', async () => {
+    await openSettings(true);
+    await press(OPEN_DISABLE_DIALOG);
+    await enterCode('123456');
+    server.twoFactorStatus.mockRejectedValueOnce(new Error('offline'));
+    await press(DISABLE);
+    expect(shown()).toContain('settings.alerts.twoFactorDisabled');
+    expect(button(OPEN_DISABLE_DIALOG)).toBeUndefined();
+    server.twoFactorStatus.mockResolvedValueOnce({ data: { enabled: false, backup_codes_count: 0 } });
+    await press('common.retry');
+    expect(button(ENABLE)).toBeTruthy();
+    expect(server.twoFactorDisable).toHaveBeenCalledTimes(1);
   });
 
   it('asks for the password before showing a new secret', async () => {
@@ -114,6 +163,20 @@ describe('two-factor settings', () => {
     expect(server.twoFactorRegenerateCodes).toHaveBeenCalledWith({ code: '123456' });
     for (const code of NEW_CODES) expect(shown()).toContain(code);
     expect(shown()).not.toContain('settings.twoFactor.setupDialog.backToSetup');
+  });
+
+  it('keeps regenerated codes available after a failed refresh', async () => {
+    await openSettings(true);
+    await press(REGENERATE);
+    await enterCode('123456');
+    server.twoFactorStatus.mockRejectedValueOnce(new Error('offline'));
+    await press(CONTINUE);
+    for (const code of NEW_CODES) expect(shown()).toContain(code);
+    expect(shown()).not.toContain('settings.twoFactor.setupDialog.backToSetup');
+    await press('common.close');
+    await press('common.retry');
+    expect(server.twoFactorRegenerateCodes).toHaveBeenCalledTimes(1);
+    expect(button(REGENERATE)).toBeTruthy();
   });
 
   it('keeps asking when the code to regenerate with is wrong', async () => {

@@ -109,7 +109,7 @@ export default function UserProfileCard() {
       if (emailChanged) payload.email = email;
       
       // Add password if username or email changed
-      if ((usernameChanged || emailChanged) && currentPassword.trim()) {
+      if (usernameChanged || emailChanged) {
         payload.current_password = currentPassword;
       }
       // Language for the (possible) confirmation email (APP-10).

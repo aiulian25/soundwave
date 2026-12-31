@@ -1,3 +1,4 @@
+import { playbackKey } from '../utils/playbackKey';
 import { useState, useEffect, useRef } from 'react';
 import type { Audio } from '../types';
 import { audioCache } from '../utils/audioCache';
@@ -30,19 +31,20 @@ export function useStreamUrl(audio: Audio, prefetchEnabled: boolean): StreamReso
   const [streamUrl, setStreamUrl] = useState<string>('');
   const [loadingStream, setLoadingStream] = useState(true);
   const [isCachedPlayback, setIsCachedPlayback] = useState(false);
-  const resolvedAudioIdRef = useRef<number | null>(null);
+  const key = playbackKey(audio);
+  const resolvedAudioIdRef = useRef<string | number | null>(null);
 
   // Reset during render (React's documented "adjust state when a prop changes" pattern) rather
   // than in the effect below: an effect runs after paint, which would hand the previous track's
   // URL to the <audio> element for a frame.
-  if (resolvedAudioIdRef.current !== audio.id) {
-    resolvedAudioIdRef.current = audio.id;
+  if (resolvedAudioIdRef.current !== key) {
+    resolvedAudioIdRef.current = key;
     setStreamUrl('');
     setLoadingStream(true);
     setIsCachedPlayback(false);
   }
 
-  // audio.id is the sole dependency on purpose: the other fields are derived from the same
+  // key is the sole dependency on purpose: the other fields are derived from the same
   // track, and depending on them re-runs the resolution (and its API call) needlessly.
   useEffect(() => {
     let cancelled = false;
@@ -83,7 +85,7 @@ export function useStreamUrl(audio: Audio, prefetchEnabled: boolean): StreamReso
           return;
         }
 
-        if (audio.file_path) {
+        if (audio.file_path && audio.downloaded !== false) {
           if (import.meta.env.DEV) console.log('[Player] → Streaming (SW serves from STREAM_CACHE when available):', audio.title);
           resolve(`/media/${encodeMediaPath(audio.file_path)}`, false);
           if (!cancelled) prefetchInBackground();
@@ -108,8 +110,9 @@ export function useStreamUrl(audio: Audio, prefetchEnabled: boolean): StreamReso
         const data = await response.json();
         if (cancelled) return;
 
+        if (!data.stream_url || data.stream_url === '/media/') return giveUp();
         resolve(data.stream_url, false);
-        if (data.stream_url) prefetchInBackground();
+        prefetchInBackground();
       } catch (error) {
         if (cancelled) return;
         console.error('Failed to fetch stream URL:', error);
@@ -122,7 +125,7 @@ export function useStreamUrl(audio: Audio, prefetchEnabled: boolean): StreamReso
     return () => {
       cancelled = true;
     };
-  }, [audio.id]);
+  }, [key]);
 
   return { streamUrl, loadingStream, isCachedPlayback };
 }

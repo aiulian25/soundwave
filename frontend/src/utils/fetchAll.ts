@@ -59,8 +59,8 @@ export function fetchAllChannels(params: Record<string, any> = {}, signal?: Abor
 }
 
 /** Sends back the seed the first page chose, so a random playlist is one order from end to end. */
-export async function fetchSmartPlaylistTracks(playlistId: number, signal?: AbortSignal) {
-  let seed: number | null = null;
+export async function fetchSmartPlaylistTracks(playlistId: number, signal?: AbortSignal, initialSeed: number | null = null) {
+  let seed = initialSeed;
   let playlist: any = null;
   const tracks = await fetchAllPages(async (params, config) => {
     const seedParam = seed === null ? {} : { seed };
@@ -69,7 +69,7 @@ export async function fetchSmartPlaylistTracks(playlistId: number, signal?: Abor
     playlist = response.data?.playlist;
     return response;
   }, { page_size: SMART_PLAYLIST_PAGE_SIZE }, signal);
-  return { playlist, tracks };
+  return { playlist, tracks, seed };
 }
 
 /** The playlist list is not paginated: one response holds every playlist. */

@@ -30,7 +30,7 @@ import {
   WarningAmber as WarningAmberIcon,
 } from '@mui/icons-material';
 import { usePWA } from '../context/PWAContext';
-import { offlineAudioInventory, removeOfflinePlaylist, removeUnmatchedDownload, verifiedOfflinePlaylists } from '../utils/offlineLibrary';
+import { PlaylistRemovalBlocked, offlineAudioInventory, removeOfflinePlaylist, removeUnmatchedDownload, verifiedOfflinePlaylists } from '../utils/offlineLibrary';
 import type { StoredDownload } from '../utils/audioCache';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -125,7 +125,8 @@ export default function OfflineManagerPage() {
       setConfirmDialog({ open: false });
     } catch (err) {
       console.error('Failed to remove playlist:', err);
-      setFailureNotice(t('offlineManager.errors.removeOfflineDataFailed'));
+      if (err instanceof PlaylistRemovalBlocked) setConfirmDialog({ open: false });
+      setFailureNotice(err instanceof PlaylistRemovalBlocked ? t(`offlineManager.removal.${err.reason}`) : t('offlineManager.errors.removeOfflineDataFailed'));
     }
   };
 
@@ -142,7 +143,12 @@ export default function OfflineManagerPage() {
       console.error('Failed to clear offline playlists:', err);
       // Earlier playlists and some tracks of the failed playlist may already be gone.
       await loadCachedPlaylists();
-      setClearAllDialog('failed');
+      if (err instanceof PlaylistRemovalBlocked) {
+        setClearAllDialog('closed');
+        setFailureNotice(t(`offlineManager.removal.${err.reason}`));
+      } else {
+        setClearAllDialog('failed');
+      }
     }
   };
 
@@ -411,7 +417,6 @@ export default function OfflineManagerPage() {
         open={confirmDialog.open}
         onClose={() => setConfirmDialog({ open: false })}
       >
-        <DialogTitle>Remove Offline Playlist?</DialogTitle>
         <DialogTitle>{t('offlineManager.removeDialog.title')}</DialogTitle>
         <DialogContent>
           <Typography>

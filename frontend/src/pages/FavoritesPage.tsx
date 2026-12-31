@@ -1,3 +1,5 @@
+import ReadFailure from '../components/ReadFailure';
+import { useTrackEdits } from '../hooks/useFavoriteEdits';
 import { useState, useEffect } from 'react';
 import {
   Box,
@@ -23,6 +25,8 @@ interface FavoritesPageProps {
 export default function FavoritesPage({ setCurrentAudio }: FavoritesPageProps) {
   const { t } = useTranslation();
   const [favorites, setFavorites] = useState<Audio[]>([]);
+  useTrackEdits(update => setFavorites(rows => rows.map(update).filter(row => row.is_favorite)));
+  const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState('');
@@ -38,9 +42,10 @@ export default function FavoritesPage({ setCurrentAudio }: FavoritesPageProps) {
       // Filter for favorites on the frontend as backup
       const favoriteFiles = allAudio.filter((audio: Audio) => audio.is_favorite);
       setFavorites(favoriteFiles);
+      setFailed(false);
     } catch (error) {
+      setFailed(true);
       console.error('Failed to load favorites:', error);
-      setFavorites([]);
     } finally {
       setLoading(false);
     }
@@ -148,7 +153,8 @@ export default function FavoritesPage({ setCurrentAudio }: FavoritesPageProps) {
         )}
       </Box>
 
-      {favorites.length === 0 ? (
+      {failed && <ReadFailure retry={loadFavorites} stale={favorites.length > 0} />}
+      {favorites.length === 0 ? !failed && (
         <Box
           sx={{
             display: 'flex',

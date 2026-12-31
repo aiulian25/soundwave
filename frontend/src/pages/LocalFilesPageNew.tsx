@@ -1,3 +1,4 @@
+import { captureAccountRequest } from '../utils/accountRequests';
 import { useState, useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useConfirm } from '../components/ConfirmDialog';
@@ -43,8 +44,11 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
     try {
       const files = await localAudioDB.getAll();
       setAudioFiles(files);
+      return true;
     } catch (error) {
       console.error('Error loading files:', error);
+      setAlert({ severity: 'error', message: t('localFilesNew.alerts.readFailed') });
+      return false;
     }
   };
 
@@ -77,7 +81,7 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
         const localFile: LocalAudioFile = {
           id: `${Date.now()}-${Math.random()}`,
           title: metadata.title || file.name,
-          artist: metadata.artist || t('player.unknownArtist'),
+          artist: metadata.artist ?? '',
           album: metadata.album || '',
           year: metadata.year || null,
           genre: metadata.genre || '',
@@ -100,6 +104,30 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
     return processedFiles;
   };
 
+  const importFiles = async (files: File[], skipped = 0, failed = 0) => {
+    setLoading(true);
+    setAlert({ message: t('localFilesNew.alerts.processingFiles', { count: files.length }), severity: 'info' });
+    let added = 0;
+    try {
+      const processed = await processFiles(files);
+      if (processed.length) {
+        await localAudioDB.addFiles(processed);
+        added = processed.length;
+      }
+    } catch (error) {
+      console.error('Error saving local files:', error);
+    } finally {
+      failed += files.length - added;
+      const summary = t('localFilesNew.alerts.importSummary', { added, skipped, failed });
+      const refreshFailed = added > 0 && !await loadFiles();
+      setAlert({
+        message: refreshFailed ? summary + ' ' + t('localFilesNew.alerts.refreshFailed') : summary,
+        severity: failed || refreshFailed ? 'error' : added ? 'success' : 'info',
+      });
+      setLoading(false);
+    }
+  };
+
   const handleSelectFiles = async () => {
     try {
       const input = document.createElement('input');
@@ -113,16 +141,7 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
         
         if (files.length === 0) return;
 
-        setLoading(true);
-        setAlert({ message: t('localFilesNew.alerts.processingFiles', { count: files.length }), severity: 'info' });
-
-        const processedFiles = await processFiles(files);
-
-        await localAudioDB.addFiles(processedFiles);
-        await loadFiles();
-        
-        setLoading(false);
-        setAlert({ message: t('localFilesNew.alerts.addedFiles', { count: processedFiles.length }), severity: 'success' });
+        await importFiles(files);
       };
 
       input.click();
@@ -162,17 +181,22 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
       setAlert({ message: t('localFilesNew.alerts.scanningFolder'), severity: 'info' });
 
       const audioFiles: File[] = [];
+      let skipped = 0;
+      let failed = 0;
       const audioExtensions = ['.mp3', '.m4a', '.flac', '.wav', '.ogg', '.opus', '.aac', '.wma'];
 
       // Recursive function to scan directory
       async function scanDirectory(dirHandle: any, path = '') {
         for await (const entry of dirHandle.values()) {
           if (entry.kind === 'file') {
-            const file = await entry.getFile();
-            const ext = file.name.toLowerCase().substring(file.name.lastIndexOf('.'));
-            
-            if (audioExtensions.includes(ext)) {
-              audioFiles.push(file);
+            if (!audioExtensions.some(ext => entry.name.toLowerCase().endsWith(ext))) {
+              skipped++;
+              continue;
+            }
+            try {
+              audioFiles.push(await entry.getFile());
+            } catch {
+              failed++;
             }
           } else if (entry.kind === 'directory') {
             // Recursively scan subdirectory
@@ -183,24 +207,13 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
 
       await scanDirectory(dirHandle);
 
-      if (audioFiles.length === 0) {
+      if (!audioFiles.length && !skipped && !failed) {
         setLoading(false);
         setAlert({ message: t('localFilesNew.alerts.noAudioFiles'), severity: 'info' });
         return;
       }
 
-      setAlert({ message: t('localFilesNew.alerts.processingAudioFiles', { count: audioFiles.length }), severity: 'info' });
-
-      const processedFiles = await processFiles(audioFiles);
-
-      await localAudioDB.addFiles(processedFiles);
-      await loadFiles();
-      
-      setLoading(false);
-      setAlert({ 
-        message: t('localFilesNew.alerts.successfullyAdded', { count: processedFiles.length }), 
-        severity: 'success' 
-      });
+      await importFiles(audioFiles, skipped, failed);
     } catch (error: any) {
       console.error('Error selecting folder:', error);
       if (error.name === 'AbortError') {
@@ -214,8 +227,10 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
 
   const handlePlay = async (localFile: LocalAudioFile) => {
     try {
-      // Update play count
+      const account = captureAccountRequest();
+      if (!account || account.owner !== String(accountId)) return;
       await localAudioDB.updatePlayCount(localFile.id);
+      if (!account.isCurrent()) return;
 
       const audioURL = localFileUrl(localFile);
 
@@ -224,10 +239,10 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
         id: parseInt(localFile.id.split('-')[0]) || Date.now(),
         youtube_id: undefined,  // Local files don't have YouTube ID
         title: localFile.title,
-        channel_name: localFile.artist,
+        channel_name: localFile.artist || t('player.unknownArtist'),
         channel_id: '',
         description: `${localFile.album}${localFile.year ? ` (${localFile.year})` : ''}`,
-        thumbnail_url: localFile.coverArt || '/placeholder.jpg',
+        thumbnail_url: localFile.coverArt,
         duration: localFile.duration,
         file_size: localFile.fileSize,
         file_path: audioURL,
@@ -239,7 +254,7 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
         view_count: 0,
         like_count: 0,
         audio_format: localFile.mimeType.split('/')[1] || 'mp3',
-        artist: localFile.artist,
+        artist: localFile.artist || t('player.unknownArtist'),
         album: localFile.album,
         cover_art_url: localFile.coverArt,
       };
@@ -251,10 +266,10 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
           id: parseInt(file.id.split('-')[0]) || Date.now(),
           youtube_id: undefined,
           title: file.title,
-          channel_name: file.artist,
+          channel_name: file.artist || t('player.unknownArtist'),
           channel_id: '',
           description: `${file.album}${file.year ? ` (${file.year})` : ''}`,
-          thumbnail_url: file.coverArt || '/placeholder.jpg',
+          thumbnail_url: file.coverArt,
           duration: file.duration,
           file_size: file.fileSize,
           file_path: fileURL,
@@ -266,7 +281,7 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
           view_count: 0,
           like_count: 0,
           audio_format: file.mimeType.split('/')[1] || 'mp3',
-          artist: file.artist,
+          artist: file.artist || t('player.unknownArtist'),
           album: file.album,
           cover_art_url: file.coverArt,
         };
@@ -286,7 +301,7 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
     try {
       await localAudioDB.delete(id);
       releaseLocalFileUrl(id);
-      await loadFiles();
+      if (!await loadFiles()) return;
       setAlert({ message: t('localFilesNew.alerts.fileRemoved'), severity: 'success' });
     } catch (error) {
       console.error('Error deleting file:', error);
@@ -301,7 +316,7 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
     try {
       await localAudioDB.clear();
       releaseAllLocalFileUrls();
-      await loadFiles();
+      if (!await loadFiles()) return;
       setAlert({ message: t('localFilesNew.alerts.allFilesRemoved'), severity: 'success' });
     } catch (error) {
       console.error('Error clearing library:', error);
@@ -444,7 +459,7 @@ export default function LocalFilesPage({ setCurrentAudio, accountId }: LocalFile
           describe={(file) => ({
             key: file.id,
             title: file.title,
-            subtitle: file.artist,
+            subtitle: file.artist || t('player.unknownArtist'),
             artworkUrl: file.coverArt,
             duration: formatDuration(file.duration),
           })}

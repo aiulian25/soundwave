@@ -1,7 +1,6 @@
 import type { LocalAudioFile } from './localAudioDB';
 
-// One object URL per file for the life of the page. The player keeps using them after the local
-// files page unmounts, so they are released when a file is removed rather than on unmount.
+// Keep URLs across page navigation for the running player. Release them on file removal or account retirement.
 const urlsByFileId = new Map<string, string>();
 
 export function localFileUrl(localFile: LocalAudioFile): string {

@@ -2,8 +2,41 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ExponentialBackoff } from './networkQuality';
 
 describe('ExponentialBackoff', () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('keeps one jittered deadline and respects the prefetch cap after repeated failures', () => {
+    vi.setSystemTime(0);
+    vi.mocked(Math.random).mockReturnValue(0.5);
+    const b = new ExponentialBackoff(5000, 300000);
+    expect(b.recordFailure()).toBe(5750);
+    vi.setSystemTime(5749);
+    expect(b.shouldAttempt()).toBe(false);
+    vi.setSystemTime(5750);
+    expect(b.shouldAttempt()).toBe(true);
+    for (let i = 2; i <= 11; i++) {
+      const start = Date.now();
+      const delay = b.recordFailure();
+      if (i >= 7) expect(delay).toBe(300000);
+      vi.setSystemTime(start + delay - 1);
+      expect(b.shouldAttempt()).toBe(false);
+      vi.setSystemTime(start + delay);
+      expect(b.shouldAttempt()).toBe(true);
+    }
+    expect(Math.random).toHaveBeenCalledTimes(11);
+    b.recordFailure();
+    b.reset();
+    expect(b.shouldAttempt()).toBe(true);
+    expect(b.recordFailure()).toBe(5750);
+    b.recordSuccess();
+    expect(b.shouldAttempt()).toBe(true);
+  });
 
   it('allows the first attempt and starts with no failures', () => {
     const b = new ExponentialBackoff(1000, 60000);

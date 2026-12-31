@@ -5,11 +5,12 @@
  */
 
 import { statsAPI } from '../api/client';
-import { dataOwner } from './accountData';
+import { captureAccountRequest, dataOwner } from './accountRequests';
+import type { Achievement } from '../types';
 import type { FinishedPlay } from './listeningTracker';
 import { offlineStorage } from './offlineStorage';
 
-type AchievementsListener = (achievements: any[]) => void;
+type AchievementsListener = (achievements: Achievement[]) => void;
 type Delivery = 'done' | 'retry' | 'pause';
 
 const failureListeners = new Set<(owner: string | null) => void>();
@@ -41,12 +42,16 @@ function newEventId(): string {
 }
 
 async function deliver(event: OutboxEvent, onAchievements?: AchievementsListener): Promise<Delivery> {
-  const { owner: _owner, ...body } = event;
+  const account = captureAccountRequest();
+  const { owner, ...body } = event;
+  if (!account || owner !== account.owner) return 'pause';
   try {
     const response = await statsAPI.recordListening(body);
+    if (!account.isCurrent()) return 'pause';
     if (response.data?.new_achievements?.length) onAchievements?.(response.data.new_achievements);
     return 'done';
   } catch (error: any) {
+    if (!account.isCurrent()) return 'pause';
     const status = error.response?.status;
     if (PERMANENT_REJECTIONS.has(status)) return 'done';
     // One track can cause a server error. Network, authentication and rate-limit
@@ -56,7 +61,7 @@ async function deliver(event: OutboxEvent, onAchievements?: AchievementsListener
 }
 
 let flushing = false;
-let flushRequested = false;
+let pendingFlush: { listener?: AchievementsListener } | null = null;
 
 async function flushOnce(onAchievements?: AchievementsListener): Promise<void> {
   const owner = dataOwner();
@@ -82,14 +87,15 @@ async function flushOnce(onAchievements?: AchievementsListener): Promise<void> {
 
 /** Try each waiting play once per pass, oldest first, retaining failed plays in place. */
 export async function flushListeningEvents(onAchievements?: AchievementsListener): Promise<void> {
-  flushRequested = true;
+  pendingFlush = { listener: onAchievements };
   if (flushing) return;
 
   flushing = true;
   try {
-    while (flushRequested) {
-      flushRequested = false;
-      await flushOnce(onAchievements);
+    while (pendingFlush) {
+      const { listener } = pendingFlush;
+      pendingFlush = null;
+      await flushOnce(listener);
     }
   } catch (error) {
     console.error('[Listening] Could not deliver waiting events:', error);

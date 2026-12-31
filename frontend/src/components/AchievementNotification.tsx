@@ -147,18 +147,17 @@ export default function AchievementNotification({ achievements, onClose }: Achie
 
           {/* Achievement Name */}
           <Typography variant="h4" sx={{ fontWeight: 700, mb: 1 }}>
-            {currentAchievement.name}
+            {t(`achievements.items.${currentAchievement.achievement_type}.name`, { defaultValue: currentAchievement.name })}
           </Typography>
 
           {/* Description */}
           <Typography variant="body1" color="text.secondary" sx={{ mb: 3 }}>
-            {currentAchievement.description}
+            {t(`achievements.items.${currentAchievement.achievement_type}.description`, { defaultValue: currentAchievement.description })}
           </Typography>
 
           {/* Context (e.g., for Superfan achievement) */}
           {currentAchievement.context && Object.keys(currentAchievement.context).length > 0 && (
             <Typography variant="body2" color="primary.main" sx={{ mb: 3 }}>
-              {currentAchievement.context.artist && `Artist: ${currentAchievement.context.artist}`}
               {currentAchievement.context.artist && t('achievementNotification.contextArtist', { artist: currentAchievement.context.artist })}
             </Typography>
           )}

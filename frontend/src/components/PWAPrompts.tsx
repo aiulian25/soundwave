@@ -31,6 +31,7 @@ const PWAPrompts: React.FC = () => {
   const [showOnlineAlert, setShowOnlineAlert] = React.useState(false);
   const [showInstallAlert, setShowInstallAlert] = React.useState(false);
   const [showUpdateAlert, setShowUpdateAlert] = React.useState(false);
+  const [updateFailed, setUpdateFailed] = React.useState(false);
   const [wasOffline, setWasOffline] = React.useState(false);
 
   // Handle online/offline status
@@ -78,8 +79,14 @@ const PWAPrompts: React.FC = () => {
   };
 
   const handleUpdate = async () => {
-    await updateApp();
-    setShowUpdateAlert(false);
+    setUpdateFailed(false);
+    try {
+      await updateApp();
+      setShowUpdateAlert(false);
+    } catch {
+      // The prompt and its button stay, so the same press tries again.
+      setUpdateFailed(true);
+    }
   };
 
   return (
@@ -203,7 +210,7 @@ const PWAPrompts: React.FC = () => {
               {t('pwa.updateTitle')}
             </Typography>
             <Typography variant="caption">
-              {t('pwa.updateDescription')}
+              {t(updateFailed ? 'pwa.updateFailed' : 'pwa.updateDescription')}
             </Typography>
           </Box>
         </Alert>

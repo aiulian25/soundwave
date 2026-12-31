@@ -40,6 +40,16 @@ async function openProfile(page: Page) {
   return { username, first, last, email, password, submit };
 }
 
+test('profile verification sends every password character, even when all are spaces', async ({ page }) => {
+  const form = await openProfile(page);
+  const password = ' '.repeat(8);
+  await form.username.fill(edit.username);
+  await form.password.fill(password);
+  const request = page.waitForRequest('**/api/user/profile/');
+  await page.getByRole('button', { name: 'Update Profile', exact: true }).click();
+  expect((await request).postDataJSON()).toEqual({ username: edit.username, current_password: password });
+});
+
 test('failed delivery restores the saved profile and a retry replaces only the pending address', async ({ page }) => {
   const form = await openProfile(page);
   const attempts: unknown[] = [];
