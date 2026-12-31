@@ -136,3 +136,42 @@ class AppVersionEndpointTests(TestCase):
     def test_requires_authentication(self):
         response = Client().get('/api/version/')
         self.assertIn(response.status_code, (401, 403))
+
+    @mock.patch('common.update_check._fetch_github')
+    def test_cache_outage_skips_remote_and_preserves_version(self, fetch):
+        for operation in ('get', 'add'):
+            with self.subTest(operation=operation), mock.patch('common.update_check.cache') as store:
+                store.get.return_value = None
+                getattr(store, operation).side_effect = ConnectionError()
+                response = self.client.get('/api/version/')
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response['Cache-Control'], 'no-store')
+                self.assertEqual(response.json()['current_version'], APP_VERSION)
+                self.assertFalse(response.json()['checked'])
+                self.assertFalse(response.json()['update_available'])
+        fetch.assert_not_called()
+
+    @mock.patch('common.update_check._fetch_github')
+    def test_failed_write_keeps_retry_window(self, fetch):
+        for offline in (False, True):
+            cache.clear()
+            fetch.reset_mock()
+            fetch.side_effect = ConnectionError() if offline else None
+            fetch.return_value = dict(latest_version=FUTURE_VERSION, checked=True)
+            with self.subTest(offline=offline), mock.patch('common.update_check.cache', wraps=cache) as store:
+                store.set.side_effect = ConnectionError()
+                self.assertEqual(get_update_info()['checked'], not offline)
+                self.assertFalse(get_update_info()['checked'])
+                fetch.assert_called_once()
+
+    @mock.patch('common.update_check._fetch_github', side_effect=ConnectionError())
+    def test_retry_after_thirty_minutes(self, fetch):
+        with mock.patch('time.time') as clock:
+            clock.return_value = 10000
+            self.assertFalse(get_update_info()['checked'])
+            clock.return_value += 1799
+            self.assertFalse(get_update_info()['checked'])
+            fetch.assert_called_once()
+            clock.return_value += 2
+            self.assertFalse(get_update_info()['checked'])
+            self.assertEqual(fetch.call_count, 2)

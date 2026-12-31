@@ -5,15 +5,18 @@ Run: python manage.py test audio.tests.test_artwork_archive --settings=config.se
 import io
 import shutil
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 from pathlib import Path
-from unittest import mock
+from queue import Queue
+from unittest import mock, skipUnless
 
 import requests
 from django.core.cache import cache
 from django.core.management import call_command
-from django.db import transaction
-from django.test import TestCase, override_settings
+from django.db import connection, transaction
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient
@@ -24,7 +27,7 @@ from audio.models import Audio
 from audio.models_artwork import Artwork
 from channel.models import Channel
 from playlist.models import Playlist, PlaylistItem
-from audio.tasks_artwork import archive_missing_artwork, archive_artwork_task
+from audio.tasks_artwork import _keep_downloaded_image, archive_missing_artwork, archive_artwork_task
 from common.safe_http import FetchedResponse, FetchRefused, REFUSED_UPSTREAM_STATUS
 from user.models import Account
 
@@ -216,6 +219,14 @@ class ClientsNeverLoadTheOriginalTests(ArchiveCase):
             response = browser.get(f'/api/audio/{self.audio.youtube_id}/artwork/')
 
         self.assertEqual(response.status_code, 200)
+
+    def test_export_does_not_retry_a_known_permanent_miss(self):
+        with mock.patch(FETCH, side_effect=_gone()):
+            self.assertIsNone(archive_track_artwork(self.audio))
+        with mock.patch(FETCH) as archive, mock.patch('common.safe_http.fetch_public_url', side_effect=_gone()) as direct:
+            self.assertIsNone(_fetch_cover_art(self.audio, ''))
+            archive.assert_not_called()
+            direct.assert_not_called()
 
     def test_exports_embed_the_kept_copy(self):
         with mock.patch(FETCH, return_value=_served(THUMBNAIL_IMAGE)):
@@ -456,3 +467,87 @@ class KeptArtworkIsRemovedTests(ArchiveCase):
         self.assertIn('Removed 1 file', applied.getvalue())
         self.assertFalse(orphan.exists())
         self.assertEqual(len(self._kept_files()), 3)
+
+    def test_worker_publishes_as_directory_is_listed(self):
+        track = self._track('NEW_ART')
+        real = Path.iterdir
+
+        def publish(folder):
+            with mock.patch(FETCH, return_value=_served(THUMBNAIL_IMAGE)):
+                archive_track_artwork(track)
+            return real(folder)
+
+        with mock.patch.object(Path, 'iterdir', publish):
+            call_command(self.ORPHAN_COMMAND, '--apply', stdout=StringIO())
+        self.assertEqual((self.media_root / stored_artwork(TRACK, track).local_path).read_bytes(), THUMBNAIL_IMAGE)
+
+    def test_publication_after_enumeration_keeps_file(self):
+        row = Artwork.objects.create(audio=self._track('LATE'), artwork_type='audio_thumbnail', source='youtube')
+        path = self.media_root / 'artwork' / f'artwork_{row.pk}.jpg'
+        path.write_bytes(b'orphan')
+        real = Path.is_file
+
+        def publish(candidate):
+            if candidate == path and not Artwork.objects.get(pk=row.pk).local_path:
+                _keep_downloaded_image(row, THUMBNAIL_IMAGE, 'jpg')
+            return real(candidate)
+
+        with mock.patch.object(Path, 'is_file', publish):
+            call_command(self.ORPHAN_COMMAND, '--apply', stdout=StringIO())
+        self.assertEqual(path.read_bytes(), THUMBNAIL_IMAGE)
+
+    def test_failed_removal_does_not_count_bytes(self):
+        path = self.media_root / 'artwork' / 'busy.jpg'
+        path.write_bytes(bytes(1024 * 1024))
+        output = StringIO()
+        with mock.patch.object(Path, 'unlink', side_effect=OSError('busy')):
+            call_command(self.ORPHAN_COMMAND, '--apply', stdout=output)
+        self.assertIn('Removed 0 file(s), 0.0 MB', output.getvalue())
+        self.assertTrue(path.exists())
+
+
+@skipUnless(connection.vendor == 'postgresql', 'Requires independent PostgreSQL transactions')
+class ConcurrentArtworkCleanupTests(TransactionTestCase):
+    def test_cleanup_waits_for_publication_and_removes_only_rolled_back_files(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(override_settings(MEDIA_ROOT=root))
+        owner = Account.objects.create_user('publisher', 'publisher@test.local')
+        pids = Queue()
+
+        def clean():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute('SELECT pg_backend_pid()')
+                    pids.put(cursor.fetchone()[0])
+                call_command('remove_orphan_artwork', '--apply', stdout=StringIO())
+            finally:
+                connection.close()
+
+        for rollback in (False, True):
+            track = Audio.objects.create(owner=owner, youtube_id=f'ART{rollback}', title='Track', channel_id='UC',
+                                         channel_name='C', duration=1, published_date=timezone.now(),
+                                         thumbnail_url=THUMBNAIL_LINK, file_path='', file_size=0)
+            with ThreadPoolExecutor(1) as pool:
+                with transaction.atomic(), connection.cursor() as cursor:
+                    if rollback:
+                        row = Artwork.objects.create(audio=track, artwork_type='audio_thumbnail', source='youtube')
+                        _keep_downloaded_image(row, THUMBNAIL_IMAGE, 'jpg')
+                    else:
+                        with mock.patch(FETCH, return_value=_served(THUMBNAIL_IMAGE)):
+                            archive_track_artwork(track)
+                    path = root / Artwork.objects.get(audio=track).local_path
+                    self.assertTrue(path.is_file())
+                    future = pool.submit(clean)
+                    worker = pids.get(timeout=5)
+                    deadline = time.monotonic() + 5
+                    while True:
+                        cursor.execute('SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))', [worker])
+                        if cursor.fetchone()[0]:
+                            break
+                        if future.done() or time.monotonic() > deadline:
+                            self.fail('Cleanup did not wait for artwork publication')
+                        time.sleep(0.01)
+                    transaction.set_rollback(rollback)
+                future.result(timeout=5)
+            self.assertEqual(path.exists(), not rollback)
+            self.assertEqual(Artwork.objects.filter(audio=track).exists(), not rollback)

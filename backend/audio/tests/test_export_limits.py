@@ -13,6 +13,7 @@ import zipfile
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from io import BytesIO
 from pathlib import Path
 from queue import Queue
 from unittest import mock, skipUnless
@@ -30,9 +31,12 @@ from audio.export_limits import (
     SYNC_SLOT,
     ExportRefused,
     estimated_export_bytes,
+    new_scratch_dir,
     refuse_if_no_room,
+    removable_orphan_dirs,
     remove_scratch_dir,
     take_slot,
+    release_slot,
 )
 from audio.models import Audio
 from audio.models_export import (
@@ -180,7 +184,7 @@ class SlotTests(ExportTestCase):
         self.assertIsNotNone(second)
         self.assertIsNone(take_slot(SYNC_SLOT, 2, 60))
 
-        cache.delete(first)
+        release_slot(first)
         self.assertIsNotNone(take_slot(SYNC_SLOT, 2, 60))
 
     def test_job_and_request_slots_are_separate(self):
@@ -190,6 +194,83 @@ class SlotTests(ExportTestCase):
 
 
 class ScratchSafetyTests(ExportTestCase):
+    def test_failed_marker_write_removes_new_directory(self):
+        with mock.patch('common.scratch.Signer.sign', side_effect=OSError(errno.ENOSPC, 'full')):
+            with self.assertRaises(OSError):
+                new_scratch_dir()
+        self.assertEqual(self._scratch_contents(), [])
+
+    def test_a_different_installation_cannot_claim_an_old_workspace(self):
+        with override_settings(SECRET_KEY=uuid.uuid4().hex):
+            foreign = new_scratch_dir()
+        self.assertNotIn(foreign, removable_orphan_dirs(set(), now=time.time() + 7 * 3600))
+        self.assertFalse(remove_scratch_dir(foreign))
+        self.assertTrue(foreign.is_dir())
+
+    def test_a_matching_name_without_its_own_regular_marker_is_insufficient(self):
+        for damage in ('missing', 'invalid', 'copied', 'symlink', 'hardlink'):
+            with self.subTest(damage=damage):
+                work = new_scratch_dir()
+                archive = work / 'archive.zip'
+                archive.write_bytes(b'keep')
+                marker = work / '.soundwave-owner'
+                original = marker.rename(self.scratch / damage)
+                if damage == 'invalid':
+                    marker.write_bytes(b'wrong')
+                elif damage == 'copied':
+                    marker.write_bytes((new_scratch_dir() / marker.name).read_bytes())
+                elif damage == 'symlink':
+                    marker.symlink_to(original)
+                elif damage == 'hardlink':
+                    marker.hardlink_to(original)
+
+                self.assertNotIn(work, removable_orphan_dirs(set(), now=time.time() + 7 * 3600))
+                self.assertFalse(remove_scratch_dir(work))
+                self.assertEqual(archive.read_bytes(), b'keep')
+
+    def test_unexpected_links_in_managed_work_prevent_removal(self):
+        work = new_scratch_dir()
+        source = self.media / 'original'
+        source.write_bytes(b'media')
+        tracks = work / 'tracks'
+        tracks.symlink_to(self.media, target_is_directory=True)
+        self.assertFalse(remove_scratch_dir(work))
+        self.assertTrue(tracks.is_symlink())
+        self.assertEqual(source.read_bytes(), b'media')
+
+    def test_a_path_inside_the_root_is_not_proof_of_ownership(self):
+        foreign = self.scratch / 'unrelated'
+        foreign.mkdir(parents=True)
+        sentinel = foreign / 'keep'
+        sentinel.write_bytes(b'private')
+
+        self.assertFalse(remove_scratch_dir(foreign))
+        self.assertEqual(sentinel.read_bytes(), b'private')
+
+    def test_replacing_a_candidate_with_a_link_does_not_redirect_cleanup(self):
+        candidate = new_scratch_dir()
+        old = time.time() - 7 * 3600
+        os.utime(candidate, (old, old))
+        self.assertIn(candidate, removable_orphan_dirs(set()))
+        live = new_scratch_dir()
+        sentinel = live / 'active.zip'
+        sentinel.write_bytes(b'still needed')
+        candidate.rename(self.scratch / 'moved')
+        candidate.symlink_to(live, target_is_directory=True)
+
+        self.assertFalse(remove_scratch_dir(candidate))
+        self.assertTrue(candidate.is_symlink())
+        self.assertEqual(sentinel.read_bytes(), b'still needed')
+
+    def test_linked_scratch_root_cannot_authorize_removal(self):
+        work = new_scratch_dir()
+        moved = self.scratch.rename(self.scratch.with_name('other'))
+        self.scratch.symlink_to(moved, target_is_directory=True)
+
+        self.assertFalse(remove_scratch_dir(work))
+        self.assertEqual(removable_orphan_dirs(set(), now=time.time() + 7 * 3600), [])
+        self.assertTrue(work.is_dir())
+
     def test_removal_refuses_anything_outside_scratch(self):
         source = self.media / 'precious.m4a'
         source.write_bytes(b'source')
@@ -214,6 +295,20 @@ class SingleExportTests(ExportTestCase):
         super().setUp()
         self.track = self._track()
         self.url = f'/api/audio/{self.track.youtube_id}/export/'
+
+    def test_missing_output_and_refused_open_free_capacity(self):
+        def absent(*args, **kwargs):
+            return ExportedTrack(args[3] / 'absent.mp3')
+
+        for failure in (mock.patch('audio.export.export_track_to_file', side_effect=absent),
+                        mock.patch('audio.export_limits.open', side_effect=PermissionError, create=True)):
+            with failure:
+                response = self.client.post(self.url, {'format': 'mp3'}, format='json')
+                self.assertEqual(response.status_code, 500)
+            self.assertEqual(self._scratch_contents(), [])
+            retry = self.client.post(self.url, {'format': 'mp3'}, format='json')
+            self.assertEqual(retry.status_code, 200)
+            self.assertTrue(b''.join(retry.streaming_content))
 
     def test_streams_from_disk_and_cleans_up_when_finished(self):
         response = self.client.post(self.url, {'format': 'mp3'}, format='json')
@@ -294,6 +389,107 @@ def subprocess_timeout():
 class PlaylistRouteTests(ExportTestCase):
     def _post(self, playlist, **body):
         return self.client.post(f'/api/playlist/{playlist.playlist_id}/export/', body, format='json')
+
+    @override_settings(EXPORT_MAX_SYNC=1)
+    def test_allocation_and_open_failure_allow_immediate_retry(self):
+        playlist = self._playlist(self._track())
+        for failure, status in (
+            (mock.patch('audio.export_limits.new_scratch_dir', side_effect=OSError(errno.ENOSPC, 'full')), 507),
+            (mock.patch('audio.export_limits.open', side_effect=PermissionError, create=True), 500),
+            (mock.patch('audio.export_limits.ScratchFileResponse', side_effect=OSError()), 500),
+        ):
+            with failure:
+                response = self._post(playlist)
+                self.assertEqual(response.status_code, status)
+            self.assertEqual(self._scratch_contents(), [])
+            retry = self._post(playlist)
+            self.assertEqual(retry.status_code, 200)
+            self.assertTrue(b''.join(retry.streaming_content))
+
+    @override_settings(EXPORT_MAX_SYNC=1)
+    def test_late_close_leaves_successor_reservations(self):
+        playlist = self._playlist(self._track())
+        first = self._post(playlist)
+        self.assertEqual(first.status_code, 200)
+        cache.clear()  # simulate expiry in this disposable cache
+        second = self._post(playlist)
+        self.assertEqual(second.status_code, 200)
+        self.assertTrue(b''.join(first.streaming_content))
+        self.assertIsNone(take_slot(SYNC_SLOT, 1, 60))
+        self.assertFalse(self._personal_lock_is_free())
+        self.assertTrue(b''.join(second.streaming_content))
+        self.assertEqual(self._scratch_contents(), [])
+
+    def _legacy_foreign_item(self, playlist, duration=60):
+        other = Account.objects.create_user('other', 'other@test.local')
+        track = self._track('FOREIGN', owner=other, duration=duration)
+        (self.media / track.file_path).write_bytes(b'other!')
+        # Simulate a pre-existing row, independent of current form and save validation.
+        PlaylistItem.objects.bulk_create([PlaylistItem(playlist=playlist, audio=track, position=1)])
+
+    def _assert_owned_export(self, archive_path):
+        with zipfile.ZipFile(archive_path) as archive:
+            self.assertEqual(archive.namelist(), ['Track OWNED.mp3'])
+            self.assertEqual(archive.read('Track OWNED.mp3'), b'audio-OWNED')
+        self.assertEqual((self.media / 'OWNED.m4a').read_bytes(), b'source')
+        self.assertEqual((self.media / 'FOREIGN.m4a').read_bytes(), b'other!')
+
+    def test_foreign_only_membership_is_empty_for_export(self):
+        playlist = self._playlist()
+        self._legacy_foreign_item(playlist)
+
+        response = self._post(playlist)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('no downloaded tracks', response.json()['error'])
+        self.assertFalse(ExportJob.objects.exists())
+        self.exporter.assert_not_called()
+        self.assertEqual((self.media / 'FOREIGN.m4a').read_bytes(), b'other!')
+
+    def test_foreign_member_does_not_consume_track_or_byte_limits(self):
+        playlist = self._playlist(self._track('OWNED'))
+        self._legacy_foreign_item(playlist, duration=10 ** 6)
+
+        with mock.patch('playlist.views.MAX_EXPORT_TRACKS', 1):
+            response = self._post(playlist)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['X-Export-Omitted'], '0')
+        self._assert_owned_export(BytesIO(b''.join(response.streaming_content)))
+
+    @override_settings(EXPORT_SYNC_MAX_BYTES=1)
+    def test_queued_export_rechecks_membership_when_work_starts(self):
+        playlist = self._playlist(self._track('OWNED'))
+        with mock.patch('audio.tasks.build_playlist_export.delay'), self.captureOnCommitCallbacks(execute=True):
+            response = self._post(playlist)
+        self.assertEqual(response.status_code, 202)
+        self._legacy_foreign_item(playlist)
+
+        build_playlist_export.apply(args=[response.data['job_id']]).get()
+
+        job = ExportJob.objects.get(pk=response.data['job_id'])
+        self.assertEqual((job.status, job.tracks_total, job.tracks_done), (STATUS_READY, 1, 1))
+        self._assert_owned_export(Path(job.scratch_dir, job.file_name))
+
+    @override_settings(EXPORT_SYNC_MAX_BYTES=1)
+    def test_queued_export_cannot_follow_a_playlist_to_another_owner(self):
+        playlist = self._playlist(self._track('OWNED'))
+        with mock.patch('audio.tasks.build_playlist_export.delay'), self.captureOnCommitCallbacks(execute=True):
+            response = self._post(playlist)
+        self.assertEqual(response.status_code, 202)
+        playlist.items.all().delete()
+        playlist.owner = Account.objects.create_user('other', 'other@test.local')
+        playlist.save(update_fields=['owner'])
+        PlaylistItem.objects.create(playlist=playlist, audio=self._track('NEW', owner=playlist.owner))
+
+        build_playlist_export.apply(args=[response.data['job_id']]).get()
+
+        job = ExportJob.objects.get(pk=response.data['job_id'])
+        self.assertEqual(job.status, STATUS_FAILED)
+        self.assertFalse(job.file_name)
+        self.exporter.assert_not_called()
+        for name in ('OWNED', 'NEW'):
+            self.assertEqual((self.media / f'{name}.m4a').read_bytes(), b'source')
 
     def test_small_playlist_stays_synchronous_and_cleans_up(self):
         playlist = self._playlist(self._track('S1'), self._track('S2'))
@@ -514,6 +710,71 @@ class JobLifecycleTests(ExportTestCase):
         self.assertTrue(self.job.error_message)
         self.assertEqual(self._scratch_contents(), [])
 
+    def test_execution_order_and_added_track_define_progress(self):
+        PlaylistItem.objects.filter(playlist=self.playlist, position=0).update(position=4)
+        PlaylistItem.objects.create(playlist=self.playlist, audio=self._track('J3'), position=2)
+        seen = []
+
+        def observe(*args, **kwargs):
+            self.job.refresh_from_db()
+            seen.append((args[0].youtube_id, self.job.tracks_done, self.job.tracks_total))
+            return fake_export(*args, **kwargs)
+
+        self.exporter.side_effect = observe
+        self._run()
+        self.assertEqual(seen, [('J2', 0, 3), ('J3', 1, 3), ('J1', 2, 3)])
+        self.assertEqual(self.job.tracks_done, 3)
+
+    def test_removed_and_missing_sources_are_excluded(self):
+        PlaylistItem.objects.filter(playlist=self.playlist, position=0).delete()
+        lost = self._track('LOST')
+        PlaylistItem.objects.create(playlist=self.playlist, audio=lost, position=2)
+        (self.media / lost.file_path).unlink()
+        self._run()
+        self.assertEqual((self.job.status, self.job.tracks_done, self.job.tracks_total), (STATUS_READY, 1, 1))
+        self.assertEqual(self.exporter.call_args.args[0].youtube_id, 'J2')
+
+    def test_growth_above_count_limit_stops_before_conversion(self):
+        for index in range(2, 51):
+            PlaylistItem.objects.create(playlist=self.playlist, audio=self._track(f'NEW{index}', duration=1), position=index)
+        self._run()
+        self.assertEqual(self.job.status, STATUS_FAILED)
+        self.exporter.assert_not_called()
+
+    @override_settings(EXPORT_MAX_BYTES=MEGABYTE)
+    def test_lower_byte_limit_stops_before_conversion(self):
+        self._run()
+        self.assertEqual(self.job.status, STATUS_FAILED)
+        self.exporter.assert_not_called()
+
+    def test_worker_reserves_space_for_the_largest_temporary_file(self):
+        self.disk_usage.return_value = DiskUsage(0, 0, 10 * MEGABYTE + 5000000)
+        self._run()
+        self.assertEqual(self.job.status, STATUS_FAILED)
+        self.assertIn('space', self.job.error_message)
+        self.exporter.assert_not_called()
+
+    def test_partial_conversion_removed_before_next_track(self):
+        def partial(*args, **kwargs):
+            if args[0].youtube_id == 'J1':
+                (Path(args[3]) / kwargs['filename']).write_bytes(b'partial')
+                raise subprocess_timeout()
+            self.assertEqual(list(Path(args[3]).iterdir()), [])
+            return fake_export(*args, **kwargs)
+
+        self.exporter.side_effect = partial
+        self._run()
+        self.assertEqual(self.job.status, STATUS_READY)
+        self.assertEqual(self.job.summary['omitted'][0]['title'], 'Track J1')
+
+    def test_allocation_failure_finishes_claimed_job(self):
+        with mock.patch('audio.tasks.new_scratch_dir', side_effect=OSError(errno.ENOSPC, 'full')):
+            self._run()
+        self.assertEqual(self.job.status, STATUS_FAILED)
+        self.assertIn('space', self.job.error_message)
+        self.assertEqual(self._scratch_contents(), [])
+        self.assertIsNotNone(take_slot(JOB_SLOT, 1, 60))
+
     def test_full_disk_fails_cleanly(self):
         self.exporter.side_effect = OSError(errno.ENOSPC, 'No space left on device')
 
@@ -535,6 +796,8 @@ class JobLifecycleTests(ExportTestCase):
         self.assertEqual(self._scratch_contents(), [])
 
     def test_growing_past_the_limit_stops_and_says_what_was_left_out(self):
+        # Pass the worker estimate, then exceed the cap with the measured output.
+        Audio.objects.filter(owner=self.owner).update(duration=10)
         self.exporter.side_effect = export_with_real_sizes({'J1': MEGABYTE, 'J2': MEGABYTE})
         with override_settings(EXPORT_MAX_BYTES=int(1.5 * MEGABYTE)):
             self._run()
@@ -836,8 +1099,7 @@ class ExportReconciliationTests(ExportFixtures, TransactionTestCase):
         self._assert_cleaned(STATUS_CANCELED)
 
     def test_killed_canceled_writer_is_reclaimed_only_after_its_lease(self):
-        work = self.scratch / 'interrupted'
-        work.mkdir(parents=True)
+        work = new_scratch_dir()
         partial = work / 'partial.zip'
         partial.write_bytes(b'unfinished')
         old = timezone.now() - timedelta(hours=8)
@@ -925,8 +1187,7 @@ class SweepTests(ExportTestCase):
         self.assertEqual(len(self._scratch_contents()), 1)
 
     def test_jobs_a_dead_worker_left_are_failed_and_freed(self):
-        leftover = self.scratch / 'leftover'
-        leftover.mkdir(parents=True)
+        leftover = new_scratch_dir()
         started_long_ago = timezone.now() - timedelta(hours=3)
         job = self._job(self.playlist, status=STATUS_RUNNING, scratch_dir=str(leftover), started_at=started_long_ago)
         ExportJob.objects.filter(pk=job.pk).update(created_at=started_long_ago)
@@ -1016,18 +1277,79 @@ class SweepTests(ExportTestCase):
         job.refresh_from_db()
         self.assertEqual(job.status, STATUS_READY)
 
-    def test_old_stray_folders_go_and_recent_ones_stay(self):
-        old = self.scratch / 'old'
-        recent = self.scratch / 'recent'
-        old.mkdir(parents=True)
-        recent.mkdir()
+    def test_only_old_unclaimed_managed_work_is_swept(self):
+        old = new_scratch_dir()
+        recent = new_scratch_dir()
+        claimed = new_scratch_dir()
+        self._job(self.playlist, status=STATUS_RUNNING, scratch_dir=str(claimed), started_at=timezone.now())
+        foreign = self.scratch / 'unrelated'
+        foreign.mkdir()
+        sentinel = foreign / 'important'
+        sentinel.write_bytes(b'keep')
+        legacy = self.scratch / 'tmpoldexport'
+        legacy.mkdir()
         long_ago = time.time() - 7 * 60 * 60
-        os.utime(old, (long_ago, long_ago))
+        for directory in (old, claimed, foreign, legacy):
+            os.utime(directory, (long_ago, long_ago))
 
         sweep_export_scratch()
 
         self.assertFalse(old.exists())
         self.assertTrue(recent.exists())
+        self.assertTrue(claimed.exists())
+        self.assertTrue(legacy.is_dir())
+        self.assertEqual(sentinel.read_bytes(), b'keep')
+
+    def test_a_legacy_ready_result_drains_but_its_unmarked_folder_is_not_reclaimed(self):
+        legacy = self.scratch / 'tmpoldexport'
+        legacy.mkdir(parents=True)
+        archive = legacy / 'mix.zip'
+        archive.write_bytes(b'old zip')
+        job = self._job(
+            self.playlist, status=STATUS_READY, scratch_dir=str(legacy), file_name=archive.name,
+            expires_at=timezone.now() + timedelta(minutes=10),
+        )
+        url = f'/api/export-jobs/{job.pk}/download/'
+        sweep_export_scratch()
+        self.assertEqual(b''.join(self.client.get(url).streaming_content), b'old zip')
+
+        ExportJob.objects.filter(pk=job.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
+        with self.captureOnCommitCallbacks(execute=True):
+            sweep_export_scratch()
+        self.assertEqual(self.client.get(url).status_code, 410)
+        self.assertEqual(archive.read_bytes(), b'old zip')
+        archive.unlink()
+        legacy.rmdir()
+        with self.captureOnCommitCallbacks(execute=True):
+            sweep_export_scratch()
+        job.refresh_from_db()
+        self.assertEqual(job.scratch_dir, '')
+
+    def test_orphans_are_rechecked_for_recent_changes_and_new_claims(self):
+        claimed = new_scratch_dir()
+        refreshed = new_scratch_dir()
+        old = time.time() - 7 * 3600
+        for path in (claimed, refreshed):
+            os.utime(path, (old, old))
+
+        def claim_after_snapshot(known_dirs):
+            candidates = removable_orphan_dirs(known_dirs)
+            self.assertCountEqual(candidates, [claimed, refreshed])
+            self._job(self.playlist, status=STATUS_RUNNING, scratch_dir=str(claimed), started_at=timezone.now())
+            (refreshed / 'new.zip').write_bytes(b'new')
+            return candidates
+
+        with mock.patch('audio.tasks.removable_orphan_dirs', side_effect=claim_after_snapshot):
+            sweep_export_scratch()
+        self.assertTrue(claimed.exists())
+        self.assertTrue(refreshed.exists())
+
+    def test_an_expired_row_cannot_discard_another_jobs_workspace(self):
+        ready = self._ready_job()
+        self._job(self.playlist, status=STATUS_EXPIRED, scratch_dir=ready.scratch_dir)
+        with self.captureOnCommitCallbacks(execute=True):
+            sweep_export_scratch()
+        self.assertTrue(Path(ready.scratch_dir, ready.file_name).is_file())
 
     def test_sweep_never_touches_source_media(self):
         source = self.media / 'SW.m4a'

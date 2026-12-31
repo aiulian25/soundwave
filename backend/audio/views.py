@@ -13,8 +13,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
-from rest_framework.exceptions import PermissionDenied, ValidationError
-from rest_framework.fields import CharField
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from audio.models import Audio, AudioProgress
@@ -25,15 +24,17 @@ from audio.serializers import (
     AudioProgressUpdateSerializer,
     EXPORT_OPTIONS_ERROR,
     ExportOptionsSerializer,
+    MetadataEditSerializer,
     PlayerSerializer,
     RatingSerializer,
 )
 from common.search import matching, search_term
 from common.pagination import paginated_response
 from common.authentication import APIKeyAuthentication
+from common.media_files import available_media_path, media_content_type
 from common.streaming import make_media_ticket, resolve_media_ticket
 from common.views import ApiBaseView, AuthenticatedOwnerAccess
-from playlist.models_smart import forget_counts_of_playlists_using
+from playlist.models_smart import SmartPlaylist, forget_counts_of_playlists_using
 from playlist.smart_rules import RATING_FIELD
 
 
@@ -91,20 +92,14 @@ def kept_artwork_response(owner_field, subject):
 
     Only reads what is kept, so a slow or unreachable host cannot hold a web thread.
     """
-    from audio.artwork_archive import request_archive, stored_artwork
-    from audio.artwork_images import InvalidArtworkImage, load_artwork_image
+    from audio.artwork_archive import request_archive, usable_artwork
 
     request_archive(owner_field, subject)
-    artwork = stored_artwork(owner_field, subject)
-    if artwork is None:
+    selected = usable_artwork(owner_field, subject)
+    if selected is None:
         return Response({'error': 'No artwork available'}, status=status.HTTP_404_NOT_FOUND)
 
-    try:
-        image_data, mime_type = load_artwork_image(artwork)
-    except InvalidArtworkImage:
-        logger.warning("[Artwork] Stored artwork %s for %s %s is unreadable", artwork.id, owner_field, subject.id)
-        return Response({'error': 'No artwork available'}, status=status.HTTP_404_NOT_FOUND)
-
+    _, image_data, mime_type = selected
     response = HttpResponse(image_data, content_type=mime_type)
     # `private`: the response is owner-scoped, so a shared cache must never hand one
     # user's artwork to another.
@@ -173,6 +168,8 @@ def toggle_favorite_response(audio):
     track = type(audio).objects.filter(pk=audio.pk, owner_id=audio.owner_id)
     if not track.update(is_favorite=~F('is_favorite')):
         raise Http404
+    if isinstance(audio, Audio):
+        forget_counts_of_playlists_using(audio.owner_id, 'is_favorite')
     return Response({
         'message': 'Favorite status updated',
         'is_favorite': track.values_list('is_favorite', flat=True).get(),
@@ -195,49 +192,12 @@ class AudioDetailView(ApiBaseView):
     
     def post(self, request, youtube_id):
         """Trigger actions on audio"""
-        audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
         action = request.data.get('action')
-        
         if action == 'download':
-            # Check if already downloaded
-            if audio.file_path:
-                return Response(
-                    {'detail': 'Audio already downloaded', 'status': 'already_downloaded'},
-                    status=status.HTTP_200_OK
-                )
-            
-            # Add to download queue
-            from download.claims import requeue_if_failed
-            from download.models import DownloadQueue
-            from task.tasks import download_audio_task
-            
-            # Create download queue item
-            queue_item, created = DownloadQueue.objects.get_or_create(
-                owner=request.user,
-                url=f'https://www.youtube.com/watch?v={youtube_id}',
-                defaults={
-                    'youtube_id': youtube_id,
-                    'title': audio.title,
-                    'channel_name': audio.channel_name,
-                    'auto_start': True,
-                }
-            )
-            
-            # Trigger download task
-            if created or queue_item.status == 'failed':
-                requeue_if_failed(queue_item)
-                download_audio_task.delay(queue_item.id)
-                return Response(
-                    {'detail': 'Download started', 'status': 'downloading'},
-                    status=status.HTTP_202_ACCEPTED
-                )
-            else:
-                return Response(
-                    {'detail': 'Download already in progress', 'status': queue_item.status},
-                    status=status.HTTP_200_OK
-                )
-        
-        elif action == 'toggle_favorite':
+            return self._download(request.user, youtube_id)
+
+        audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
+        if action == 'toggle_favorite':
             return toggle_favorite_response(audio)
 
         elif action == 'set_rating':
@@ -247,6 +207,29 @@ class AudioDetailView(ApiBaseView):
             {'detail': 'Invalid action'},
             status=status.HTTP_400_BAD_REQUEST
         )
+
+    def _download(self, owner, youtube_id):
+        from audio.storage_service import lock_storage_owner
+        from download.broker_room import download_message_room
+        from download.claims import QueueLimitReached, dispatch_download_after_commit, queue_track_download
+
+        try:
+            with transaction.atomic():
+                account = lock_storage_owner(owner.pk)
+                audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=account)
+                if audio.downloaded:
+                    return Response({'detail': 'Audio already downloaded', 'status': 'already_downloaded'})
+                item, start = queue_track_download(account, audio)
+        except QueueLimitReached as refusal:
+            raise PermissionDenied(str(refusal)) from refusal
+
+        if not start:
+            detail = 'Download dismissed' if item.status == 'ignored' else 'Download already in progress'
+            return Response({'detail': detail, 'status': item.status})
+        if not download_message_room():
+            return Response({'detail': 'Download queued', 'status': 'pending'}, status=status.HTTP_202_ACCEPTED)
+        dispatch_download_after_commit(item.pk)
+        return Response({'detail': 'Download started', 'status': 'downloading'}, status=status.HTTP_202_ACCEPTED)
 
     def _set_rating(self, request, audio):
         submitted = RatingSerializer(data=request.data)
@@ -258,12 +241,19 @@ class AudioDetailView(ApiBaseView):
 
     def delete(self, request, youtube_id):
         """Delete the track and its file, and keep subscriptions from downloading it again"""
-        from download.claims import keep_deleted_track_away
+        from audio.storage_service import lock_storage_owner
+        from download.claims import QueueLimitReached, keep_deleted_track_away
 
-        audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
-        with transaction.atomic():
-            audio.delete()
-            keep_deleted_track_away(request.user, youtube_id)
+        try:
+            with transaction.atomic():
+                owner = lock_storage_owner(request.user.pk)
+                audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=owner)
+                keep_deleted_track_away(owner, youtube_id)
+                audio.delete()
+                # Even a list with no rules can lose a member.
+                SmartPlaylist.objects.filter(owner=owner).update(cache_updated=None)
+        except QueueLimitReached as refusal:
+            raise PermissionDenied(str(refusal)) from refusal
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -276,9 +266,16 @@ class AudioPlayerView(ApiBaseView):
         """Get player data"""
         audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
 
+        if not audio.downloaded:
+            return Response({'detail': 'Audio file unavailable', 'downloaded': False}, status=404)
+
         # Trigger lyrics fetch if not already fetched (async, non-blocking)
         try:
-            if not hasattr(audio, 'lyrics') or not audio.lyrics.fetch_attempted:
+            from audio.models_lyrics import Lyrics
+
+            # A queued worker may fill this row, but cannot recreate it after deletion.
+            lyrics, _ = Lyrics.objects.get_or_create(audio=audio)
+            if not lyrics.fetch_attempted:
                 from audio.tasks_lyrics import fetch_lyrics_for_audio
                 fetch_lyrics_for_audio.delay(audio.pk, audio.owner_id)
         except Exception as e:
@@ -370,46 +367,14 @@ class AudioDownloadView(ApiBaseView):
     def get(self, request, youtube_id):
         """Download audio file with security checks"""
         from django.http import FileResponse, Http404
-        import os
-        from django.conf import settings
-        from pathlib import Path
-        
-        # Security: Verify ownership
+
         audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
-        
-        if not audio.file_path:
+        full_path = available_media_path(audio.file_path)
+        if full_path is None:
             raise Http404("Audio file not available")
-        
-        # Security: Prevent path traversal attacks
-        file_path = audio.file_path
-        if '..' in file_path or file_path.startswith('/') or '\\' in file_path:
-            raise Http404("Invalid file path")
-        
-        # Build and resolve full path
-        full_path = Path(settings.MEDIA_ROOT) / file_path
-        
-        # Security: Verify the resolved path is within MEDIA_ROOT
-        try:
-            full_path = full_path.resolve()
-            media_root = Path(settings.MEDIA_ROOT).resolve()
-            full_path.relative_to(media_root)
-        except (ValueError, OSError):
-            raise Http404("Access denied")
-        
-        # Verify file exists and is a file (not directory)
-        if not full_path.exists() or not full_path.is_file():
-            raise Http404("Audio file not found on disk")
-        
-        # Get file extension and determine content type
-        _, ext = os.path.splitext(str(full_path))
-        content_type = 'audio/mpeg'  # Default
-        if ext.lower() in ['.m4a', '.mp4']:
-            content_type = 'audio/mp4'
-        elif ext.lower() == '.opus':
-            content_type = 'audio/opus'
-        elif ext.lower() == '.webm':
-            content_type = 'audio/webm'
-        
+        ext = full_path.suffix
+        content_type = media_content_type(full_path, attachment=True)
+
         # Create safe filename for download
         safe_title = "".join(c for c in audio.title if c.isalnum() or c in (' ', '-', '_')).strip()
         if not safe_title:
@@ -424,6 +389,20 @@ class AudioDownloadView(ApiBaseView):
             filename=filename
         )
         
+        return response
+
+
+class ExportArtworkView(ApiBaseView):
+    def get(self, request, youtube_id, artwork_id):
+        from audio.artwork_archive import TRACK, usable_artwork
+
+        audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
+        selected = usable_artwork(TRACK, audio, artwork_id=artwork_id)
+        if not selected:
+            raise Http404
+        _, data, mime = selected
+        response = HttpResponse(data, content_type=mime)
+        response['Cache-Control'] = 'private, no-store'
         return response
 
 
@@ -477,28 +456,20 @@ class AudioExportView(ApiBaseView):
         except Exception as e:
             logger.warning("[Export GET] Error checking lyrics for %s: %s", youtube_id, e)
         
-        # Check for artwork
-        has_artwork = bool(audio.cover_art_url or audio.thumbnail_url)
-        artwork_sources = []
-        if audio.cover_art_url:
-            artwork_sources.append({'type': 'cover_art', 'url': audio.cover_art_url, 'label': 'Album Cover'})
-        if audio.thumbnail_url:
-            artwork_sources.append({'type': 'thumbnail', 'url': audio.thumbnail_url, 'label': 'YouTube Thumbnail'})
-        
-        # Check for uploaded artwork
-        try:
-            from audio.models_artwork import Artwork
-            artworks = Artwork.objects.filter(audio=audio).order_by('-priority')
-            for art in artworks:
-                artwork_sources.append({
-                    'type': art.artwork_type,
-                    'url': art.url,
-                    'label': f'{art.get_artwork_type_display()} ({art.source})',
-                    'priority': art.priority,
-                })
-        except Exception as e:
-            logger.warning("[Export GET] Error loading uploaded artwork for %s: %s", youtube_id, e)
-        
+        from audio.artwork_archive import TRACK, readable_images
+
+        artwork_sources = [
+            {
+                'id': art.pk,
+                'type': art.artwork_type,
+                'url': f'{audio.artwork_url}{art.pk}/',
+                'label': f'{art.get_artwork_type_display()} ({art.source})',
+                'priority': art.priority,
+            }
+            for art, _, _mime in readable_images(TRACK, audio)
+        ]
+        has_artwork = bool(artwork_sources or audio.cover_art_url or audio.thumbnail_url)
+
         return Response({
             'youtube_id': youtube_id,
             'title': audio.title,
@@ -525,16 +496,15 @@ class AudioExportView(ApiBaseView):
         from django.conf import settings
         from pathlib import Path
         from audio.export import AudioConversionError, ExportSourceUnavailable, export_track_to_file
+        from contextlib import ExitStack
         from audio.export_limits import (
             ExportRefused,
-            ScratchFileResponse,
+            stream_export,
+            storage_failure,
             estimated_export_bytes,
-            new_scratch_dir,
+            start_export,
             refuse_if_no_room,
             refuse_if_over_cap,
-            release_slot,
-            remove_scratch_dir,
-            take_sync_slot,
         )
         
         audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
@@ -551,6 +521,11 @@ class AudioExportView(ApiBaseView):
         target_format = options.validated_data['format']
         quality = options.validated_data['quality']
         
+        artwork_id = options.validated_data.get('artwork_id')
+        if artwork_id and options.validated_data['embed_artwork']:
+            from audio.models_artwork import Artwork
+            get_object_or_404(Artwork, pk=artwork_id, audio=audio)
+
         # Build source path
         source_path = Path(settings.MEDIA_ROOT) / audio.file_path
         if not source_path.exists():
@@ -561,53 +536,31 @@ class AudioExportView(ApiBaseView):
         
         try:
             refuse_if_no_room(estimated_export_bytes([audio], target_format, quality))
-            slot = take_sync_slot()
-        except ExportRefused as refused:
-            return Response({'error': refused.message}, status=refused.status)
-
-        # Convert + embed metadata into scratch (shared export core), then stream it from disk.
-        scratch = new_scratch_dir()
-
-        def tidy_up():
-            remove_scratch_dir(scratch)
-            release_slot(slot)
-
-        try:
-            exported = export_track_to_file(
-                audio,
-                target_format,
-                quality,
-                scratch,
-                embed_lyrics=options.validated_data['embed_lyrics'],
-                embed_artwork=options.validated_data['embed_artwork'],
-                artwork_url=options.validated_data['artwork_url'],
-            )
+            with ExitStack() as stack:
+                scratch = start_export(stack)
+                exported = export_track_to_file(
+                    audio,
+                    target_format,
+                    quality,
+                    scratch,
+                    embed_lyrics=options.validated_data['embed_lyrics'],
+                    embed_artwork=options.validated_data['embed_artwork'],
+                    artwork_url=options.validated_data['artwork_url'],
+                    artwork_id=artwork_id,
+                )
+                refuse_if_over_cap(exported.path.stat().st_size)
+                headers = {'X-Export-Warnings': ','.join(exported.warnings)} if exported.warnings else {}
+                content_type = 'audio/mpeg' if target_format == 'mp3' else 'audio/flac'
+                return stream_export(stack, exported.path, content_type, headers)
         except ExportSourceUnavailable:
-            tidy_up()
             return Response({'error': 'Source audio file not found'}, status=status.HTTP_404_NOT_FOUND)
         except (AudioConversionError, subprocess.TimeoutExpired):
-            tidy_up()
             return Response({'error': 'Audio conversion failed'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        except Exception:
-            tidy_up()
-            raise
-
-        try:
-            refuse_if_over_cap(exported.path.stat().st_size)
         except ExportRefused as refused:
-            tidy_up()
             return Response({'error': refused.message}, status=refused.status)
-
-        response = ScratchFileResponse(
-            open(exported.path, 'rb'),
-            as_attachment=True,
-            filename=exported.path.name,
-            content_type='audio/mpeg' if target_format == 'mp3' else 'audio/flac',
-            cleanup=tidy_up,
-        )
-        if exported.warnings:
-            response['X-Export-Warnings'] = ','.join(exported.warnings)
-        return response
+        except OSError as error:
+            failure = storage_failure(error)
+            return Response({'error': failure.message}, status=failure.status)
 
 
 class MetadataSearchView(ApiBaseView):
@@ -657,21 +610,13 @@ def _matched_fields(match):
 
 
 def _apply_metadata(audio, fields, source):
-    from audio.storage_service import ensure_private_file
+    from audio.storage_service import IngestionRefused, publish_tagged_copy
     from audio.tag_writer import write_metadata_to_file
 
-    if 'artist' in fields:
-        artist = fields['artist']
-        if not isinstance(artist, str):
-            raise ValidationError({'artist': ['Expected a string.']})
-        # Keep whitespace and manual clears, and reject text the database cannot store.
-        field = CharField(
-            max_length=Audio._meta.get_field('artist').max_length, allow_blank=True, trim_whitespace=False,
-        )
-        try:
-            field.run_validation(artist)
-        except ValidationError as exc:
-            raise ValidationError({'artist': exc.detail}) from exc
+    edit = MetadataEditSerializer(data={**fields, 'source': source}, partial=True)
+    edit.is_valid(raise_exception=True)
+    fields = dict(edit.validated_data)
+    source = fields.pop('source')
 
     # Lookup and tagging can be slow. Keep both outside database locks and never
     # follow a deleted track's public ID to a new download.
@@ -680,20 +625,21 @@ def _apply_metadata(audio, fields, source):
         raise Http404
 
     current = get_object_or_404(track)
-    if current.file_path:
-        try:
-            private = ensure_private_file(current)
-        except Audio.DoesNotExist as exc:
-            raise Http404 from exc
-        if private:
-            write_metadata_to_file(
-                file_path=current.file_path,
-                title=current.title,
-                **{field: getattr(current, field) for field in METADATA_FIELDS},
-            )
-        # File isolation may have changed the path, and playback can continue during tagging.
-        current = get_object_or_404(track)
-    return current
+    if not current.file_path:
+        return current, 'no_file'
+
+    def write(path):
+        return write_metadata_to_file(
+            file_path=path, title=current.title,
+            **{field: getattr(current, field) for field in METADATA_FIELDS
+               if field in fields or getattr(current, field)},
+        )
+
+    try:
+        written = publish_tagged_copy(current, write)
+    except (OSError, IngestionRefused):
+        written = False
+    return get_object_or_404(track), 'written' if written else 'failed'
 
 
 class MetadataApplyView(ApiBaseView):
@@ -706,7 +652,9 @@ class MetadataApplyView(ApiBaseView):
         from audio.metadata_fetcher import metadata_fetcher
 
         audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
-        data = request.data
+        edit = MetadataEditSerializer(data=request.data, partial=True)
+        edit.is_valid(raise_exception=True)
+        data = edit.validated_data
         musicbrainz_id = data.get('musicbrainz_id')
         if musicbrainz_id:
             result = metadata_fetcher.get_recording_details(musicbrainz_id)
@@ -717,14 +665,21 @@ class MetadataApplyView(ApiBaseView):
                 )
             fields = _matched_fields(result)
             fields['musicbrainz_id'] = musicbrainz_id
-            audio = _apply_metadata(audio, fields, 'musicbrainz')
+            audio, tag_status = _apply_metadata(audio, fields, 'musicbrainz')
             message = 'Metadata applied from MusicBrainz'
         else:
             fields = {field: data[field] for field in METADATA_FIELDS if field in data}
-            audio = _apply_metadata(audio, fields, data.get('source', 'manual'))
+            audio, tag_status = _apply_metadata(audio, fields, data.get('source', 'manual'))
             message = 'Metadata updated'
 
-        return Response({'message': message, 'audio': AudioSerializer(audio).data})
+        return Response({'message': message, 'audio': AudioSerializer(audio).data, 'tag_status': tag_status})
+
+
+# What an automatic lookup did. The track is in every answer, so `audio` alone says nothing.
+AUTO_FETCH_APPLIED = 'applied'
+AUTO_FETCH_NO_MATCH = 'no_match'
+AUTO_FETCH_LOW_CONFIDENCE = 'low_confidence'
+AUTO_FETCH_MINIMUM_CONFIDENCE = 0.5
 
 
 class MetadataAutoFetchView(ApiBaseView):
@@ -738,18 +693,24 @@ class MetadataAutoFetchView(ApiBaseView):
 
         audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
 
-        # Search MusicBrainz
+        from audio.provider_budget import SearchBudget
+        budget = SearchBudget()
         results = metadata_fetcher.search_musicbrainz(
-            title=audio.title,
+            budget=budget, title=audio.title,
             artist=audio.artist or audio.channel_name,
             channel_name=audio.channel_name
         )
 
-        if not results or results[0].confidence < 0.5:
+        if not results or results[0].confidence < AUTO_FETCH_MINIMUM_CONFIDENCE:
             current = get_object_or_404(Audio, pk=audio.pk, owner=request.user)
-            response = {'message': 'No metadata found', 'audio': AudioSerializer(current).data}
+            response = {
+                'outcome': AUTO_FETCH_NO_MATCH,
+                'message': 'No metadata found',
+                'audio': AudioSerializer(current).data,
+            }
             if results:
                 best_match = results[0]
+                response['outcome'] = AUTO_FETCH_LOW_CONFIDENCE
                 response['message'] = 'No confident match found'
                 response['best_match'] = {
                     'title': best_match.title,
@@ -760,15 +721,17 @@ class MetadataAutoFetchView(ApiBaseView):
 
         best_match = results[0]
         if best_match.musicbrainz_id:
-            result = metadata_fetcher.get_recording_details(best_match.musicbrainz_id)
+            result = metadata_fetcher.get_recording_details(best_match.musicbrainz_id, budget=budget)
             if result:
                 best_match = result
 
         fields = _matched_fields(best_match)
         if best_match.musicbrainz_id:
             fields['musicbrainz_id'] = best_match.musicbrainz_id
-        audio = _apply_metadata(audio, fields, 'musicbrainz')
+        audio, tag_status = _apply_metadata(audio, fields, 'musicbrainz')
         return Response({
+            'outcome': AUTO_FETCH_APPLIED,
+            'tag_status': tag_status,
             'message': 'Metadata applied',
             'confidence': best_match.confidence,
             'audio': AudioSerializer(audio).data

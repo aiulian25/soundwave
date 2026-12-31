@@ -12,15 +12,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from django.conf import settings
-from django.db import connection, transaction
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Sum
 from django.utils.text import get_valid_filename
 from mutagen import File as MutagenFile
 from mutagen import MutagenError
 
+from common.media_files import available_media_path
+from common.scratch import create_workspace, discard_workspace
+
 logger = logging.getLogger(__name__)
 
 OWNER_MEDIA_DIRECTORY = 'users'
+DOWNLOAD_PREFIX = 'sw-download-'
 COPY_IN_PROGRESS_SUFFIX = '.copying'
 
 
@@ -58,10 +62,43 @@ def relative_media_path(absolute_path):
     return str(Path(absolute_path).relative_to(settings.MEDIA_ROOT))
 
 
-def owner_download_template(owner_id):
+def new_download_workspace(owner_id, queue_id):
+    """A private destination for one claim, without exposing its token in the media path."""
+    root = Path(settings.MEDIA_ROOT) / OWNER_MEDIA_DIRECTORY / str(owner_id)
+    if root.parent.is_symlink() or root.is_symlink():
+        raise OSError('Download owner directory cannot be a symlink.')
+    root.mkdir(parents=True, exist_ok=True)
+    return create_workspace(root, f'{DOWNLOAD_PREFIX}{queue_id}-')
+
+
+def owner_download_template(owner_id, workspace=None):
     """yt-dlp output template; a literal % in MEDIA_ROOT must not read as a template field."""
-    directory = Path(settings.MEDIA_ROOT) / OWNER_MEDIA_DIRECTORY / str(owner_id)
+    directory = workspace or Path(settings.MEDIA_ROOT) / OWNER_MEDIA_DIRECTORY / str(owner_id)
     return str(directory).replace('%', '%%') + '/%(id)s.%(ext)s'
+
+
+def download_workspace_referenced(workspace, *, except_path=None):
+    from audio.models_local import LocalAudio
+
+    prefix = relative_media_path(workspace) + '/'
+    tracks = _audio_model().objects.filter(file_path__startswith=prefix)
+    if except_path:
+        tracks = tracks.exclude(file_path=except_path)
+    return tracks.exists() or LocalAudio.objects.filter(file__startswith=prefix).exists()
+
+
+def finish_download_workspace(workspace, published_path):
+    """The database pointer publishes the file. Never overwrite a predecessor's bytes."""
+    try:
+        # If a commit's outcome is uncertain, the directory must survive for review.
+        if not download_workspace_referenced(workspace, except_path=published_path):
+            keep = Path(published_path).name if published_path else None
+            if discard_workspace(workspace.parent, workspace, DOWNLOAD_PREFIX, keep_file=keep):
+                return
+    except DatabaseError:
+        logger.exception('Could not check download references, leaving the attempt for review')
+        return
+    logger.warning('Download attempt needs review: %s', workspace.name)
 
 
 def remove_if_unreferenced(file_path):
@@ -72,6 +109,11 @@ def remove_if_unreferenced(file_path):
     if path is None or not path.is_file():
         return False
     path.unlink()
+    if path.parent.name.startswith(DOWNLOAD_PREFIX):
+        try:
+            path.parent.rmdir()  # Only a now-empty per-attempt directory.
+        except OSError:
+            logger.debug('Retained download directory %s', path.parent)
     return True
 
 
@@ -321,12 +363,64 @@ def refuse_if_added_bytes_exceed_quota(account, added_bytes):
         raise _quota_refusal(account)
 
 
-def finished_download_path(info):
+def publish_tagged_copy(audio, writer, *, artwork=None):
+    """Measure a private candidate first. Switch the row only if the source is still current."""
+    from audio.models_artwork import Artwork, lock_artwork_publication
+
+    source = available_media_path(audio.file_path)
+    if source is None:
+        return False
+    workspace = new_download_workspace(audio.owner_id, audio.pk)
+    published = None
+    try:
+        staged = workspace / source.name
+        before = source.stat()
+        shutil.copyfile(source, staged)
+        if staged.stat().st_size != before.st_size or not writer(str(staged)):
+            return False
+        size = staged.stat().st_size
+        if not size:
+            return False
+        with transaction.atomic():
+            if artwork is not None:
+                lock_artwork_publication()
+            account = lock_storage_owner(audio.owner_id)
+            if account is None:
+                return False
+            current = _audio_model().objects.select_for_update().filter(
+                pk=audio.pk, owner_id=audio.owner_id, file_path=audio.file_path,
+            ).first()
+            if current is None or current.file_size != audio.file_size:
+                return False
+            if current.metadata_updated != audio.metadata_updated:
+                return False
+            now = source.stat()
+            if (now.st_ino, now.st_mtime_ns, now.st_size) != (before.st_ino, before.st_mtime_ns, before.st_size):
+                return False
+            if artwork is not None and not Artwork.embeddable_in(current).filter(
+                pk=artwork.pk, local_path=artwork.local_path,
+            ).exists():
+                return False
+            refuse_if_added_bytes_exceed_quota(account, size - current.file_size)
+            current.file_path = relative_media_path(staged)
+            current.file_size = size
+            current.save(update_fields=['file_path', 'file_size'])
+            remove_after_commit(audio.file_path)
+        published = current.file_path
+        return True
+    finally:
+        finish_download_workspace(workspace, published)
+
+
+def finished_download_path(info, workspace):
     """The relative path of the file yt-dlp reports having finished, not one inferred from a name."""
     requested = info.get('requested_downloads') or []
     finished_path = requested[-1].get('filepath') if requested else None
     if not finished_path:
         raise IngestionRefused(f'{INVALID_OUTPUT_MARKER} The download finished without an output file.')
+    path = Path(finished_path)
+    if path.parent != workspace or path.is_symlink() or workspace.is_symlink():
+        raise IngestionRefused(f'{INVALID_OUTPUT_MARKER} The output does not belong to this download attempt.')
     try:
         return relative_media_path(finished_path)
     except ValueError as error:

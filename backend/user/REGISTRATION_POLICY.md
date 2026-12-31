@@ -6,56 +6,33 @@ Public user registration is **disabled** in SoundWave. This is a security featur
 
 ## User Creation
 
-### Admin-Only User Creation
+### First administrator
 
-Only administrators can create new user accounts through:
+Compose startup creates a privileged account when `SW_PASSWORD` is set and the configured username is absent. That account must change its password at first login.
 
-1. **Django Admin Panel**:
-   ```
-   http://localhost:8888/admin/user/account/add/
-   ```
+For a standalone installation without an administrator, run `python manage.py createsuperuser` in the configured backend environment and follow the prompts. This privileged command sets `is_admin`, `is_staff` and `is_superuser` to true.
 
-2. **REST API** (Admin only):
-   ```bash
-   POST /api/user/admin/users/
-   {
-     "username": "newuser",
-     "email": "user@example.com",
-     "password": "SecurePass123",
-     "password_confirm": "SecurePass123",
-     "storage_quota_gb": 50,
-     "max_channels": 50,
-     "max_playlists": 100,
-     "is_admin": false,
-     "is_active": true
-   }
-   ```
+### Ordinary accounts
 
-3. **Frontend Admin Panel**:
-   - Navigate to Admin Users page
-   - Click "Create User" button
-   - Fill in user details and resource quotas
+Sign in as an administrator in SoundWave, open user management and select **Create User**. Enter account details and quotas, leave administrator access unchecked and save.
 
-### Django Management Command
+For automation, send an authenticated administrator request to `POST /api/user/admin/users/` with a JSON body like the following. Replace both password placeholders with the same unique password. The app validates password strength and confirmation.
 
-Admins can also use Django management commands:
-
-```bash
-# Create regular user
-python manage.py createsuperuser
-
-# Or use shell
-python manage.py shell
->>> from user.models import Account
->>> user = Account.objects.create_user(
-...     username='john_doe',
-...     email='john@example.com',
-...     password='SecurePass123'
-... )
->>> user.storage_quota_gb = 100
->>> user.max_channels = 75
->>> user.save()
+```json
+{
+  "username": "newuser",
+  "email": "user@example.com",
+  "password": "<unique password>",
+  "password_confirm": "<unique password>",
+  "is_admin": false
+}
 ```
+
+A successful request returns HTTP 201. Staff status alone does not authorize account creation through this API.
+
+### Optional Django administration
+
+Django's separate `/admin/` interface is disabled by default (`DJANGO_ENABLE_ADMIN`). Leave it disabled for ordinary SoundWave provisioning. If explicitly enabled, Django staff access and permissions apply separately.
 
 ## Attempted Public Registration
 
@@ -81,26 +58,10 @@ POST /api/user/register/
 
 ## Configuration
 
-Registration policy is controlled in `config/user_settings.py`:
-
-```python
-# Public registration disabled - only admins can create users
-ALLOW_PUBLIC_REGISTRATION = False
-```
-
-### To Enable Public Registration (Not Recommended)
-
-If you need to enable public registration for testing or specific use cases:
-
-1. Edit `config/user_settings.py`:
-   ```python
-   ALLOW_PUBLIC_REGISTRATION = True
-   ```
-
-2. Implement registration logic in `user/views.py` RegisterView
-3. Add frontend registration form (not included by default)
-
-**⚠️ Warning**: Enabling public registration bypasses the multi-tenant security model and allows anyone to create accounts.
+There is no setting that turns public registration on. The application has no sign-up
+flow: `POST /api/user/register/` (and the same path under `/api/v1/`) always answers
+403 with the message above, and accounts are created only by an administrator, as
+described under "User Creation".
 
 ## Security Benefits
 
@@ -175,20 +136,26 @@ Questions? Contact: admin@example.com
 
 ## Password Requirements
 
-When creating users, passwords must meet these requirements:
+Passwords are checked by the validators listed in `AUTH_PASSWORD_VALIDATORS` in
+`config/settings.py`, when an administrator creates an account and when a user
+changes their password. A password is refused when it is:
 
-```python
-PASSWORD_MIN_LENGTH = 8
-PASSWORD_REQUIRE_UPPERCASE = True
-PASSWORD_REQUIRE_LOWERCASE = True
-PASSWORD_REQUIRE_NUMBERS = True
-PASSWORD_REQUIRE_SPECIAL = False  # Optional
-```
+- shorter than 8 characters,
+- too similar to the account's username or email,
+- a commonly used password,
+- made of digits only.
 
-Example valid passwords:
-- `SecurePass123`
-- `MyPassword1`
-- `Admin2024Test`
+There are no separate rules for upper case, lower case or special characters.
+
+Whitespace is part of the password, including spaces at the beginning and end.
+Enter the same characters when confirming a password, signing in or verifying
+a profile change.
+
+Upgrading leaves existing password hashes unchanged. Earlier versions removed
+leading and trailing whitespace when administrators created accounts. For those
+accounts, use the password without that whitespace until you change it. If you
+set a password with leading or trailing spaces during first sign-in or in
+Settings, enter those spaces exactly. Sign-in checks only the value you enter.
 
 ## Future Enhancements
 
@@ -219,13 +186,7 @@ Potential features for user management:
 
 **Solution**: Only admin users (`is_admin=True` or `is_superuser=True`) can create users.
 
-### How to create first admin?
-
-```bash
-python manage.py createsuperuser
-```
-
-This creates the first admin who can then create other users.
+See [First administrator](#first-administrator) for initial setup.
 
 ## Best Practices
 

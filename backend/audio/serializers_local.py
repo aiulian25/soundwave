@@ -2,6 +2,7 @@
 
 from django.core.files.images import get_image_dimensions
 from django.db import transaction
+from django.db.models import Case, When
 from rest_framework import serializers
 
 from audio.artwork_images import MAX_ARTWORK_BYTES, MAX_ARTWORK_PIXELS
@@ -242,9 +243,20 @@ class LocalAudioPlaylistItemSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'added_date']
 
 
+def owned_upload_ids(owner_id):
+    # Project only keys so the database can build the membership set before pagination.
+    return LocalAudio.objects.filter(owner_id=owner_id).order_by().values('pk')
+
+
+def owned_items(owner_id):
+    # Keep IN as a boolean expression. A plain semi-join can probe the index
+    # once per item when PostgreSQL has no statistics for newly loaded tracks.
+    return Case(When(audio_id__in=owned_upload_ids(owner_id), then=True), default=False)
+
+
 def items_in_order(playlist):
     """The playlist's items with their tracks, in a total order so pages never overlap."""
-    return playlist.items.select_related('audio').order_by('position', 'id')
+    return playlist.items.filter(owned_items(playlist.owner_id)).select_related('audio').order_by('position', 'id')
 
 
 class LocalAudioPlaylistSerializer(serializers.ModelSerializer):
@@ -271,6 +283,15 @@ class LocalAudioPlaylistSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'created_date', 'modified_date']
     
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        current = LocalAudioPlaylist.objects.select_for_update().get(pk=instance.pk, owner_id=instance.owner_id)
+        if validated_data:
+            for field, value in validated_data.items():
+                setattr(current, field, value)
+            current.save(update_fields=[*validated_data, 'modified_date'])
+        return current
+
     def validate_cover_image(self, value):
         return bounded_cover_image(value)
 
@@ -285,7 +306,7 @@ class LocalAudioPlaylistSerializer(serializers.ModelSerializer):
     def get_items_count(self, obj):
         """Get number of items in playlist"""
         items_total = getattr(obj, 'items_total', None)
-        return obj.items.count() if items_total is None else items_total
+        return items_in_order(obj).count() if items_total is None else items_total
     
     def get_cover_image_url(self, obj):
         """Get full URL for cover image"""

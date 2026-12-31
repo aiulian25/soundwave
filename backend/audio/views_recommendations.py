@@ -25,35 +25,27 @@ class AudioRecommendationsView(ApiBaseView):
                 status=status.HTTP_404_NOT_FOUND
             )
         
-        recommendations = []
-        
-        # 1. Same channel recommendations (50% weight) - PRIORITIZE SAME ARTIST
-        same_channel_tracks = self.get_same_channel_recommendations(request.user, current_audio)
-        recommendations.extend(same_channel_tracks[:5])
-        
-        # 2. Title/content similarity recommendations (25% weight) - Find similar content
-        similar_content_tracks = self.get_similar_content_recommendations(request.user, current_audio)
-        recommendations.extend(similar_content_tracks[:3])
-        
-        # 3. Similar duration/style tracks (15% weight)
-        similar_duration_tracks = self.get_similar_duration_tracks(request.user, current_audio)
-        recommendations.extend(similar_duration_tracks[:2])
-        
-        # 4. Favorited channels that match context (10% weight)
-        contextual_favorites = self.get_contextual_favorite_tracks(request.user, current_audio)
-        recommendations.extend(contextual_favorites[:1])
-        
-        # Remove duplicates while preserving order
+        # Reserve the favorite before ranking overlapping title and duration candidates.
+        # Ten slots give 5/2.5/1.5/1 targets. Break the half-slot tie in favor of title.
         seen = set()
-        unique_recommendations = []
-        for track in recommendations:
-            if track.id not in seen:
-                seen.add(track.id)
-                unique_recommendations.append(track)
-        
-        # Limit to 10 recommendations
-        final_recommendations = unique_recommendations[:10]
-        
+
+        def take(candidates, quota):
+            chosen = []
+            for track in candidates:
+                if track.pk not in seen:
+                    seen.add(track.pk)
+                    chosen.append(track)
+                    if len(chosen) == quota:
+                        break
+            return chosen
+
+        favorite = take(self.get_contextual_favorite_tracks(request.user, current_audio), 1)
+        final_recommendations = list(self.get_same_channel_recommendations(request.user, current_audio)[:5])
+        seen.update(track.pk for track in final_recommendations)
+        final_recommendations.extend(take(self.get_similar_content_recommendations(request.user, current_audio), 3))
+        final_recommendations.extend(take(self.get_similar_duration_tracks(request.user, current_audio), 1))
+        final_recommendations.extend(favorite)
+
         # If we have fewer than 10, fill with random tracks from user's library
         if len(final_recommendations) < 10:
             additional_tracks = self.get_random_tracks(
@@ -110,8 +102,7 @@ class AudioRecommendationsView(ApiBaseView):
         return Audio.objects.filter(
             owner=user
         ).filter(q_objects).exclude(
-            id=current_audio.id,
-            channel_id=current_audio.channel_id  # Exclude same channel (handled separately)
+            Q(pk=current_audio.pk) | Q(channel_id=current_audio.channel_id)
         ).order_by('-play_count')[:10]
     
     def get_similar_duration_tracks(self, user, current_audio):
@@ -126,8 +117,7 @@ class AudioRecommendationsView(ApiBaseView):
             duration__gte=min_duration,
             duration__lte=max_duration
         ).exclude(
-            id=current_audio.id,
-            channel_id=current_audio.channel_id
+            Q(pk=current_audio.pk) | Q(channel_id=current_audio.channel_id)
         ).order_by('-play_count', '-published_date')[:10]
     
     def get_contextual_favorite_tracks(self, user, current_audio):
@@ -139,8 +129,7 @@ class AudioRecommendationsView(ApiBaseView):
             owner=user,
             is_favorite=True
         ).exclude(
-            id=current_audio.id,
-            channel_id=current_audio.channel_id
+            Q(pk=current_audio.pk) | Q(channel_id=current_audio.channel_id)
         )
         
         # Try to find favorites with matching keywords first

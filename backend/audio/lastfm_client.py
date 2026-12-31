@@ -5,6 +5,8 @@ import logging
 from typing import Optional, Dict, Any, List
 from django.conf import settings
 
+from audio.provider_logging import log_provider_failure
+
 logger = logging.getLogger(__name__)
 
 
@@ -74,6 +76,15 @@ class LastFMClient:
             except:
                 pass
             
+            # The artist's own MusicBrainz ID. It is a different identifier from the track's
+            # above, and the one an artist lookup elsewhere needs.
+            try:
+                artist_mbid = track.get_artist().get_mbid()
+                if artist_mbid:
+                    info['artist_mbid'] = artist_mbid
+            except Exception:
+                pass
+
             # Get cover images
             try:
                 images = self._get_track_images(artist, title)
@@ -84,11 +95,8 @@ class LastFMClient:
             
             return info
             
-        except pylast.WSError as e:
-            logger.warning(f"Last.fm track not found: {artist} - {title}: {e}")
-            return None
         except Exception as e:
-            logger.error(f"Error fetching track from Last.fm: {e}")
+            log_provider_failure(logger, 'Last.fm track lookup', e)
             return None
     
     def get_artist_info(self, artist_name: str) -> Optional[Dict[str, Any]]:
@@ -149,11 +157,8 @@ class LastFMClient:
             
             return info
             
-        except pylast.WSError as e:
-            logger.warning(f"Last.fm artist not found: {artist_name}: {e}")
-            return None
         except Exception as e:
-            logger.error(f"Error fetching artist from Last.fm: {e}")
+            log_provider_failure(logger, 'Last.fm artist lookup', e)
             return None
     
     def get_album_info(self, artist: str, album: str) -> Optional[Dict[str, Any]]:
@@ -201,11 +206,8 @@ class LastFMClient:
             
             return info
             
-        except pylast.WSError as e:
-            logger.warning(f"Last.fm album not found: {artist} - {album}: {e}")
-            return None
         except Exception as e:
-            logger.error(f"Error fetching album from Last.fm: {e}")
+            log_provider_failure(logger, 'Last.fm album lookup', e)
             return None
     
     def _get_track_images(self, artist: str, title: str) -> List[Dict[str, str]]:
@@ -226,6 +228,7 @@ class LastFMClient:
         if not self.api_key:
             return []
         
+        response = None
         try:
             # Use direct API call for more control
             url = 'https://ws.audioscrobbler.com/2.0/'
@@ -237,6 +240,7 @@ class LastFMClient:
             }
             
             response = requests.get(url, params=params, timeout=10)
+            response.raise_for_status()
             data = response.json()
             
             if 'artist' in data and 'image' in data['artist']:
@@ -249,7 +253,7 @@ class LastFMClient:
                         })
                 return images
         except Exception as e:
-            logger.error(f"Error fetching artist images: {e}")
+            log_provider_failure(logger, 'Last.fm artist images', e, response=response)
         
         return []
     

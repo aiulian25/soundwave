@@ -34,12 +34,12 @@ class Command(BaseCommand):
         parser.add_argument(
             '--fix-stuck',
             action='store_true',
-            help='Reset stuck downloads that are > 30 minutes in "downloading" status',
+            help='Reset expired download leases (30 minutes since start only for legacy rows without a lease)',
         )
         parser.add_argument(
             '--clear-redis',
             action='store_true',
-            help='Clear Redis task queue (WARNING: cancels pending tasks)',
+            help='Purge queued messages from the Celery command consumer queues only',
         )
 
     def handle(self, *args, **options):
@@ -122,9 +122,10 @@ class Command(BaseCommand):
             if ping_response:
                 self.stdout.write(self.style.SUCCESS(f'✅ Redis is connected ({host}:{port})'))
                 info = r.info()
-                queue_size = r.llen('celery')
+                from config.celery import DEFAULT_QUEUE_NAME, DOWNLOAD_QUEUE_NAME
                 self.stdout.write(f'   Memory usage: {info.get("used_memory_human", "unknown")}')
-                self.stdout.write(f'   Celery queue size: {queue_size} tasks')
+                for queue in (DEFAULT_QUEUE_NAME, DOWNLOAD_QUEUE_NAME):
+                    self.stdout.write(f'   {queue}: {r.llen(queue)} queued messages')
             else:
                 self.stdout.write(self.style.ERROR('❌ Redis not responding'))
         except Exception as e:
@@ -176,7 +177,7 @@ class Command(BaseCommand):
 
     def show_download_queue_status(self, verbose=False):
         """Show download queue status"""
-        self.stdout.write(self.style.HTTP_INFO('\n⬇️  DOWNLOAD QUEUE STATUS'))
+        self.stdout.write(self.style.HTTP_INFO('\n⬇️  Database download rows'))
         self.stdout.write('-' * 70)
         
         queue_stats = DownloadQueue.objects.aggregate(
@@ -267,11 +268,14 @@ class Command(BaseCommand):
         """Clear Redis task queue"""
         self.stdout.write(self.style.WARNING('\n🚨 CLEARING REDIS QUEUE'))
         self.stdout.write('-' * 70)
-        self.stdout.write('   ⚠️  WARNING: This will cancel all pending and active tasks!')
+        self.stdout.write(
+            '   ⚠️  Only queued messages in the command consumer queues are purged. '
+            'Already running jobs continue. Pending database rows may dispatch again.'
+        )
         
         try:
             from config.celery import app
-            app.control.purge()
-            self.stdout.write(self.style.SUCCESS('   ✅ Redis queue cleared'))
+            count = app.control.purge()
+            self.stdout.write(self.style.SUCCESS(f'   ✅ Purged {count} queued messages'))
         except Exception as e:
-            self.stdout.write(self.style.ERROR(f'   ❌ Failed to clear queue: {e}'))
+            raise CommandError('Could not purge queued messages') from e

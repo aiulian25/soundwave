@@ -4,7 +4,7 @@
 
 This system transforms SoundWave into a multi-tenant platform where:
 - **Admins** can manage all users and their content
-- **Users** have isolated YouTube accounts, channels, playlists, and audio files
+- **Users** have isolated channels, playlists, and audio files
 - Each user operates as if they have their own Docker container
 - Resource limits (storage, channels, playlists) are enforced per user
 
@@ -19,7 +19,6 @@ Admin User (is_admin=True)
 └── Set resource quotas
 
 Regular User
-├── Own YouTube accounts
 ├── Own channels (subscriptions)
 ├── Own playlists
 ├── Own audio files
@@ -38,16 +37,11 @@ Regular User
 - created_by: ForeignKey to admin who created user
 ```
 
-**UserYouTubeAccount Model** (NEW):
-```python
-- user: ForeignKey to Account
-- account_name: str (friendly name)
-- youtube_channel_id: str
-- youtube_channel_name: str
-- cookies_file: text (for authentication)
-- auto_download: bool
-- download_quality: choices
-```
+**UserYouTubeAccount Model** (legacy):
+
+The table is kept so existing records are not lost, but nothing uses it: it has no API, and
+it no longer has anywhere to keep cookie text. Downloads use one cookies file for the whole
+instance, which the operator supplies (see "YouTube Cookies" in the [main README](../../README.md)).
 
 **Channel Model** (UPDATED):
 ```python
@@ -76,15 +70,22 @@ Regular User
 
 ## Backend Implementation
 
-### Middleware (`config/middleware.py`)
+### Storage accounting
 
-**StorageQuotaMiddleware**:
-- Tracks storage usage
-- Prevents uploads when quota exceeded
+No middleware tracks storage. The code that owns it:
 
-> Isolation is **not** middleware-based. It is enforced per view by
+- **What an account uses**: `Account.stored_bytes` and `Account.calculate_storage_usage`
+  in `user/models.py`, which add up the account's stored files and save the total in
+  `storage_used_gb`.
+- **Uploads of local files**: the quota check in `audio/views_local.py` refuses an
+  upload that would take the account over its quota.
+- **Downloads**: in `audio/storage_service.py`, `DownloadBudget` estimates what a download
+  will hold on disk and `reserve_download` reserves that space against the quota before
+  the download starts.
+
+> Isolation is **not** middleware-based either. It is enforced per view by
 > `ApiBaseView.filter_owned` (`common/views.py`). A `request.filter_by_user()` helper
-> once lived here and let admins bypass owner scoping; it was unused and was removed --
+> once let admins bypass owner scoping; it was unused and was removed --
 > use `filter_owned` instead.
 
 ### Permissions (`common/permissions.py`)
@@ -108,8 +109,10 @@ GET    /api/user/admin/users/              # List users
 POST   /api/user/admin/users/              # Create user
 GET    /api/user/admin/users/{id}/         # User details
 PATCH  /api/user/admin/users/{id}/         # Update user
+DELETE /api/user/admin/users/{id}/         # Delete account and clean up unshared media
+DELETE /api/user/admin/users/{id}/delete_user/   # Same operation
 GET    /api/user/admin/users/{id}/stats/   # User statistics
-POST   /api/user/admin/users/{id}/reset_storage/
+POST   /api/user/admin/users/{id}/reset_storage/   # recalculates displayed usage from the account's media; frees nothing
 POST   /api/user/admin/users/{id}/reset_2fa/
 POST   /api/user/admin/users/{id}/toggle_active/
 GET    /api/user/admin/users/{id}/channels/
@@ -117,25 +120,43 @@ GET    /api/user/admin/users/{id}/playlists/
 GET    /api/user/admin/users/system_stats/ # System-wide stats
 ```
 
-**UserYouTubeAccountViewSet**:
-```python
-GET    /api/user/admin/youtube-accounts/              # List accounts
-POST   /api/user/admin/youtube-accounts/              # Add account
-GET    /api/user/admin/youtube-accounts/{id}/         # Account details
-PATCH  /api/user/admin/youtube-accounts/{id}/         # Update account
-DELETE /api/user/admin/youtube-accounts/{id}/         # Delete account
-POST   /api/user/admin/youtube-accounts/{id}/verify/  # Verify credentials
-POST   /api/user/admin/youtube-accounts/{id}/toggle_active/
-```
+There is no YouTube-accounts API. The earlier `/api/user/admin/youtube-accounts/` routes were
+withdrawn and answer 404.
 
 ### Django Admin (`user/admin_users.py`)
 
 Enhanced admin interface with:
 - User list with storage/channel/playlist counts
 - Visual storage progress bars
-- Bulk actions (reset storage, disable users, reset 2FA)
-- YouTube account management
+- Bulk actions (recalculate storage usage, enable or disable users, reset 2FA and remove passkeys)
+- Legacy YouTube account records (kept, not used by downloads)
 - Per-user notes
+
+### Account changes in both interfaces
+
+An active administrator or superuser must remain. Staff status alone does not count.
+You cannot delete your own account. A suspended administrator can be deleted while
+one active manager remains. If a selection would break these rules, the whole change
+is refused. Suspension is reversible.
+
+**Reset 2FA and remove passkeys** disables the authenticator app, invalidates all
+backup codes and removes every passkey for each selected account, even when its
+authenticator is already off. Review the names before confirming. Django admin
+previously kept passkeys during a bulk reset. Ordinary edits leave these factors
+alone. Earlier resets are not repeated.
+
+On deletion, database changes commit before file removal. Shared media stays
+available to surviving owners. The API's `files_deleted` counts removed tracks,
+uploads and uploaded covers. If `file_errors` is present, the account was deleted
+but cleanup was incomplete. Check the server logs before inspecting leftover
+files. Do not retry the account deletion. No earlier deletions are revisited.
+
+### Reconcile incomplete cleanup
+
+1. Note the deletion time and account ID. In restricted server logs, find the matching account deletion and media or avatar cleanup warnings. Keep filenames private.
+2. Pause storage writers and back up the database and files together. Resolve any storage permissions or availability errors before inspecting the affected files.
+3. Check each candidate against all surviving owners. Compare media paths with `Audio.file_path`, `LocalAudio.file`, `LocalAudio.cover_art` and `LocalAudioPlaylist.cover_image`. Check avatar names and full references in `Account.avatar`. If a lookup failed, a path is ambiguous or any reference remains, keep the file.
+4. Move only verified unreferenced files within managed storage to protected quarantine. Resume writers, confirm surviving accounts can still access their media and restore any needed file before clearing quarantine according to your retention policy.
 
 ## Frontend Implementation
 
@@ -147,7 +168,7 @@ Enhanced admin interface with:
 - Create user dialog with full settings
 - Edit user dialog with quota management
 - User details modal with comprehensive info
-- Quick actions (activate/deactivate, reset storage, reset 2FA)
+- Quick actions (activate/deactivate, recalculate storage usage, reset 2FA)
 
 **UI Components**:
 ```tsx
@@ -161,17 +182,18 @@ Enhanced admin interface with:
 
 ## Migration Strategy
 
-### Step 1: Run Migrations
+### Step 1: Apply Migrations
+
+Installing or upgrading needs no migration command: the container applies the committed
+migrations when it starts (`docker_assets/run.sh`). Follow the [main README](../../README.md)
+for installation. Do not run `makemigrations` on an installed instance; it would create
+schema changes that exist only on that machine.
+
+Only a contributor who changes a model creates a migration, and commits it with the change:
 
 ```bash
-# Create migrations
-python manage.py makemigrations user channel audio playlist
-
-# Apply migrations
+python manage.py makemigrations
 python manage.py migrate
-
-# Create superuser
-python manage.py createsuperuser
 ```
 
 ### Step 2: Data Migration
@@ -247,31 +269,12 @@ POST /api/user/admin/users/
 }
 ```
 
-### User Adding YouTube Account
-
-```bash
-POST /api/user/admin/youtube-accounts/
-{
-  "account_name": "Personal YouTube",
-  "youtube_channel_id": "UCxxxxxxxx",
-  "youtube_channel_name": "John's Channel",
-  "cookies_file": "# Netscape HTTP Cookie File...",
-  "auto_download": true,
-  "download_quality": "high"
-}
-```
-
 ### User Subscribing to Channel
 
 ```bash
-POST /api/channels/
+POST /api/channel/
 {
-  "channel_id": "UCxxxxxxxx",
-  "channel_name": "Tech Channel",
-  "youtube_account": 1,  # User's YouTube account ID
-  "subscribed": true,
-  "auto_download": true,
-  "download_quality": "auto"
+  "url": "https://www.youtube.com/@channel"
 }
 ```
 
@@ -335,7 +338,7 @@ def can_add_playlist(self):
 ### Authentication
 
 1. **User Authentication**: Standard Django auth with 2FA support
-2. **YouTube Authentication**: Cookie-based (stored per user)
+2. **YouTube Authentication**: one cookies file for the whole instance, supplied by the operator; nothing is stored per user
 3. **API Authentication**: Token-based with user context
 
 ### File Storage
@@ -348,12 +351,10 @@ User files should be stored in isolated directories:
   └── users/
       ├── user_1/
       │   ├── audio/
-      │   ├── thumbnails/
-      │   └── cookies/
+      │   └── thumbnails/
       ├── user_2/
       │   ├── audio/
-      │   ├── thumbnails/
-      │   └── cookies/
+      │   └── thumbnails/
       └── ...
 ```
 
@@ -366,10 +367,6 @@ Update tasks to respect user isolation:
 def download_audio(audio_id, user_id):
     audio = Audio.objects.get(id=audio_id, owner_id=user_id)
     user = audio.owner
-    
-    # Use user's YouTube account
-    youtube_account = audio.channel.youtube_account
-    cookies_file = youtube_account.cookies_file if youtube_account else None
     
     # Download to user's directory
     output_path = f'/media/users/user_{user_id}/audio/'

@@ -1,7 +1,8 @@
 """User serializers"""
 
 from rest_framework import serializers
-from user.models import EXTRA_SETTINGS_MAX_BYTES, Account, UserConfig, APIKey, Passkey, extra_settings_fit
+from user.models import Account, UserConfig, APIKey, Passkey
+from user.player_settings import player_settings_errors
 
 
 class AccountSerializer(serializers.ModelSerializer):
@@ -48,7 +49,7 @@ class ProfileSerializer(AccountSerializer):
 class LoginSerializer(serializers.Serializer):
     """Login serializer"""
     username = serializers.CharField()
-    password = serializers.CharField(write_only=True)
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
     two_factor_code = serializers.CharField(required=False, allow_blank=True)
 
 
@@ -66,12 +67,13 @@ class UserConfigSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['updated_at']
 
-    def validate_extra_settings(self, value):
-        if not extra_settings_fit(value):
-            raise serializers.ValidationError(
-                f'Extra settings must be an object of at most {EXTRA_SETTINGS_MAX_BYTES // 1024} KB.'
-            )
-        return value
+    def to_internal_value(self, data):
+        values = super().to_internal_value(data)
+        # HTML form values arrive as text. JSON already carries the caller's types.
+        errors = player_settings_errors(values if hasattr(data, 'getlist') else data)
+        if errors:
+            raise serializers.ValidationError(errors)
+        return values
 
 
 class TwoFactorSetupSerializer(serializers.Serializer):

@@ -1,7 +1,7 @@
 """Models for artwork and metadata"""
 from functools import partial
 
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.db.models import Q
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
@@ -108,8 +108,22 @@ class Artwork(models.Model):
         return f"{self.artwork_type} ({self.source})"
 
 
+def lock_artwork_publication():
+    """Inside atomic(), guard promotion through commit, even under an outer transaction."""
+    with connection.cursor() as cursor:
+        if connection.vendor == 'postgresql':
+            # Two-key namespace is separate from the single-key disk reservation lock.
+            cursor.execute('SELECT pg_advisory_xact_lock(%s, %s)', [0x5357, 77])
+        elif connection.vendor == 'sqlite':
+            # Reserve the single writer before promoting or unlinking, without changing rows.
+            table = connection.ops.quote_name(Artwork._meta.db_table)
+            cursor.execute(f'UPDATE {table} SET local_path = local_path WHERE 0')
+
+
+@transaction.atomic
 def remove_image_nothing_keeps(local_path):
     """Returns True if bytes were removed. Two rows may point at one file, so the last one decides."""
+    lock_artwork_publication()
     if Artwork.objects.filter(local_path=local_path).exists():
         return False
     return delete_artwork_file(local_path)

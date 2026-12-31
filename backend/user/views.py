@@ -7,18 +7,22 @@ import re
 import secrets
 from copy import copy
 from pathlib import Path
-from django.contrib.auth import authenticate, login, logout
+from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db import DatabaseError, IntegrityError, transaction
 from django.http import HttpResponse, FileResponse
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status
+from rest_framework.authentication import SessionAuthentication
 from rest_framework.authtoken.models import Token
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.parsers import MultiPartParser, FormParser
+from common.expiring_token import is_token_expired
 from common.permissions import NotFromAnotherSite
 from common.views import ApiBaseView
 from common.rate_limiter import get_client_ip
@@ -171,7 +175,12 @@ class UserProfileView(ApiBaseView):
         email = request.data.get('email')
         first_name = request.data.get('first_name')
         last_name = request.data.get('last_name')
-        current_password = request.data.get('current_password', '').strip()
+        current_password = request.data.get('current_password', '')
+        if not isinstance(current_password, str):
+            return Response(
+                {'error': 'Current password must be a string'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
         
         # At least one field must be provided
         if not username and not email and first_name is None and last_name is None:
@@ -223,9 +232,25 @@ class UserProfileView(ApiBaseView):
                 status=status.HTTP_401_UNAUTHORIZED
             )
         
+        # Reject the whole edit before either delivery or persistence.
+        for field in ('username', 'email', 'first_name', 'last_name'):
+            if field not in request.data:
+                continue
+            value = request.data[field]
+            limit = Account._meta.get_field(field).max_length
+            if not isinstance(value, str) or len(value) > limit or '\x00' in value:
+                return Response({'error': f'{field} must be a string of at most {limit} characters'},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+        if 'email' in request.data and email != user.email:
+            try:
+                validate_email(email)
+            except ValidationError:
+                return Response({'error': 'Invalid email address'}, status=status.HTTP_400_BAD_REQUEST)
+
         # Validate username
-        if username:
-            username = str(username).strip()
+        if 'username' in request.data and username != user.username:
+            username = username.strip()
             # The current name sent back unchanged is not a new choice: names from before
             # this rule stay usable.
             refusal = None if username == user.username else username_refusal(username)
@@ -280,14 +305,6 @@ class UserProfileView(ApiBaseView):
 
         if needs_confirmation:
             from user.email_verification import send_email_change_confirmation
-
-            # Sending now precedes persistence. Reject edits that cannot fit before
-            # a link leaves the application.
-            for field, value in {**changes, 'email': email}.items():
-                limit = Account._meta.get_field(field).max_length
-                if not isinstance(value, str) or len(value) > limit:
-                    return Response({'error': f'{field} must be a string of at most {limit} characters'},
-                                    status=status.HTTP_400_BAD_REQUEST)
 
             issued = timezone.now().replace(microsecond=0)  # Signed tokens use whole seconds.
             # Reuse a successful request on retry, but allow a new link after expiry.
@@ -483,14 +500,18 @@ class ChangePasswordView(ApiBaseView):
         user.set_password(new_password)
         user.password_change_required = False
         user.save()
-        
-        # Delete old token and create new one for security
+
+        # Only the session that authenticated this change should survive it.
+        if isinstance(request.successful_authenticator, SessionAuthentication):
+            update_session_auth_hash(request, user)
+
+        # Keep rotating the compatibility token for programmatic clients.
         Token.objects.filter(user=user).delete()
         new_token = Token.objects.create(user=user)
         
         return Response({
             'message': 'Password changed successfully',
-            'token': new_token.key  # Return new token so user stays logged in
+            'token': new_token.key,
         })
 
 
@@ -628,7 +649,12 @@ class LoginView(APIView):
         # Compatibility path for non-browser/programmatic clients that still
         # require token auth. Browser clients should rely on HttpOnly session cookie.
         if request.data.get('return_token'):
-            token, _ = Token.objects.get_or_create(user=user)
+            with transaction.atomic():
+                Account.objects.select_for_update().get(pk=user.pk)
+                token, created = Token.objects.select_for_update().get_or_create(user=user)
+                if not created and is_token_expired(token):
+                    token.delete()
+                    token = Token.objects.create(user=user)
             response_data['token'] = token.key
 
         return Response(response_data)
@@ -654,32 +680,18 @@ class LogoutView(ApiBaseView):
         return Response({'message': 'Logged out successfully'})
 
 
+REGISTRATION_CLOSED = {
+    'error': 'Public registration is disabled',
+    'message': 'New users can only be created by administrators. Please contact your system administrator for account creation.',
+}
+
+
 class RegisterView(APIView):
-    """
-    Registration endpoint - DISABLED
-    Public registration is not allowed. Only admins can create new users.
-    """
+    """Tells a visitor that accounts are made by an administrator. There is no public sign-up."""
     permission_classes = [AllowAny]
-    
+
     def post(self, request):
-        """Block public registration"""
-        from config.user_settings import ALLOW_PUBLIC_REGISTRATION
-        
-        if not ALLOW_PUBLIC_REGISTRATION:
-            return Response(
-                {
-                    'error': 'Public registration is disabled',
-                    'message': 'New users can only be created by administrators. Please contact your system administrator for account creation.'
-                },
-                status=status.HTTP_403_FORBIDDEN
-            )
-        
-        # If registration is enabled in settings, this would handle it
-        # This code is kept for potential future use
-        return Response(
-            {'error': 'Registration endpoint not implemented'},
-            status=status.HTTP_501_NOT_IMPLEMENTED
-        )
+        return Response(REGISTRATION_CLOSED, status=status.HTTP_403_FORBIDDEN)
 
 
 class UserConfigView(ApiBaseView):
@@ -698,17 +710,14 @@ class UserConfigView(ApiBaseView):
         """Update user configuration"""
         from user.models import UserConfig
         
-        # Get or create user config
-        config, created = UserConfig.objects.get_or_create(user=request.user)
-        
-        # Update config
-        serializer = UserConfigSerializer(config, data=request.data, partial=True)
+        # Validate before even creating a first preferences row. Write only the supplied fields.
+        serializer = UserConfigSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        serializer.save()
+        config, _ = UserConfig.objects.update_or_create(user=request.user, defaults=serializer.validated_data)
         
         return Response({
             'message': 'Settings saved successfully',
-            'config': serializer.data
+            'config': UserConfigSerializer(config).data
         })
 
 

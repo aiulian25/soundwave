@@ -80,16 +80,28 @@ def get_update_info(force=False):
     if not settings.UPDATE_CHECK_ENABLED:
         return _update_info(_NOT_CHECKED)
 
-    github = None if force else cache.get(_CACHE_KEY)
-    if github is None:
+    if not force:
         try:
-            github = _fetch_github()
-            cache.set(_CACHE_KEY, github, _CACHE_TTL)
-        except Exception as exc:  # noqa: BLE001 - fail closed, never break the page
-            logger.info("Update check skipped: %s", exc)
-            github = _NOT_CHECKED
-            cache.set(_CACHE_KEY, github, _CACHE_TTL_ERROR)
+            cached = cache.get(_CACHE_KEY)
+            if cached is not None:
+                return _update_info(cached)
+            # Reserve the retry window even if the eventual cache write fails.
+            if not cache.add(_CACHE_KEY, _NOT_CHECKED, _CACHE_TTL_ERROR):
+                return _update_info(_NOT_CHECKED)
+        except Exception:
+            logger.info("Update cache unavailable, skipping lookup")
+            return _update_info(_NOT_CHECKED)
 
+    try:
+        github = _fetch_github()
+    except Exception:
+        logger.info("Update lookup failed")
+        github = _NOT_CHECKED
+
+    try:
+        cache.set(_CACHE_KEY, github, _CACHE_TTL_ERROR if github is _NOT_CHECKED else _CACHE_TTL)
+    except Exception:
+        logger.info("Could not cache update result")
     return _update_info(github)
 
 

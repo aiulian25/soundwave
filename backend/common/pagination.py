@@ -18,12 +18,12 @@ def _requested_page(request):
     return page
 
 
-def paginated_response(request, queryset, serializer_class):
+def paginated_response(request, queryset, serializer_class, *, page_size=PAGE_SIZE):
     """`queryset` needs a total order, or rows can repeat or vanish between pages."""
     page = _requested_page(request)
     count = queryset.count()
-    start = (page - FIRST_PAGE) * PAGE_SIZE
-    end = start + PAGE_SIZE
+    start = (page - FIRST_PAGE) * page_size
+    end = start + page_size
     # The count already answers an out-of-range request. Even a valid Python
     # integer can be too large to represent as a database OFFSET.
     data = serializer_class(queryset[start:end], many=True).data if start < count else []
@@ -32,6 +32,6 @@ def paginated_response(request, queryset, serializer_class):
         'paginate': True,
         'count': count,
         'page': page,
-        'page_size': PAGE_SIZE,
+        'page_size': page_size,
         'next': page + 1 if end < count else None,
     })

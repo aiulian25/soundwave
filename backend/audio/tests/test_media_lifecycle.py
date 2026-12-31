@@ -12,8 +12,9 @@ from unittest import mock
 
 import yt_dlp
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.db import transaction
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -53,8 +54,9 @@ def make_audio(owner, file_path=SHARED_PATH, youtube_id=YOUTUBE_ID):
     )
 
 
-class MediaLifecycleTestCase(TestCase):
+class MediaLifecycleFixture:
     def setUp(self):
+        super().setUp()
         self.media_root = Path(tempfile.mkdtemp(prefix='soundwave 100%(id)s '))
         self.addCleanup(shutil.rmtree, self.media_root)
         settings_override = override_settings(MEDIA_ROOT=str(self.media_root), DATA_DIR=str(self.media_root / 'data'))
@@ -74,6 +76,10 @@ class MediaLifecycleTestCase(TestCase):
     def tags_of(self, audio):
         audio.refresh_from_db()
         return ID3TagService().read_tags(str(self.media_root / audio.file_path)) or {}
+
+
+class MediaLifecycleTestCase(MediaLifecycleFixture, TestCase):
+    pass
 
 
 class OwnerPathTests(MediaLifecycleTestCase):
@@ -134,7 +140,8 @@ class TagIsolationTests(MediaLifecycleTestCase):
         bob_audio.refresh_from_db()
         self.assertEqual(bob_audio.file_path, SHARED_PATH)
         alice_audio.refresh_from_db()
-        self.assertEqual(alice_audio.file_path, f'users/{self.alice.pk}/{YOUTUBE_ID}.wav')
+        self.assertTrue(alice_audio.file_path.startswith(f'users/{self.alice.pk}/'))
+        self.assertEqual(alice_audio.file_size, len(self.bytes_of(alice_audio)))
         self.assertEqual(self.tags_of(alice_audio).get('title'), 'Alice Title')
 
     def test_metadata_view_edits_a_private_copy(self):
@@ -143,24 +150,28 @@ class TagIsolationTests(MediaLifecycleTestCase):
         client = APIClient()
         client.force_authenticate(self.alice)
         response = client.post(
-            f'/api/audio/{YOUTUBE_ID}/metadata/apply/', {'title': 'Edited', 'source': 'manual'}, format='json'
+            f'/api/audio/{YOUTUBE_ID}/metadata/apply/', {'album': 'Edited', 'source': 'manual'}, format='json'
         )
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(self.bytes_of(bob_audio), bob_bytes_before)
         alice_audio.refresh_from_db()
         self.assertNotEqual(alice_audio.file_path, SHARED_PATH)
+        self.assertEqual(response.data['tag_status'], 'written')
+        self.assertEqual(self.tags_of(alice_audio).get('album'), 'Edited')
+        self.assertEqual(alice_audio.file_size, len(self.bytes_of(alice_audio)))
 
-    def test_a_file_nobody_else_uses_is_edited_in_place(self):
+    def test_even_a_private_file_is_staged_before_publication(self):
         write_wav(self.media_root / SHARED_PATH)
         audio = make_audio(self.alice)
         update_id3_tags_from_metadata(audio.pk)
         audio.refresh_from_db()
-        self.assertEqual(audio.file_path, SHARED_PATH)
+        self.assertNotEqual(audio.file_path, SHARED_PATH)
+        self.assertEqual(self.tags_of(audio).get('title'), 'Shared Title')
 
     def test_failed_copy_leaves_the_row_and_refuses_the_edit(self):
         alice_audio, bob_audio = self.shared_pair()
         bob_bytes_before = self.bytes_of(bob_audio)
-        with mock.patch('audio.storage_service.filecmp.cmp', return_value=False), \
+        with mock.patch('audio.storage_service.shutil.copyfile', side_effect=OSError('copy failed')), \
                 mock.patch('audio.tasks_artwork.ID3TagService') as tag_service:
             update_id3_tags_from_metadata(alice_audio.pk)
         tag_service.assert_not_called()
@@ -224,6 +235,8 @@ class DeleteTests(MediaLifecycleTestCase):
     def test_remove_reports_only_bytes_it_removed(self):
         self.assertFalse(remove_if_unreferenced('never-existed.wav'))
 
+
+class AccountDeleteTests(MediaLifecycleFixture, TransactionTestCase):
     def test_admin_delete_removes_the_owners_folder_and_keeps_shared_bytes(self):
         write_wav(self.media_root / SHARED_PATH)
         private = f'users/{self.alice.pk}/PRIVATE.wav'
@@ -309,12 +322,15 @@ class RepairAndCancelTests(MediaLifecycleTestCase):
 
     def test_a_finished_download_lands_in_the_owners_folder(self):
         self._download_with(lambda: None)
-        self.assertEqual(Audio.objects.get(owner=self.alice).file_path, f'users/{self.alice.pk}/{YOUTUBE_ID}.wav')
+        stored = Path(Audio.objects.get(owner=self.alice).file_path)
+        self.assertEqual(stored.parent.parent, Path('users') / str(self.alice.pk))
+        self.assertEqual(stored.name, f'{YOUTUBE_ID}.wav')
+        self.assertTrue((self.media_root / stored).is_file())
 
     def test_a_cancelled_download_leaves_no_bytes_behind(self):
         self._download_with(lambda: DownloadQueue.objects.all().delete())
         self.assertFalse(Audio.objects.exists())
-        self.assertFalse((self.media_root / f'users/{self.alice.pk}/{YOUTUBE_ID}.wav').exists())
+        self.assertEqual(list((self.media_root / 'users' / str(self.alice.pk)).iterdir()), [])
 
 
 class MigrationCommandTests(MediaLifecycleTestCase):
@@ -365,6 +381,32 @@ class MigrationCommandTests(MediaLifecycleTestCase):
         self.assertEqual((self.media_root / SHARED_PATH).read_bytes(), original)
         self.assertEqual([row['previous_path'] for row in self.journal_rows()], [SHARED_PATH, SHARED_PATH])
 
+    def test_limit_plans_only_the_selected_copy_with_margin(self):
+        self.three_owners()
+        size = (self.media_root / SHARED_PATH).stat().st_size
+        with mock.patch(self.DISK_USAGE, return_value=mock.Mock(free=2**30 + size)):
+            self.assertIn('1 planned copy', self.run_command('--limit', '1'))
+            with self.assertRaisesMessage(CommandError, 'Not enough free space'):
+                self.run_command('--apply')
+            self.run_command('--apply', '--limit', '1')
+        self.assertEqual(len(self.journal_rows()), 1)
+        self.assertEqual(Audio.objects.filter(file_path=SHARED_PATH).count(), 2)
+
+    def test_failed_copy_spends_batch_slot_and_resume_appends_only_successes(self):
+        first, second, _ = self.three_owners()
+        self.run_command('--apply', '--limit', '1')
+        with mock.patch('audio.storage_service._copy_verified', side_effect=OSError('disk full')):
+            with self.assertRaisesMessage(CommandError, '1 failed'):
+                self.run_command('--apply', '--limit', '1')
+        self.assertEqual([row['audio_id'] for row in self.journal_rows()], [first.pk])
+        self.run_command('--apply')
+        self.assertEqual([row['audio_id'] for row in self.journal_rows()], [first.pk, second.pk])
+
+    def test_nonpositive_batch_is_rejected(self):
+        for limit in ('0', '-1'):
+            with self.assertRaisesMessage(CommandError, 'positive'):
+                self.run_command('--limit', limit)
+
     def test_batches_resume_and_a_finished_run_is_a_no_op(self):
         self.three_owners()
         self.run_command('--apply', '--limit', '1')
@@ -395,6 +437,53 @@ class MigrationCommandTests(MediaLifecycleTestCase):
     def test_refuses_to_start_without_enough_free_space(self):
         self.three_owners()
         with mock.patch(self.DISK_USAGE, return_value=mock.Mock(free=1)):
-            output = self.run_command('--apply')
-        self.assertIn('Not enough free space', output)
+            with self.assertRaisesMessage(CommandError, 'Not enough free space'):
+                self.run_command('--apply')
         self.assertEqual(Audio.objects.filter(file_path=SHARED_PATH).count(), 3)
+
+
+class PlayerAvailabilityTests(MediaLifecycleTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = APIClient()
+        self.client.force_authenticate(self.alice)
+        self.url = f'/api/audio/{YOUTUBE_ID}/'
+        self.enterContext(mock.patch('audio.tasks_lyrics.fetch_lyrics_for_audio.delay'))
+
+    def test_missing_tracks_have_no_ticket_and_can_be_requeued(self):
+        from appsettings.backup import _download_plan
+
+        track = make_audio(self.alice, '')
+        for path in ('', 'gone.flac'):
+            track.file_path = path
+            track.save(update_fields=['file_path'])
+            response = self.client.get(self.url + 'player/')
+            self.assertEqual(response.status_code, 404)
+            self.assertNotIn('stream_ticket_url', response.json())
+            self.assertFalse(self.client.get(self.url).json()['downloaded'])
+            self.assertEqual(self.client.get(self.url + 'download/').status_code, 404)
+            self.assertEqual(len(_download_plan(self.alice, [{'youtube_id': YOUTUBE_ID, 'title': 'T'}])), 1)
+        with mock.patch('download.broker_room.download_message_room', return_value=False):
+            self.assertEqual(self.client.post(self.url, {'action': 'download'}).status_code, 202)
+        self.assertTrue(DownloadQueue.objects.get(owner=self.alice, youtube_id=YOUTUBE_ID).auto_start)
+
+    def test_restored_flac_attachment_and_signed_stream_agree(self):
+        from common.streaming import serve_media_with_range
+        from django.contrib.auth.models import AnonymousUser
+        from django.test import RequestFactory
+
+        track = make_audio(self.alice, 'My Track.FLAC')
+        (self.media_root / track.file_path).write_bytes(b'fLaCtest')
+        player = self.client.get(self.url + 'player/').json()
+        self.assertEqual(player['stream_url'], '/media/My%20Track.FLAC')
+        attachment = self.client.get(self.url + 'download/')
+        self.assertEqual(attachment['Content-Type'], 'audio/flac')
+        self.assertEqual(b''.join(attachment.streaming_content), b'fLaCtest')
+        request = RequestFactory().get(player['stream_ticket_url'], HTTP_RANGE='bytes=0-3')
+        request.user = AnonymousUser()
+        response = serve_media_with_range(request, track.file_path, self.media_root)
+        self.addCleanup(response.close)
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response['Content-Type'], 'audio/flac')
+        self.assertEqual(b''.join(response.streaming_content), b'fLaC')
+        self.assertTrue(player['audio']['downloaded'])

@@ -1,7 +1,7 @@
 """Download serializers"""
 
 from rest_framework import serializers
-from download.claims import is_youtube_collection_url
+from download.claims import canonical_download_url, is_youtube_collection_url
 from download.models import DownloadQueue
 from common.url_security import check_public_http_url, message_for
 
@@ -22,6 +22,9 @@ def validate_single_item_url(value):
     """The queue downloads one track per row; collections have their own subscribe flows."""
     if is_youtube_collection_url(value):
         raise serializers.ValidationError('This is a playlist or channel. Subscribe to it instead.')
+    limit = DownloadQueue._meta.get_field('url').max_length
+    if len(canonical_download_url(value)) > limit:
+        raise serializers.ValidationError(f'The normalized URL must be at most {limit} characters.')
     return value
 
 

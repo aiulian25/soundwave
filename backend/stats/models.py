@@ -1,10 +1,24 @@
 """Stats models"""
 
 from django.db import models
+from django.db.models.functions import TruncDate
+from django.db.models.signals import pre_delete, post_delete
+from django.dispatch import receiver
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 
 User = get_user_model()
+
+
+class ListeningReceipt(models.Model):
+    """Identity only. Survives history and track deletion, never account deletion."""
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='+')
+    event_id = models.UUIDField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'event_id'], name='unique_listening_receipt'),
+        ]
 
 
 class ListeningHistory(models.Model):
@@ -189,3 +203,39 @@ class ListeningStreak(models.Model):
     
     def __str__(self):
         return f"{self.user.username} - {self.date}: {self.tracks_played} tracks"
+
+
+def lock_listener(user_id):
+    # Match the account-first order used for catalog changes.
+    User.objects.select_for_update(no_key=True).only('pk').get(pk=user_id)
+
+
+def reconcile_days(user_id, dates=None):
+    """Replace derived local days from surviving plays under the listener lock."""
+    days = ListeningStreak.objects.filter(user_id=user_id)
+    history = ListeningHistory.objects.filter(user_id=user_id).order_by()
+    if dates is not None:
+        days = days.filter(date__in=dates)
+        history = history.filter(listened_at__date__in=dates)
+    days.delete()
+    totals = history.values(date=TruncDate('listened_at')).annotate(
+        tracks_played=models.Count('pk'), duration_listened=models.Sum('duration_listened'),
+    )
+    ListeningStreak.objects.bulk_create([ListeningStreak(user_id=user_id, **row) for row in totals])
+
+
+@receiver(pre_delete, sender='audio.Audio')
+def capture_listening_days(sender, instance, origin, **kwargs):
+    if isinstance(origin, User) or getattr(origin, 'model', None) is User:
+        return
+    from stats.time_ranges import listening_dates
+
+    lock_listener(instance.owner_id)
+    instance._listening_days = listening_dates(ListeningHistory.objects.filter(audio_id=instance.pk).order_by())
+
+
+@receiver(post_delete, sender='audio.Audio')
+def reconcile_track_days(sender, instance, **kwargs):
+    dates = getattr(instance, '_listening_days', None)
+    if dates:
+        reconcile_days(instance.owner_id, dates)

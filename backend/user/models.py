@@ -50,7 +50,8 @@ class Account(AbstractUser):
     pending_email_sent_at = models.DateTimeField(blank=True, null=True)
     username = models.CharField(max_length=30, unique=True)
     date_joined = models.DateTimeField(verbose_name='date joined', auto_now_add=True)
-    last_login = models.DateTimeField(verbose_name='last login', auto_now=True)
+    # Pre-0019 saves are unreliable as evidence of sign-in. Keep only for rollback.
+    legacy_last_login = models.DateTimeField(null=True, editable=False)
     is_admin = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
@@ -231,7 +232,7 @@ class UserConfig(models.Model):
     smart_shuffle_history_size = models.IntegerField(default=10, help_text="Number of recent songs to avoid in smart shuffle (5-50)")
     
     # Visualizer Settings
-    visualizer_theme = models.CharField(max_length=50, default='rounded-bars', help_text="Audio visualizer theme")
+    visualizer_theme = models.CharField(max_length=50, default='radial-metallic', help_text="Audio visualizer theme")
     visualizer_enabled = models.BooleanField(default=True, help_text="Enable audio visualizer")
     visualizer_glow = models.BooleanField(default=True, help_text="Enable glow effect on visualizer")
     
@@ -247,6 +248,8 @@ class UserConfig(models.Model):
     )
     
     # Display Settings
+    # No list reads this: page sizes are fixed (common/pagination.py). It is kept, and still accepted
+    # by the settings endpoint and the backup, so older clients and older backups keep working.
     items_per_page = models.IntegerField(default=50, help_text="Items per page in lists")
     
     # Prefetch/Caching Settings
@@ -301,14 +304,17 @@ class APIKey(models.Model):
         ('write', 'Read & Write'),
         ('admin', 'Full Admin'),
     ]
-    permission = models.CharField(max_length=20, choices=PERMISSION_CHOICES, default='read')
+    permission = models.CharField(
+        max_length=20, choices=PERMISSION_CHOICES, default='read',
+        help_text="Compatibility label only. Grants no additional access.",
+    )
     
     # Scopes - what data this key can access
-    scope_stats = models.BooleanField(default=True, help_text="Can access stats/widget API")
-    scope_audio = models.BooleanField(default=False, help_text="Can access audio API")
-    scope_channels = models.BooleanField(default=False, help_text="Can access channels API")
-    scope_playlists = models.BooleanField(default=False, help_text="Can access playlists API")
-    scope_downloads = models.BooleanField(default=False, help_text="Can access downloads API")
+    scope_stats = models.BooleanField(default=True, help_text="Read widget statistics and dashboard counters.")
+    scope_audio = models.BooleanField(default=False, help_text="Read artwork for the key owner's tracks only.")
+    scope_channels = models.BooleanField(default=False, help_text="Reserved for compatibility. Grants no access.")
+    scope_playlists = models.BooleanField(default=False, help_text="Reserved for compatibility. Grants no access.")
+    scope_downloads = models.BooleanField(default=False, help_text="Reserved for compatibility. Grants no access.")
     
     # Status
     is_active = models.BooleanField(default=True)

@@ -2,14 +2,14 @@
 
 from django.core.management.base import BaseCommand
 
-from playlist.models import Playlist
+from playlist.models import SAME_OWNER, Playlist, PlaylistItem
 
 
 BATCH_SIZE = 100
 
 
 class Command(BaseCommand):
-    help = 'Recount local playlist files and custom memberships. Dry run unless --apply.'
+    help = 'Report owner mismatches, then recount owned playlist members. Dry run unless --apply.'
 
     def add_arguments(self, parser):
         parser.add_argument('--owner', help='Limit the recount to this username.')
@@ -19,6 +19,15 @@ class Command(BaseCommand):
         playlists = Playlist.objects.order_by('pk')
         if options['owner'] is not None:
             playlists = playlists.filter(owner__username=options['owner'])
+        # Report every mismatch in scope before writing even the first corrected count.
+        mismatches = PlaylistItem.objects.filter(playlist__in=playlists).exclude(SAME_OWNER).order_by('pk')
+        for item, playlist, audio, owner, track_owner in mismatches.values_list(
+            'pk', 'playlist_id', 'audio_id', 'playlist__owner_id', 'audio__owner_id',
+        ).iterator(chunk_size=BATCH_SIZE):
+            self.stdout.write(
+                f'Owner mismatch: membership_id={item} playlist_id={playlist} audio_id={audio} '
+                f'playlist_owner_id={owner} audio_owner_id={track_owner}'
+            )
         ids = playlists.values_list('pk', 'owner_id')
         changed = 0
         remaining = ids

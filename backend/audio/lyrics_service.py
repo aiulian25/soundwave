@@ -2,10 +2,13 @@
 import re
 import requests
 import logging
+from audio.provider_budget import SearchBudget, ProviderUnavailable, validate_search
 from typing import Optional, Dict, Any, Tuple
 from datetime import timedelta
 from django.utils import timezone
 from django.core.cache import cache
+from django.db import DatabaseError, transaction
+from django.db.models import F
 
 from audio.lrc import LRC_TIMESTAMP_PATTERN  # noqa: F401  (importers expect it here)
 
@@ -187,17 +190,21 @@ class LRCLIBClient:
                 - instrumental: Boolean if track is instrumental
                 - language: Language code
         """
-        # Try direct get endpoint first (more accurate with duration)
+        # A successful fallback can recover a direct outage. An empty search cannot.
+        failed = False
         if duration and duration > 0:
-            result = self._get_lyrics_direct(title, artist_name, album_name, duration)
-            if result and not result.get('not_found'):
-                return result
-        
-        # Fall back to search endpoint (works without exact duration)
+            try:
+                result = self._get_lyrics_direct(title, artist_name, album_name, duration)
+                if provider_hit(result):
+                    return result
+            except LyricsAPIError:
+                failed = True
         result = self._search_lyrics(title, artist_name, duration)
-        if result:
+        if provider_hit(result):
             return result
-        
+        if failed:
+            raise LyricsAPIError(PROVIDER_UNAVAILABLE)
+
         # Nothing found
         return {
             'synced_lyrics': '',
@@ -240,9 +247,8 @@ class LRCLIBClient:
             
             return self._parse_lyrics_response(data)
             
-        except requests.exceptions.RequestException as e:
-            logger.debug(f"Direct get failed for {title} - {artist_name}: {e}")
-            return None
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+            raise LyricsAPIError(PROVIDER_UNAVAILABLE) from exc
     
     def search_lyrics_suggestions(
         self,
@@ -257,12 +263,14 @@ class LRCLIBClient:
         3. Keywords extracted from query
         4. Individual significant words
         """
+        validate_search(query, artist_name)
+        budget = SearchBudget()
         all_suggestions = []
         seen_ids = set()
         
         # Strategy 1: Search with track_name and artist_name if we have both
         if artist_name:
-            results = self._do_search({'track_name': query, 'artist_name': artist_name})
+            results = self._do_search(budget, {'track_name': query, 'artist_name': artist_name})
             for item in results:
                 if item['id'] not in seen_ids:
                     seen_ids.add(item['id'])
@@ -270,7 +278,7 @@ class LRCLIBClient:
         
         # Strategy 2: General search with full query
         if len(all_suggestions) < 10:
-            results = self._do_search({'q': query})
+            results = self._do_search(budget, {'q': query})
             for item in results:
                 if item['id'] not in seen_ids:
                     seen_ids.add(item['id'])
@@ -279,10 +287,10 @@ class LRCLIBClient:
         # Strategy 3: Extract keywords and search
         keywords = self._extract_search_keywords(query)
         if keywords and len(all_suggestions) < 10:
-            for keyword_combo in keywords:
+            for keyword_combo in keywords[:2]:
                 if len(all_suggestions) >= 20:
                     break
-                results = self._do_search({'q': keyword_combo})
+                results = self._do_search(budget, {'q': keyword_combo})
                 for item in results:
                     if item['id'] not in seen_ids:
                         seen_ids.add(item['id'])
@@ -290,7 +298,7 @@ class LRCLIBClient:
         
         # Strategy 4: If still no results, try artist name alone (might be in title)
         if not all_suggestions and artist_name:
-            results = self._do_search({'q': artist_name})
+            results = self._do_search(budget, {'q': artist_name})
             for item in results:
                 if item['id'] not in seen_ids:
                     seen_ids.add(item['id'])
@@ -340,23 +348,20 @@ class LRCLIBClient:
         
         return keyword_combos
     
-    def _do_search(self, params: dict) -> list:
+    def _do_search(self, budget, params: dict) -> list:
         """Execute a search and return formatted results"""
         api_endpoint = f"{self.instance_url}/api/search"
         
         try:
-            response = self.session.get(
-                api_endpoint,
-                params=params,
-                timeout=self.TIMEOUT
-            )
+            response = budget.get(self.session, api_endpoint, params=params)
             
             if response.status_code == 404:
                 return []
             
-            response.raise_for_status()
             results = response.json()
             
+            if not isinstance(results, list):
+                raise ProviderUnavailable()
             if not results:
                 return []
             
@@ -379,9 +384,8 @@ class LRCLIBClient:
             
             return suggestions
             
-        except requests.exceptions.RequestException as e:
-            logger.debug(f"Search failed for {params}: {e}")
-            return []
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise ProviderUnavailable() from exc
 
     def _search_lyrics(
         self,
@@ -446,9 +450,8 @@ class LRCLIBClient:
             
             return self._parse_lyrics_response(best_match)
             
-        except requests.exceptions.RequestException as e:
-            logger.debug(f"Search failed for {title} - {artist_name}: {e}")
-            return None
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+            raise LyricsAPIError(PROVIDER_UNAVAILABLE) from exc
     
     def _parse_lyrics_response(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Parse LRCLIB response into standard format"""
@@ -484,9 +487,74 @@ class LRCLIBClient:
         return '\n'.join(lines)
 
 
+PROVIDER_UNAVAILABLE = 'Lyrics provider temporarily unavailable.'
+
+
+def provider_hit(result):
+    return bool(result and not result.get('not_found') and not result.get('error') and (
+        result.get('instrumental') or (result.get('synced_lyrics') or '').strip()
+        or (result.get('plain_lyrics') or '').strip()
+    ))
+
+
+def fetch_outcome(lyrics):
+    if hasattr(lyrics, 'fetch_outcome'):
+        return lyrics.fetch_outcome
+    if lyrics.is_instrumental:
+        return 'instrumental'
+    if lyrics.has_lyrics:
+        return 'hit'
+    return 'error' if lyrics.last_error else 'miss'
+
+
 class LyricsAPIError(Exception):
     """Exception for lyrics API errors"""
     pass
+
+
+def lyrics_snapshot(lyrics):
+    # The public timing revision covers synced text only. Include plain text, provenance,
+    # original timing and fetched_date (a recreated row reuses the same audio primary key).
+    return tuple(field.value_from_object(lyrics) for field in lyrics._meta.concrete_fields)
+
+
+def locked_lyrics(audio_id, owner_id, *, create=False):
+    """Called only in a short transaction. Lock in owner, track, lyrics order."""
+    from audio.models import Audio
+    from audio.models_lyrics import Lyrics
+    from user.models import Account
+
+    if not Account.objects.select_for_update(no_key=True).filter(pk=owner_id, is_active=True).exists():
+        return None
+    if not Audio.objects.select_for_update(no_key=True).filter(pk=audio_id, owner_id=owner_id).exists():
+        return None
+    rows = Lyrics.objects.select_for_update()
+    if create:
+        return rows.get_or_create(audio_id=audio_id)[0]
+    return rows.filter(audio_id=audio_id).first()
+
+
+@transaction.atomic
+def prepare_lyrics_fetch(audio_id, owner_id, *, selected=None):
+    """Only a fresh selection may create a row. Recheck earlier batch selections."""
+    current = locked_lyrics(audio_id, owner_id, create=selected is None)
+    if selected is not None and (current is None or lyrics_snapshot(current) != lyrics_snapshot(selected)):
+        return None
+    return current
+
+
+@transaction.atomic
+def _publish_lyrics(previous, owner_id, changes, outcome=None):
+    current = locked_lyrics(previous.audio_id, owner_id)
+    if current is None or lyrics_snapshot(current) != lyrics_snapshot(previous):
+        return current
+    for field, value in changes.items():
+        setattr(current, field, value)
+    # An update-only save cannot resurrect a deleted row.
+    current.save(update_fields=[*changes, 'fetched_date'])
+    if outcome:
+        current.fetch_outcome = outcome
+    return current
 
 
 class LyricsService:
@@ -522,7 +590,8 @@ class LyricsService:
         # Check cache first
         if use_cache:
             cached = cache.get(cache_key)
-            if cached is not None:
+            # Legacy negative entries may be transport failures. Only reuse known outcomes.
+            if cached and (provider_hit(cached) or cached.get('outcome') in ('miss', 'error')):
                 logger.debug(f"Cache hit for {title} - {artist_name}")
                 return cached
         
@@ -531,29 +600,16 @@ class LyricsService:
             logger.info(f"Fetching lyrics for {title} - {artist_name}")
             result = self.client.get_lyrics(title, artist_name, album_name, duration)
             
-            # Cache the result (even if not found, to avoid repeated requests)
-            cache_timeout = 86400 * 7  # 7 days
-            if result.get('not_found'):
-                cache_timeout = 86400  # 1 day for not found
-            
-            cache.set(cache_key, result, cache_timeout)
-            
-            return result
-            
-        except LyricsAPIError as e:
-            logger.warning(f"Failed to fetch lyrics: {e}")
-            # Cache the error for a short time to avoid hammering the API
-            error_result = {
-                'synced_lyrics': '',
-                'plain_lyrics': '',
-                'instrumental': False,
-                'language': '',
-                'not_found': True,
-                'error': str(e),
-            }
-            cache.set(cache_key, error_result, 3600)  # 1 hour
-            return error_result
-    
+            if provider_hit(result):
+                cache.set(cache_key, result, 7 * 86400)
+                return result
+            result = {'not_found': True, 'outcome': 'miss'}
+            cache.set(cache_key, result, 86400)
+        except LyricsAPIError:
+            result = {'not_found': True, 'outcome': 'error', 'error': PROVIDER_UNAVAILABLE}
+            cache.set(cache_key, result, 3600)
+        return result
+
     @staticmethod
     def _make_cache_key(title: str, artist: str, album: str, duration: int) -> str:
         """Create cache key from track metadata"""
@@ -561,63 +617,61 @@ class LyricsService:
         key_str = f"{title}|{artist}|{album}|{duration}"
         return f"lyrics:{hashlib.md5(key_str.encode()).hexdigest()}"
     
-    def fetch_and_store_lyrics(self, audio_obj, force: bool = False):
+    def fetch_and_store_lyrics(self, audio_obj, force: bool = False, *, selected=None, retry_failed=False):
+        """Return the latest owned lyrics, or None when the target is no longer available.
+
+        Scheduled retries may bypass the normal attempt limit, but only an explicit
+        replacement may supersede existing lyrics. Neither can supersede a later edit.
         """
-        Fetch lyrics and store in database
-        
-        Args:
-            audio_obj: Audio model instance
-            force: Force fetch even if already attempted
-        """
-        from audio.models_lyrics import Lyrics, LyricsCache
-        
-        # Check if already attempted
-        existing, created = Lyrics.objects.get_or_create(audio=audio_obj)
-        
-        # Lyrics already here, possibly set by hand, are only replaced on an explicit request.
+        from audio.models_lyrics import LyricsCache
+
+        owner_id = audio_obj.owner_id
+        existing = prepare_lyrics_fetch(audio_obj.pk, owner_id, selected=selected)
+        if existing is None:
+            return None
+
         if not force and (existing.has_lyrics or existing.is_instrumental):
             return existing
-        
-        if not force and existing.fetch_attempted and existing.fetch_attempts >= 3:
+
+        # A cached provider response alone would still retry the captions service
+        # and spend another attempt. Only a requested refresh bypasses backoff.
+        if not force and existing.fetch_attempted and existing.fetch_attempts:
+            delay = timedelta(hours=1 if existing.last_error else 24)
+            if existing.fetched_date > timezone.now() - delay:
+                return existing
+
+        attempt_limit = 5 if retry_failed else 3
+        if not force and existing.fetch_attempted and existing.fetch_attempts >= attempt_limit:
             logger.debug(f"Skipping {audio_obj.title} - already attempted {existing.fetch_attempts} times")
             return existing
-        
+
         # Clean title for better lyrics matching
         clean_track, clean_artist = clean_title_for_lyrics(audio_obj.title, audio_obj.channel_name)
         
-        # Check database cache first (with cleaned title)
         duration_rounded = round(audio_obj.duration)
-        cache_entry = LyricsCache.objects.filter(
-            title=clean_track,
-            artist_name=clean_artist,
-            duration=duration_rounded
-        ).first()
-        
-        # Also check with original title as fallback
-        if not cache_entry:
-            cache_entry = LyricsCache.objects.filter(
-                title=audio_obj.title,
-                artist_name=audio_obj.channel_name,
-                duration=duration_rounded
+        if not force and not retry_failed:
+            cached = LyricsCache.objects.filter(
+                not_found=False, title=clean_track, artist_name=clean_artist, duration=duration_rounded,
             ).first()
-        
-        if cache_entry and not force:
-            # Use cached data
-            existing.synced_lyrics = cache_entry.synced_lyrics
-            existing.plain_lyrics = cache_entry.plain_lyrics
-            existing.is_instrumental = cache_entry.is_instrumental
-            existing.language = cache_entry.language
-            existing.source = cache_entry.source
-            existing.fetch_attempted = True
-            existing.save()
-            
-            # Update cache stats
-            cache_entry.access_count += 1
-            cache_entry.save()
-            
-            logger.info(f"Using cached lyrics for {audio_obj.title}")
-            return existing
-        
+            if cached is None:
+                cached = LyricsCache.objects.filter(
+                    not_found=False, title=audio_obj.title, artist_name=audio_obj.channel_name, duration=duration_rounded,
+                ).first()
+
+            if cached and (cached.synced_lyrics or cached.plain_lyrics or cached.is_instrumental):
+                LyricsCache.objects.filter(pk=cached.pk).update(
+                    access_count=F('access_count') + 1, last_accessed=timezone.now(),
+                )
+                return _publish_lyrics(existing, owner_id, {
+                    'synced_lyrics': cached.synced_lyrics,
+                    'plain_lyrics': cached.plain_lyrics,
+                    'is_instrumental': cached.is_instrumental,
+                    'language': cached.language,
+                    'source': cached.source,
+                    'last_error': '',
+                    'fetch_attempted': True,
+                })
+
         # Fetch from API - try multiple strategies
         result = None
         search_attempts = [
@@ -638,6 +692,7 @@ class LyricsService:
                 seen.add(key)
                 unique_attempts.append(attempt)
         
+        unavailable = False
         try:
             for track_title, artist_name in unique_attempts:
                 logger.info(f"Trying lyrics search: track='{track_title}', artist='{artist_name}'")
@@ -647,20 +702,14 @@ class LyricsService:
                     artist_name=artist_name,
                     album_name="",  # YouTube doesn't provide album info
                     duration=duration_rounded,
-                    use_cache=True
+                    use_cache=not force
                 )
                 
-                # If we found lyrics, stop searching
-                if result and not result.get('not_found') and (result.get('synced_lyrics') or result.get('plain_lyrics')):
-                    logger.info(f"Found lyrics with: track='{track_title}', artist='{artist_name}'")
+                if provider_hit(result):
                     break
+                unavailable |= bool(result and result.get('error'))
 
-            # F4 fallback: when LRCLIB has nothing, try the video's own timed captions.
-            lrclib_found = bool(
-                result and not result.get('not_found')
-                and (result.get('synced_lyrics') or result.get('plain_lyrics'))
-            )
-            if not lrclib_found and audio_obj.youtube_id:
+            if not provider_hit(result) and audio_obj.youtube_id:
                 from audio.captions_service import fetch_captions_lrc
                 captions_lrc = fetch_captions_lrc(audio_obj.youtube_id)
                 if captions_lrc:
@@ -676,42 +725,54 @@ class LyricsService:
                         'source': 'captions',
                     }
 
-            # Update lyrics entry
-            existing.synced_lyrics = result.get('synced_lyrics', '') if result else ''
-            existing.plain_lyrics = result.get('plain_lyrics', '') if result else ''
-            existing.is_instrumental = result.get('instrumental', False) if result else False
-            existing.language = result.get('language', '') if result else ''
-            existing.source = (result.get('source') if result else None) or 'lrclib'
-            existing.fetch_attempted = True
-            existing.fetch_attempts += 1
-            existing.last_error = result.get('error', '') if result else ''
-            existing.save()
+        except (LyricsAPIError, requests.RequestException, TimeoutError) as exc:
+            logger.error(f"Error fetching lyrics for {audio_obj.title}: {exc}")
+            result = {'not_found': True, 'error': PROVIDER_UNAVAILABLE}
 
-            # Store in cache with cleaned title (LRCLIB matches only — captions are
-            # per-video, not keyed by title/artist/duration, so they must not be shared).
-            if result and not result.get('not_found') and result.get('source', 'lrclib') != 'captions':
+        if unavailable and not provider_hit(result):
+            result = {'not_found': True, 'error': PROVIDER_UNAVAILABLE}
+
+        # Failed refreshes record the attempt without erasing a usable copy.
+        result = result or {}
+        changes = {
+            'fetch_attempted': True,
+            'fetch_attempts': existing.fetch_attempts + 1,
+            'last_error': result.get('error', ''),
+        }
+        synced = result.get('synced_lyrics') or ''
+        plain = result.get('plain_lyrics') or ''
+        found = provider_hit(result)
+        if found:
+            changes.update(
+                synced_lyrics=synced,
+                plain_lyrics=plain,
+                is_instrumental=result.get('instrumental', False),
+                language=result.get('language', ''),
+                source=result.get('source') or 'lrclib',
+                original_synced_lyrics='',
+                uploaded_filename='',
+            )
+        # Cache only provider data. Complete cache I/O before the final ownership
+        # and version check, so an edit during a slow cache write also wins.
+        if found and changes['source'] == 'lrclib':
+            try:
                 LyricsCache.objects.update_or_create(
                     title=clean_track,
                     artist_name=clean_artist,
                     album_name="",
                     duration=duration_rounded,
                     defaults={
-                        'synced_lyrics': result.get('synced_lyrics', ''),
-                        'plain_lyrics': result.get('plain_lyrics', ''),
-                        'is_instrumental': result.get('instrumental', False),
-                        'language': result.get('language', ''),
+                        'synced_lyrics': changes['synced_lyrics'],
+                        'plain_lyrics': changes['plain_lyrics'],
+                        'is_instrumental': changes['is_instrumental'],
+                        'language': changes['language'],
                         'source': 'lrclib',
-                        'not_found': result.get('not_found', False),
-                    }
+                        'not_found': False,
+                    },
                 )
-            
-            logger.info(f"Fetched lyrics for {audio_obj.title}")
-            return existing
-            
-        except Exception as e:
-            logger.error(f"Error fetching lyrics for {audio_obj.title}: {e}")
-            existing.fetch_attempted = True
-            existing.fetch_attempts += 1
-            existing.last_error = str(e)
-            existing.save()
-            return existing
+            except DatabaseError:
+                logger.warning("Could not cache lyrics for audio %s", audio_obj.pk, exc_info=True)
+        outcome = 'instrumental' if found and result.get('instrumental') else 'hit'
+        if not found:
+            outcome = 'error' if result.get('error') else 'miss'
+        return _publish_lyrics(existing, owner_id, changes, outcome)

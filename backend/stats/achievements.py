@@ -1,12 +1,112 @@
 """Achievement checking and unlocking service"""
 
+from functools import cached_property
+
 from django.db import transaction
 from django.db.models import Count, F, Sum
-from django.db.models.functions import ExtractHour, ExtractWeekDay
+from django.db.models.functions import ExtractHour, ExtractWeekDay, TruncWeek
 from django.utils import timezone
 from stats.models import Achievement, ListeningHistory, ListeningStreak
 from stats.time_ranges import listening_dates, listening_streaks
 from audio.models import Audio
+
+
+TIME_MILESTONES = [
+    (1, 'hours_1'),
+    (10, 'hours_10'),
+    (24, 'hours_24'),
+    (100, 'hours_100'),
+    (500, 'hours_500'),
+    (1000, 'hours_1000'),
+]
+ARTIST_MILESTONES = [
+    (10, 'artists_10'),
+    (50, 'artists_50'),
+    (100, 'artists_100'),
+    (500, 'artists_500'),
+]
+CHANNEL_MILESTONES = [
+    (5, 'channels_5'),
+    (25, 'channels_25'),
+    (50, 'channels_50'),
+    (100, 'channels_100'),
+]
+GENRE_MASTER_GENRES = 10
+COMPLETIONIST_TRACKS = 100
+COLLECTOR_LIBRARY_SIZE = 500
+SUPERFAN_PLAYS = 50
+WEEKEND_WARRIOR_TRACKS = 50
+
+
+def _awards(milestones):
+    return frozenset(award for _, award in milestones)
+
+
+TIME_AWARDS = _awards(TIME_MILESTONES)
+ARTIST_AWARDS = _awards(ARTIST_MILESTONES)
+CHANNEL_AWARDS = _awards(CHANNEL_MILESTONES)
+SPECIAL_AWARDS = frozenset({'genre_master', 'completionist', 'collector', 'superfan', 'weekend_warrior'})
+# Awards decided by a total over the account's history or library. Each total is read only
+# while an award that needs it is still locked, so recording a play gets cheaper as they unlock.
+TOTAL_BASED_AWARDS = TIME_AWARDS | ARTIST_AWARDS | CHANNEL_AWARDS | SPECIAL_AWARDS
+
+
+class ListeningTotals:
+    """One account's totals, each read from the database the first time it is asked for."""
+
+    def __init__(self, user):
+        self.user = user
+        self.history = ListeningHistory.objects.filter(user=user)
+
+    @cached_property
+    def total_tracks(self):
+        return self.history.count()
+
+    @cached_property
+    def total_hours(self):
+        return (self.history.aggregate(total=Sum('duration_listened'))['total'] or 0) / 3600
+
+    @cached_property
+    def unique_artists(self):
+        return self.history.exclude(artist='').values('artist').distinct().count()
+
+    @cached_property
+    def unique_channels(self):
+        return self.history.values('channel_name').distinct().count()
+
+    @cached_property
+    def unique_genres(self):
+        return self.history.exclude(genre='').values('genre').distinct().count()
+
+    @cached_property
+    def completed_tracks(self):
+        return self.history.filter(completed=True).count()
+
+    @cached_property
+    def library_size(self):
+        return Audio.objects.filter(owner=self.user).count()
+
+    @cached_property
+    def weekend_tracks(self):
+        # A Monday-based week keeps Saturday and Sunday together even across New Year.
+        zone = timezone.get_default_timezone()
+        return (
+            self.history.annotate(weekday=ExtractWeekDay('listened_at', tzinfo=zone))
+            .filter(weekday__in=[1, 7])
+            .values(week=TruncWeek('listened_at', tzinfo=zone))
+            .annotate(plays=Count('pk'))
+            .order_by('-plays')
+            .values_list('plays', flat=True).first() or 0
+        )
+
+    @cached_property
+    def top_artist(self):
+        """The most played artist as {'artist', 'plays'}, or None before any artist was played."""
+        return self.history.exclude(artist='').values('artist').annotate(plays=Count('id')).order_by('-plays').first()
+
+    @cached_property
+    def streaks(self):
+        return listening_streaks(listening_dates(self.history))
 
 
 class AchievementService:
@@ -20,24 +120,10 @@ class AchievementService:
         """Check and unlock all applicable achievements"""
         self.new_achievements = []
         
-        # Get current stats
-        stats = self._get_user_stats()
-        
-        # Check track milestones
-        self._check_track_milestones(stats['total_tracks'])
-        
-        # Check time milestones  
-        self._check_time_milestones(stats['total_hours'])
-        
-        # Check streak milestones
-        self._check_streak_milestones(stats['current_streak'], stats['longest_streak'])
-        
-        # Check variety achievements
-        self._check_artist_milestones(stats['unique_artists'])
-        self._check_channel_milestones(stats['unique_channels'])
-        
-        # Check special achievements
-        self._check_special_achievements(stats)
+        totals = ListeningTotals(self.user)
+        self._check_track_milestones(totals.total_tracks)
+        self._check_streak_milestones(*totals.streaks)
+        self._check_total_based_awards(totals, TOTAL_BASED_AWARDS)
         # A full check also recovers missed badges for plays delivered by older clients.
         hours = ListeningHistory.objects.filter(user=self.user).order_by().annotate(
             hour=ExtractHour('listened_at')
@@ -72,7 +158,22 @@ class AchievementService:
         self._check_listening_hours({timezone.localtime(entry.listened_at).hour})
         # A late delivery can complete a streak that has already ended.
         self._check_streak_milestones(*self._calculate_streaks())
+        self._check_total_based_awards(ListeningTotals(self.user), self._still_locked(TOTAL_BASED_AWARDS))
         return self.new_achievements
+
+    def _still_locked(self, awards):
+        unlocked = Achievement.objects.filter(user=self.user, achievement_type__in=awards)
+        return awards - set(unlocked.values_list('achievement_type', flat=True))
+
+    def _check_total_based_awards(self, totals, wanted):
+        """Apply the rules for the awards in `wanted`, reading only the totals those rules need."""
+        if wanted & TIME_AWARDS:
+            self._check_time_milestones(totals.total_hours)
+        if wanted & ARTIST_AWARDS:
+            self._check_artist_milestones(totals.unique_artists)
+        if wanted & CHANNEL_AWARDS:
+            self._check_channel_milestones(totals.unique_channels)
+        self._check_special_achievements(totals, wanted & SPECIAL_AWARDS)
 
     def _check_listening_hours(self, hours):
         if hours.intersection(range(5)):
@@ -81,53 +182,22 @@ class AchievementService:
             self._unlock_achievement('early_bird')
     
     def _get_user_stats(self):
-        """Get comprehensive user stats for achievement checking"""
-        history = ListeningHistory.objects.filter(user=self.user)
-        
-        # Basic counts
-        total_tracks = history.count()
-        total_seconds = history.aggregate(total=Sum('duration_listened'))['total'] or 0
-        total_hours = total_seconds / 3600
-        
-        # Unique counts
-        unique_artists = history.exclude(artist='').values('artist').distinct().count()
-        unique_channels = history.values('channel_name').distinct().count()
-        unique_genres = history.exclude(genre='').values('genre').distinct().count()
-        
-        # Completed tracks
-        completed_tracks = history.filter(completed=True).count()
-        
-        # Library size
-        library_size = Audio.objects.filter(owner=self.user).count()
-        
-        # Calculate streaks
-        current_streak, longest_streak = self._calculate_streaks()
-        
-        # Weekend listening
-        weekend_tracks = history.annotate(
-            weekday=ExtractWeekDay('listened_at')
-        ).filter(weekday__in=[1, 7]).count()  # Sunday=1, Saturday=7
-        
-        # Top artist play count
-        top_artist_plays = 0
-        top_artist = history.exclude(artist='').values('artist').annotate(
-            plays=Count('id')
-        ).order_by('-plays').first()
-        if top_artist:
-            top_artist_plays = top_artist['plays']
-        
+        """Every total at once, for the progress display."""
+        totals = ListeningTotals(self.user)
+        current_streak, longest_streak = totals.streaks
+        top_artist = totals.top_artist
         return {
-            'total_tracks': total_tracks,
-            'total_hours': total_hours,
-            'unique_artists': unique_artists,
-            'unique_channels': unique_channels,
-            'unique_genres': unique_genres,
-            'completed_tracks': completed_tracks,
-            'library_size': library_size,
+            'total_tracks': totals.total_tracks,
+            'total_hours': totals.total_hours,
+            'unique_artists': totals.unique_artists,
+            'unique_channels': totals.unique_channels,
+            'unique_genres': totals.unique_genres,
+            'completed_tracks': totals.completed_tracks,
+            'library_size': totals.library_size,
             'current_streak': current_streak,
             'longest_streak': longest_streak,
-            'weekend_tracks': weekend_tracks,
-            'top_artist_plays': top_artist_plays,
+            'weekend_tracks': totals.weekend_tracks,
+            'top_artist_plays': top_artist['plays'] if top_artist else 0,
             'top_artist': top_artist['artist'] if top_artist else None,
         }
     
@@ -153,16 +223,7 @@ class AchievementService:
     
     def _check_time_milestones(self, total_hours):
         """Check listening time milestones"""
-        thresholds = [
-            (1, 'hours_1'),
-            (10, 'hours_10'),
-            (24, 'hours_24'),
-            (100, 'hours_100'),
-            (500, 'hours_500'),
-            (1000, 'hours_1000'),
-        ]
-        
-        for threshold, achievement_type in thresholds:
+        for threshold, achievement_type in TIME_MILESTONES:
             if total_hours >= threshold:
                 self._unlock_achievement(achievement_type)
     
@@ -186,51 +247,35 @@ class AchievementService:
     
     def _check_artist_milestones(self, unique_artists):
         """Check artist variety milestones"""
-        thresholds = [
-            (10, 'artists_10'),
-            (50, 'artists_50'),
-            (100, 'artists_100'),
-            (500, 'artists_500'),
-        ]
-        
-        for threshold, achievement_type in thresholds:
+        for threshold, achievement_type in ARTIST_MILESTONES:
             if unique_artists >= threshold:
                 self._unlock_achievement(achievement_type)
     
     def _check_channel_milestones(self, unique_channels):
         """Check channel variety milestones"""
-        thresholds = [
-            (5, 'channels_5'),
-            (25, 'channels_25'),
-            (50, 'channels_50'),
-            (100, 'channels_100'),
-        ]
-        
-        for threshold, achievement_type in thresholds:
+        for threshold, achievement_type in CHANNEL_MILESTONES:
             if unique_channels >= threshold:
                 self._unlock_achievement(achievement_type)
     
-    def _check_special_achievements(self, stats):
-        """Check special/misc achievements"""
-        # Genre Master - 10+ genres
-        if stats['unique_genres'] >= 10:
+    def _check_special_achievements(self, totals, wanted):
+        """Check the special awards named in `wanted`; a total is read only for an award that is."""
+        if 'genre_master' in wanted and totals.unique_genres >= GENRE_MASTER_GENRES:
             self._unlock_achievement('genre_master')
-        
-        # Completionist - 100 completed tracks
-        if stats['completed_tracks'] >= 100:
+
+        if 'completionist' in wanted and totals.completed_tracks >= COMPLETIONIST_TRACKS:
             self._unlock_achievement('completionist')
-        
-        # Collector - 500+ tracks in library
-        if stats['library_size'] >= 500:
+
+        if 'collector' in wanted and totals.library_size >= COLLECTOR_LIBRARY_SIZE:
             self._unlock_achievement('collector')
-        
-        # Superfan - 50+ plays of a single artist
-        if stats['top_artist_plays'] >= 50 and stats['top_artist']:
-            self._unlock_achievement('superfan', {'artist': stats['top_artist']})
-        
-        # Weekend Warrior - check weekend listening
-        if stats['weekend_tracks'] >= 50:
+
+        if 'weekend_warrior' in wanted and totals.weekend_tracks >= WEEKEND_WARRIOR_TRACKS:
             self._unlock_achievement('weekend_warrior')
+
+        if 'superfan' not in wanted:
+            return
+        top_artist = totals.top_artist
+        if top_artist and top_artist['plays'] >= SUPERFAN_PLAYS:
+            self._unlock_achievement('superfan', {'artist': top_artist['artist']})
     
     def _unlock_achievement(self, achievement_type, context=None):
         """Unlock an achievement if not already unlocked"""

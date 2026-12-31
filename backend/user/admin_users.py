@@ -1,10 +1,15 @@
 """Admin interface for user management"""
-from django.contrib import admin
+from django import forms
+from django.contrib import admin, messages
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
+from django.db import transaction
+from django.http import HttpResponseRedirect
+from django.template.response import TemplateResponse
 from django.utils.html import format_html
-from django.urls import reverse
-from django.utils.safestring import mark_safe
+
+from user.account_lifecycle import AccountChangeRefused, account_changes, delete_accounts, reset_factors, set_active
 from user.models import Account, UserYouTubeAccount, UserConfig, APIKey
+from user.player_settings import player_settings_errors
 
 
 @admin.register(Account)
@@ -59,7 +64,6 @@ class AccountAdmin(BaseUserAdmin):
         ('Security', {
             'fields': (
                 'two_factor_enabled',
-                'two_factor_secret',
             )
         }),
         ('Metadata', {
@@ -90,7 +94,7 @@ class AccountAdmin(BaseUserAdmin):
         }),
     )
     
-    readonly_fields = ['date_joined', 'last_login', 'storage_used_gb']
+    readonly_fields = ['date_joined', 'last_login', 'storage_used_gb', 'two_factor_enabled']
     
     ordering = ['-date_joined']
     
@@ -107,11 +111,11 @@ class AccountAdmin(BaseUserAdmin):
         return format_html(
             '<div style="width:100px; background-color:#f0f0f0; border:1px solid #ccc;">'
             '<div style="width:{}%; background-color:{}; height:20px; text-align:center; color:white;">'
-            '{:.1f}%'
+            '{}%'
             '</div></div>',
             min(percent, 100),
             color,
-            percent
+            f'{percent:.1f}'
         )
     storage_usage.short_description = 'Storage'
     
@@ -139,46 +143,85 @@ class AccountAdmin(BaseUserAdmin):
         )
     playlist_count.short_description = 'Playlists'
     
+    def changeform_view(self, request, *args, **kwargs):
+        try:
+            return super().changeform_view(request, *args, **kwargs)
+        except AccountChangeRefused as error:
+            self.message_user(request, str(error), messages.ERROR)
+            return HttpResponseRedirect(request.path)
+
     def save_model(self, request, obj, form, change):
-        """Set created_by for new users"""
-        if not change and request.user.is_authenticated:
-            obj.created_by = request.user
-        super().save_model(request, obj, form, change)
-    
+        if not change:
+            if request.user.is_authenticated:
+                obj.created_by = request.user
+            return super().save_model(request, obj, form, change)
+
+        # Django handles groups and permissions separately. Don't write an old snapshot
+        # of unrelated columns (e.g. a factor reset that committed while the form waited).
+        with account_changes([obj.pk]):
+            fields = [field.name for field in obj._meta.concrete_fields if field.name in form.changed_data]
+            obj.save(update_fields=fields)
+
+    def _delete_accounts(self, request, ids):
+        result = delete_accounts(ids, request.user)
+
+        def report_cleanup():
+            if result.get('file_errors'):
+                self.message_user(request, result['message'], messages.WARNING)
+
+        transaction.on_commit(report_cleanup)
+
+    def delete_model(self, request, obj):
+        self._delete_accounts(request, [obj.pk])
+
+    def delete_queryset(self, request, queryset):
+        self._delete_accounts(request, queryset.values_list('pk', flat=True))
+
+    def response_action(self, request, queryset):
+        # Django's delete_selected writes its audit log before calling delete_queryset.
+        # Roll the log back as well if the whole selection cannot be removed.
+        try:
+            with transaction.atomic():
+                return super().response_action(request, queryset)
+        except AccountChangeRefused as error:
+            self.message_user(request, str(error), messages.ERROR)
+            return HttpResponseRedirect(request.get_full_path())
+
     actions = [
-        'reset_storage_quota',
+        'recalculate_storage_usage',
         'disable_users',
         'enable_users',
         'reset_2fa',
     ]
     
-    def reset_storage_quota(self, request, queryset):
-        """Reset storage usage to 0"""
-        count = queryset.update(storage_used_gb=0.0)
-        self.message_user(request, f'Reset storage for {count} users')
-    reset_storage_quota.short_description = 'Reset storage usage'
+    def recalculate_storage_usage(self, request, queryset):
+        """Bring the displayed storage figure back in line with each account's media."""
+        accounts = list(queryset)
+        for account in accounts:
+            account.calculate_storage_usage()
+        self.message_user(request, f'Recalculated storage usage for {len(accounts)} users')
+    recalculate_storage_usage.short_description = 'Recalculate storage usage'
     
+    @admin.action(permissions=['change'], description='Disable selected users')
     def disable_users(self, request, queryset):
-        """Disable selected users"""
-        count = queryset.update(is_active=False)
+        count = set_active(queryset.values_list('pk', flat=True), False)
         self.message_user(request, f'Disabled {count} users')
-    disable_users.short_description = 'Disable selected users'
-    
+
+    @admin.action(permissions=['change'], description='Enable selected users')
     def enable_users(self, request, queryset):
-        """Enable selected users"""
-        count = queryset.update(is_active=True)
+        count = set_active(queryset.values_list('pk', flat=True), True)
         self.message_user(request, f'Enabled {count} users')
-    enable_users.short_description = 'Enable selected users'
-    
+
+    @admin.action(permissions=['change'], description='Reset 2FA and remove passkeys')
     def reset_2fa(self, request, queryset):
-        """Reset 2FA for selected users"""
-        count = queryset.update(
-            two_factor_enabled=False,
-            two_factor_secret='',
-            backup_codes=[]
-        )
-        self.message_user(request, f'Reset 2FA for {count} users')
-    reset_2fa.short_description = 'Reset 2FA'
+        if request.POST.get('confirm_reset') != 'yes':
+            return TemplateResponse(request, 'admin/user/account/reset_factors.html', {
+                **self.admin_site.each_context(request),
+                'title': 'Reset 2FA and remove passkeys?',
+                'accounts': queryset,
+            })
+        count = reset_factors(queryset.values_list('pk', flat=True))
+        self.message_user(request, f'Reset 2FA and removed passkeys for {count} users')
 
 
 @admin.register(UserYouTubeAccount)
@@ -242,9 +285,22 @@ class UserYouTubeAccountAdmin(admin.ModelAdmin):
         return qs.filter(user=request.user)
 
 
+class UserConfigForm(forms.ModelForm):
+    """The optional admin edits the same preferences without using the API."""
+
+    def clean(self):
+        values = super().clean()
+        edits = {key: values[key] for key in self.changed_data if key in values}
+        for field, message in player_settings_errors(edits).items():
+            self.add_error(field, message)
+        return values
+
+
 @admin.register(UserConfig)
 class UserConfigAdmin(admin.ModelAdmin):
     """Admin interface for UserConfig"""
+
+    form = UserConfigForm
     
     list_display = [
         'user',
@@ -270,7 +326,7 @@ class UserConfigAdmin(admin.ModelAdmin):
             'fields': ('user',)
         }),
         ('UI Preferences', {
-            'fields': ('theme', 'items_per_page')
+            'fields': ('theme',)
         }),
         ('Player Settings', {
             'fields': ('volume', 'repeat_mode', 'shuffle_enabled', 'audio_quality')
@@ -349,12 +405,12 @@ class APIKeyAdmin(admin.ModelAdmin):
         if obj.scope_stats:
             scopes.append('stats')
         if obj.scope_audio:
-            scopes.append('audio')
+            scopes.append('track artwork')
         if obj.scope_channels:
-            scopes.append('channels')
+            scopes.append('channels (reserved)')
         if obj.scope_playlists:
-            scopes.append('playlists')
+            scopes.append('playlists (reserved)')
         if obj.scope_downloads:
-            scopes.append('downloads')
+            scopes.append('downloads (reserved)')
         return ', '.join(scopes) if scopes else 'none'
     scope_summary.short_description = 'Scopes'

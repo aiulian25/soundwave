@@ -28,6 +28,23 @@ class DownloadStatsSerializer(serializers.Serializer):
     failed = serializers.IntegerField()
 
 
+class MarkAchievementsSerializer(serializers.Serializer):
+    ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1, max_value=2**63 - 1), required=False,
+    )
+    all = serializers.BooleanField(required=False)
+
+    def to_internal_value(self, data):
+        # DRF normally accepts strings and numbers as booleans. Require explicit JSON.
+        if not isinstance(data, dict) or set(data) not in ({'ids'}, {'all'}):
+            raise serializers.ValidationError({'detail': 'Supply either ids or all, exclusively.'})
+        if 'all' in data and data['all'] is not True:
+            raise serializers.ValidationError({'all': 'Expected the boolean true.'})
+        if 'ids' in data and (not isinstance(data['ids'], list) or any(type(pk) is not int for pk in data['ids'])):
+            raise serializers.ValidationError({'ids': 'Expected a list of positive integer IDs.'})
+        return super().to_internal_value(data)
+
+
 class AchievementSerializer(serializers.ModelSerializer):
     """Achievement serializer"""
     name = serializers.SerializerMethodField()

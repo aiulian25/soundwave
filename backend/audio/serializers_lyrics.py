@@ -47,6 +47,8 @@ class LyricsSerializer(serializers.ModelSerializer):
             'display_lyrics',
         ]
         read_only_fields = [
+            'source',
+            'uploaded_filename',
             'audio_id',
             'audio_title',
             'original_synced_lyrics',
@@ -61,34 +63,50 @@ class LyricsSerializer(serializers.ModelSerializer):
         ]
 
 
+class LyricsText(serializers.CharField):
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail('invalid')
+        return super().to_internal_value(data)
+
+
 class LyricsUpdateSerializer(serializers.Serializer):
     """Serializer for manually updating lyrics"""
     
-    synced_lyrics = serializers.CharField(required=False, allow_blank=True, max_length=MAX_LRC_CHARACTERS)
-    plain_lyrics = serializers.CharField(required=False, allow_blank=True, max_length=MAX_LRC_CHARACTERS)
-    is_instrumental = serializers.BooleanField(required=False, default=False)
-    language = serializers.CharField(required=False, allow_blank=True, max_length=LANGUAGE_MAX_LENGTH)
+    synced_lyrics = LyricsText(required=False, allow_blank=True, max_length=MAX_LRC_CHARACTERS)
+    plain_lyrics = LyricsText(required=False, allow_blank=True, max_length=MAX_LRC_CHARACTERS)
+    is_instrumental = serializers.BooleanField(required=False)
+    language = LyricsText(required=False, allow_blank=True, max_length=LANGUAGE_MAX_LENGTH)
+
+    def validate(self, attrs):
+        if not attrs:
+            raise serializers.ValidationError('Supply at least one editable lyrics field.')
+        return attrs
 
 
 class LyricsSuggestionSerializer(serializers.Serializer):
     """A provider suggestion the user picked; the provider sends null for what it does not have"""
     
-    synced_lyrics = serializers.CharField(
+    synced_lyrics = LyricsText(
         default='', allow_blank=True, allow_null=True, max_length=MAX_LRC_CHARACTERS, trim_whitespace=False
     )
-    plain_lyrics = serializers.CharField(
+    plain_lyrics = LyricsText(
         default='', allow_blank=True, allow_null=True, max_length=MAX_LRC_CHARACTERS, trim_whitespace=False
     )
     instrumental = serializers.BooleanField(default=False)
-    language = serializers.CharField(default='', allow_blank=True, allow_null=True, max_length=LANGUAGE_MAX_LENGTH)
-    track_name = serializers.CharField(
+    language = LyricsText(default='', allow_blank=True, allow_null=True, max_length=LANGUAGE_MAX_LENGTH)
+    track_name = LyricsText(
         default='', allow_blank=True, allow_null=True, max_length=SUGGESTION_NAME_MAX_LENGTH
     )
-    artist_name = serializers.CharField(
+    artist_name = LyricsText(
         default='', allow_blank=True, allow_null=True, max_length=SUGGESTION_NAME_MAX_LENGTH
     )
 
     def validate(self, attrs):
+        if not attrs['instrumental'] and not any(
+            (attrs[field] or '').strip() for field in ('synced_lyrics', 'plain_lyrics')
+        ):
+            raise serializers.ValidationError('Select lyrics with text or mark the track instrumental.')
         text_fields = ('synced_lyrics', 'plain_lyrics', 'language', 'track_name', 'artist_name')
         return {**attrs, **{field: attrs[field] or '' for field in text_fields}}
 

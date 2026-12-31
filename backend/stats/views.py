@@ -5,13 +5,14 @@ from django.db import transaction
 from django.db.models import Sum, Count, F, Q
 from django.db.models.functions import ExtractHour, ExtractWeekDay, TruncDate, TruncMonth, ExtractMonth
 from django.utils import timezone
+from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework.response import Response
-from rest_framework import status
+from rest_framework import serializers, status
 from audio.models import Audio, artwork_path
 from audio.models import AudioProgress
 from channel.models import Channel
 from download.models import DownloadQueue
-from stats.models import ListeningHistory, Achievement
+from stats.models import ListeningHistory, Achievement, ListeningReceipt, lock_listener, reconcile_days
 from stats.achievements import AchievementService
 from stats.time_ranges import (
     listening_dates,
@@ -29,6 +30,7 @@ from stats.serializers import (
     ListeningHistorySerializer,
     ListeningEventSerializer,
     AchievementSerializer,
+    MarkAchievementsSerializer,
     AchievementProgressSerializer,
     YearlyWrappedSerializer,
     HomepageDataSerializer,
@@ -36,6 +38,7 @@ from stats.serializers import (
 )
 from common.views import ApiBaseView
 from common.authentication import APIKeyAuthentication
+from config.api_schema import API_KEY_SCHEME
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.views import APIView
 from playlist.models import Playlist
@@ -246,6 +249,10 @@ def _store_listening_event(user, event_id, details):
     """(entry, created). A repeated event id finds the first delivery, even if it is in flight."""
     if event_id is None:
         return ListeningHistory.objects.create(user=user, **details), True
+    _, first = ListeningReceipt.objects.get_or_create(user=user, event_id=event_id)
+    if not first:
+        return ListeningHistory.objects.filter(user=user, event_id=event_id).first(), False
+    # Also tolerate a row created during an upgrade by an older worker.
     return ListeningHistory.objects.get_or_create(user=user, event_id=event_id, defaults=details)
 
 
@@ -290,7 +297,12 @@ class RecordListeningView(ApiBaseView):
 
         service = AchievementService(request.user)
         with transaction.atomic():
+            lock_listener(request.user.pk)
+            if not Audio.objects.filter(pk=audio.pk, owner=request.user).exists():
+                return Response({'error': 'Audio not found'}, status=status.HTTP_404_NOT_FOUND)
             entry, created = _store_listening_event(request.user, fields.get('event_id'), details)
+            if entry is None:
+                return Response({'cleared': True})
             if created:
                 Audio.objects.filter(pk=audio.pk).update(play_count=F('play_count') + 1)
                 # An event delivered late must not move "last played" backwards.
@@ -331,7 +343,7 @@ class ListeningHistoryView(ApiBaseView):
         
         history = ListeningHistory.objects.filter(
             user=request.user
-        ).select_related('audio').order_by('-listened_at')
+        ).select_related('audio').order_by('-listened_at', '-pk')
         
         if date_filter:
             try:
@@ -364,7 +376,10 @@ class ListeningHistoryView(ApiBaseView):
             cutoff = timezone.now() - timedelta(days=requested_days(request, default=0))
             qs = qs.filter(listened_at__lt=cutoff)
         
-        count, _ = qs.delete()
+        with transaction.atomic():
+            lock_listener(request.user.pk)
+            count, _ = qs.delete()
+            reconcile_days(request.user.pk)
         
         return Response({'deleted': count})
 
@@ -465,17 +480,14 @@ class AchievementsView(ApiBaseView):
     
     def patch(self, request):
         """Mark achievements as seen"""
-        achievement_ids = request.data.get('ids', [])
-        mark_all = request.data.get('all', False)
-        
-        if mark_all:
-            count = Achievement.objects.filter(user=request.user, seen=False).update(seen=True)
+        selection = MarkAchievementsSerializer(data=request.data)
+        selection.is_valid(raise_exception=True)
+        achievements = Achievement.objects.filter(user=request.user)
+        if selection.validated_data.get('all'):
+            achievements = achievements.filter(seen=False)
         else:
-            count = Achievement.objects.filter(
-                user=request.user, 
-                id__in=achievement_ids
-            ).update(seen=True)
-        
+            achievements = achievements.filter(id__in=selection.validated_data['ids'])
+        count = achievements.update(seen=True)
         return Response({'marked_seen': count})
 
 
@@ -944,6 +956,9 @@ class HomepageDataView(ApiBaseView):
         return Response({'cleared': True})
 
 
+WIDGET_REFUSAL = inline_serializer('WidgetRefusal', {'error': serializers.CharField()})
+
+
 class WidgetStatsView(APIView):
     """
     Widget statistics endpoint for external dashboards (TubeArchivist-compatible).
@@ -965,6 +980,10 @@ class WidgetStatsView(APIView):
     authentication_classes = [APIKeyAuthentication]
     permission_classes = [AllowAny]  # Authentication check is handled by API key
     
+    @extend_schema(
+        auth=[{API_KEY_SCHEME: []}],
+        responses={200: WidgetStatsSerializer, 401: WIDGET_REFUSAL, 403: WIDGET_REFUSAL},
+    )
     def get(self, request):
         """Get widget statistics"""
         # Check if authenticated via API key

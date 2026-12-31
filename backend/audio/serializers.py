@@ -13,6 +13,7 @@ class ExportOptionsSerializer(serializers.Serializer):
     quality = serializers.ChoiceField(choices=EXPORT_QUALITIES, default='high')
     embed_lyrics = serializers.BooleanField(default=True)
     embed_artwork = serializers.BooleanField(default=True)
+    artwork_id = serializers.IntegerField(required=False, min_value=1, max_value=2**63 - 1)
     artwork_url = serializers.CharField(required=False, allow_blank=True, default='')
 
     def validate_format(self, value):
@@ -22,6 +23,29 @@ class ExportOptionsSerializer(serializers.Serializer):
         return normalized
 
 
+class MetadataText(serializers.CharField):
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail('invalid')
+        return super().to_internal_value(data)
+
+
+def metadata_text(field):
+    return MetadataText(max_length=Audio._meta.get_field(field).max_length, allow_blank=True, trim_whitespace=False)
+
+
+class MetadataEditSerializer(serializers.Serializer):
+    """Partial edits must fit PostgreSQL even when the server runs SQLite."""
+    artist = metadata_text('artist')
+    album = metadata_text('album')
+    genre = metadata_text('genre')
+    musicbrainz_id = metadata_text('musicbrainz_id')
+    source = metadata_text('metadata_source')
+    cover_art_url = serializers.URLField(max_length=Audio._meta.get_field('cover_art_url').max_length, allow_blank=True)
+    year = serializers.IntegerField(allow_null=True, min_value=-(2**31), max_value=2**31 - 1)
+    track_number = serializers.IntegerField(allow_null=True, min_value=-(2**31), max_value=2**31 - 1)
+
+
 class AudioSerializer(serializers.ModelSerializer):
     """Audio file serializer"""
 
@@ -29,7 +53,7 @@ class AudioSerializer(serializers.ModelSerializer):
         model = Audio
         fields = [
             'id', 'youtube_id', 'title', 'description', 'channel_id',
-            'channel_name', 'duration', 'file_path', 'file_size',
+            'channel_name', 'duration', 'file_path', 'file_size', 'downloaded',
             'thumbnail_url', 'published_date', 'downloaded_date',
             'view_count', 'like_count', 'audio_format', 'bitrate',
             'chapters', 'loudness_lufs',

@@ -10,6 +10,8 @@ import threading
 import wave
 import time
 import uuid
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import timedelta
@@ -29,6 +31,7 @@ from audio.models import Audio
 from channel.models import Channel
 from playlist.models import Playlist
 from task.tasks import (
+    MAX_AUTO_RETRIES,
     _publish_download,
     download_audio_task,
     download_playlist_task,
@@ -112,7 +115,8 @@ class RetryTests(TestCase):
 
     def test_retry_flips_failed_to_pending_and_redispatches(self):
         item = _queue(self.alice, 'https://www.youtube.com/watch?v=x', status='failed', error_message='boom')
-        with mock.patch('task.tasks.download_audio_task.delay') as fake_delay:
+        with mock.patch('task.tasks.download_audio_task.delay') as fake_delay, \
+                self.captureOnCommitCallbacks(execute=True):
             resp = self.client.post('/api/download/retry/', {'id': item.id}, format='json')
         self.assertEqual(resp.status_code, 200)
         item.refresh_from_db()
@@ -121,7 +125,8 @@ class RetryTests(TestCase):
 
     def test_retry_cross_owner_is_404(self):
         item = _queue(self.bob, 'https://www.youtube.com/watch?v=z', status='failed')
-        with mock.patch('task.tasks.download_audio_task.delay') as fake_delay:
+        with mock.patch('task.tasks.download_audio_task.delay') as fake_delay, \
+                self.captureOnCommitCallbacks(execute=True):
             resp = self.client.post('/api/download/retry/', {'id': item.id}, format='json')
         self.assertEqual(resp.status_code, 404)
         fake_delay.assert_not_called()
@@ -129,7 +134,7 @@ class RetryTests(TestCase):
         self.assertEqual(item.status, 'failed')  # unchanged
 
 
-class LostDispatchRecoveryTests(TestCase):
+class LostDispatchRecoveryTests(TransactionTestCase):
     """AUD-08: a download someone asked to start is started later if its dispatch was lost."""
 
     RETRY_URL = '/api/download/retry/'
@@ -238,6 +243,14 @@ class LostDispatchRecoveryTests(TestCase):
 
         self.assertEqual(response.status_code, 500)
         self.assertEqual(self.resumed_ids(), [row.id])
+
+    def test_activity_retry_retains_playlist_ownership(self):
+        row = self.failed_row(self.LINKS[0], source_playlist_id='PL_retry')
+        with mock.patch('task.tasks.download_audio_task.delay'):
+            response = self.client.post(self.RETRY_URL, {'id': row.id}, format='json')
+        self.assertEqual(response.status_code, 200)
+        row.refresh_from_db()
+        self.assertEqual(row.source_playlist_id, 'PL_retry')
 
     def test_a_successful_retry_keeps_its_response_and_resets_the_retry_budget(self):
         row = self.failed_row(self.LINKS[0], error_message='boom', retry_count=2, source_channel_id='UC_retry')
@@ -379,6 +392,56 @@ class ClearQueueTests(TestCase):
         self.assertEqual(DownloadQueue.objects.filter(owner=self.bob).count(), 1)
 
 
+class CompletedHistoryRetentionTests(TestCase):
+    """Finished downloads are kept until their owner clears them: no task expires them."""
+
+    LONG_AGO = timedelta(days=400)
+    RETIRED_TASK = 'task.tasks.cleanup_task'
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = Account.objects.create_user('keeper_queue', 'keeper_queue@test.local', 'Keeperpw_2026!')
+
+    def old_completed_row(self):
+        return _queue(
+            self.owner, 'https://www.youtube.com/watch?v=old', status='completed',
+            completed_date=timezone.now() - self.LONG_AGO,
+        )
+
+    def test_no_registered_or_scheduled_task_expires_download_history(self):
+        from config.celery import app
+
+        app.loader.import_default_modules()
+        scheduled = {entry['task'] for entry in app.conf.beat_schedule.values()}
+        queue_cleaners = {name for name in set(app.tasks) | scheduled if 'cleanup_task' in name}
+
+        self.assertNotIn(self.RETIRED_TASK, app.tasks)
+        self.assertEqual(queue_cleaners, set())
+
+    def test_an_old_completed_download_survives_the_queue_s_own_periodic_work(self):
+        from task.tasks import reset_stuck_downloads, resume_pending_downloads, retry_failed_downloads
+
+        row = self.old_completed_row()
+
+        with mock.patch('task.tasks.download_audio_task.delay'):
+            for periodic_task in (reset_stuck_downloads, retry_failed_downloads, resume_pending_downloads):
+                periodic_task()
+
+        self.assertTrue(DownloadQueue.objects.filter(pk=row.pk).exists())
+
+    def test_the_owner_can_still_clear_completed_history_by_hand(self):
+        row = self.old_completed_row()
+        waiting = _queue(self.owner, 'https://www.youtube.com/watch?v=new', status='pending')
+        client = APIClient()
+        client.force_authenticate(user=self.owner)
+
+        response = client.delete('/api/download/?filter=completed')
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(DownloadQueue.objects.filter(pk=row.pk).exists())
+        self.assertTrue(DownloadQueue.objects.filter(pk=waiting.pk).exists())
+
+
 WATCH_URL = 'https://www.youtube.com/watch?v=CLAIM_YT_001'
 YOUTUBE_ID = 'CLAIM_YT_001'
 RELATIVE_FILE_PATH = 'Channel/Claimed-CLAIM_YT_001.wav'
@@ -422,6 +485,22 @@ class QueueListLimitTests(TestCase):
         self.assertIsNone(second['next_offset'])
         seen_ids = {row['id'] for row in first['data'] + second['data']}
         self.assertEqual(len(seen_ids), ROWS_PAST_ONE_PAGE)
+
+    def test_work_older_than_a_full_page_is_still_counted_and_listed_by_status(self):
+        _queue_many(self.alice, 1, status='pending')
+        _queue_many(self.alice, 1, status='failed')
+        _queue_many(self.alice, ACTIVITY_FEED_LIMIT, status='completed')
+
+        newest = self.page(filter='all')
+        counts = self.client.get('/api/download/status/').json()['counts']
+
+        self.assertEqual({row['status'] for row in newest['data']}, {'completed'})
+        self.assertEqual(newest['next_offset'], ACTIVITY_FEED_LIMIT)
+        self.assertEqual((counts['pending'], counts['failed']), (1, 1))
+        for status_filter in ('pending', 'failed'):
+            listed = self.page(filter=status_filter)
+            self.assertEqual([row['status'] for row in listed['data']], [status_filter])
+            self.assertIsNone(listed['next_offset'])
 
     def test_every_filter_is_capped(self):
         seeded_status_by_filter = {'failed': 'failed', 'completed': 'completed', 'ignored': 'ignored', 'all': 'failed'}
@@ -620,7 +699,7 @@ class FakeYoutubeDL:
             hook({})
         if FakeYoutubeDL.fail_with:
             raise FakeYoutubeDL.fail_with
-        path = absolute_media_path(RELATIVE_FILE_PATH)
+        path = Path(self.options['outtmpl'] % {'id': info['id'], 'ext': 'wav'})
         path.parent.mkdir(parents=True, exist_ok=True)
         with wave.open(str(path), 'wb') as output:
             output.setnchannels(1)
@@ -756,7 +835,8 @@ class DownloadClaimTests(WorkerTestMixin, TestCase):
         )
         download_audio_task(self.queue_row(self.owner).pk)
         audio.refresh_from_db()
-        self.assertEqual(audio.file_path, RELATIVE_FILE_PATH)
+        self.assertEqual(Path(audio.file_path).name, f'{YOUTUBE_ID}.wav')
+        self.assertTrue(absolute_media_path(audio.file_path).is_file())
         self.assertEqual(Audio.objects.filter(owner=self.owner).count(), 1)
 
     def test_lost_claim_stops_a_running_download(self):
@@ -775,6 +855,88 @@ class DownloadClaimTests(WorkerTestMixin, TestCase):
         publish.assert_not_called()
 
 
+class PublicationFailureTests(WorkerTestMixin, TransactionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(override_settings(MEDIA_ROOT=self.root))
+        self.owner = Account.objects.create_user('publisher', 'publisher@example.test')
+        self.row = self.queue_row(self.owner, auto_start=True)
+
+    def files(self):
+        return [path for path in self.root.rglob('*') if path.is_file()]
+
+    def test_null_date_uses_missing_date_fallback(self):
+        with mock.patch.object(FakeYoutubeDL, 'extract_info', return_value={'id': YOUTUBE_ID, 'upload_date': None}):
+            download_audio_task(self.row.pk)
+        audio = Audio.objects.get()
+        self.assertEqual(audio.published_date.date().isoformat(), '2023-01-01')
+        self.assertEqual(self.files(), [self.root / audio.file_path])
+
+    def test_failed_commit_leaves_no_media_or_reservation(self):
+        commit = connection.commit
+
+        def fail_publication():
+            if Audio.objects.exists():
+                self.assertTrue(any(p.suffix == '.wav' for p in self.files()))
+                raise OperationalError('synthetic publication commit failure')
+            commit()
+
+        with mock.patch.object(connection, 'commit', side_effect=fail_publication), \
+                self.assertRaisesRegex(OperationalError, 'synthetic publication'):
+            download_audio_task(self.row.pk)
+        self.row.refresh_from_db()
+        self.assertEqual((self.row.status, self.row.reserved_bytes), ('failed', 0))
+        self.assertFalse(Audio.objects.exists())
+        self.assertEqual(self.files(), [])
+
+    def test_rollback_keeps_the_prior_file_even_for_the_same_format(self):
+        prior = Path(f'users/{self.owner.pk}/{YOUTUBE_ID}.wav')
+        (self.root / prior).parent.mkdir(parents=True)
+        (self.root / prior).write_bytes(b'original')
+        audio = Audio.objects.create(
+            owner=self.owner, youtube_id=YOUTUBE_ID, title='Original', duration=1,
+            file_path=str(prior), file_size=8, published_date=timezone.now(),
+        )
+        with mock.patch.object(DownloadQueue, 'save', side_effect=RuntimeError('rollback')), \
+                self.assertRaisesRegex(RuntimeError, 'rollback'):
+            download_audio_task(self.row.pk)
+        audio.refresh_from_db()
+        self.assertEqual(audio.file_path, str(prior))
+        self.assertEqual((self.root / prior).read_bytes(), b'original')
+        self.assertEqual(self.files(), [self.root / prior])
+
+    def test_cancelled_attempt_removes_its_partial_files(self):
+        def cancel(ydl, info, download):
+            path = Path(ydl.options['outtmpl'] % {'id': info['id'], 'ext': 'wav'})
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.with_suffix('.part').write_bytes(b'partial')
+            self.row.delete()
+            raise RuntimeError('cancelled')
+
+        with mock.patch.object(FakeYoutubeDL, 'process_ie_result', cancel):
+            download_audio_task(self.row.pk)
+        self.assertFalse(DownloadQueue.objects.exists())
+        self.assertFalse(Audio.objects.exists())
+        self.assertEqual(self.files(), [])
+
+    def test_old_worker_finishing_after_successor_cannot_replace_its_bytes(self):
+        def takeover():
+            FakeYoutubeDL.during_download = staticmethod(lambda: None)
+            DownloadQueue.objects.filter(pk=self.row.pk).update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+            reset_stuck_downloads()
+            download_audio_task(self.row.pk)
+            winner = self.root / Audio.objects.get().file_path
+            with winner.open('ab') as output:
+                output.write(b'successor')
+
+        FakeYoutubeDL.during_download = staticmethod(takeover)
+        download_audio_task(self.row.pk)
+        winner = self.root / Audio.objects.get().file_path
+        self.assertTrue(winner.read_bytes().endswith(b'successor'))
+        self.assertEqual(self.files(), [winner])
+
+
 class LeaseTests(WorkerTestMixin, TestCase):
     def setUp(self):
         super().setUp()
@@ -782,6 +944,71 @@ class LeaseTests(WorkerTestMixin, TestCase):
 
     def running_row(self, **fields):
         return self.queue_row(self.owner, status='downloading', claim_token=uuid.uuid4(), **fields)
+
+    def expired_download(self, suffix, *, age=2, attempts=0):
+        row = self.queue_row(self.owner, url=WATCH_URL + suffix, auto_start=True, retry_count=attempts)
+        added = timezone.now() - timedelta(days=age)
+        DownloadQueue.objects.filter(pk=row.pk).update(added_date=added)
+        token = claim_download(row.pk)
+        self.assertIsNotNone(token)
+        DownloadQueue.objects.filter(pk=row.pk).update(
+            started_date=timezone.now() - timedelta(minutes=6),
+            lease_expires_at=timezone.now() - timedelta(seconds=1), reserved_bytes=512,
+        )
+        row.refresh_from_db()
+        return row
+
+    def test_old_and_fresh_interruptions_use_one_retry_and_wait_for_broker_room(self):
+        old = self.expired_download('')
+        fresh = self.expired_download('-fresh', age=0)
+        with mock.patch('task.tasks.download_audio_task.delay') as send:
+            with mock.patch('task.tasks.download_message_room', return_value=0):
+                for _ in range(2):
+                    reset_stuck_downloads()
+                    retry_failed_downloads()
+                    resume_pending_downloads()
+            for row in (old, fresh):
+                added, token = row.added_date, row.claim_token
+                row.refresh_from_db()
+                self.assertEqual((row.status, row.retry_count, row.added_date), ('pending', 1, added))
+                self.assertEqual((row.claim_token, row.lease_expires_at, row.reserved_bytes), (None, None, 0))
+                self.assertFalse(renew_claim(row.pk, token))
+            send.assert_not_called()
+            with mock.patch('task.tasks.download_message_room', return_value=2):
+                resume_pending_downloads()
+            self.assertCountEqual(send.call_args_list, [mock.call(old.pk), mock.call(fresh.pk)])
+        download_audio_task(old.pk)
+        download_audio_task(old.pk)
+        old.refresh_from_db()
+        self.assertEqual(old.status, 'completed')
+        self.assertEqual(len(FakeYoutubeDL.extractions), 1)
+        self.assertEqual(Audio.objects.filter(owner=self.owner).count(), 1)
+
+    def test_final_interruption_keeps_budget_and_unwanted_work_stays_idle(self):
+        row = self.expired_download('', attempts=MAX_AUTO_RETRIES - 1)
+        parked = self.queue_row(self.owner, url=WATCH_URL + '-off', auto_start=False)
+        cancelled = self.expired_download('-cancel').pk
+        DownloadQueue.objects.filter(pk=cancelled).delete()
+        failed = self.queue_row(self.owner, url=WATCH_URL + '-failed', status='failed', auto_start=True)
+        DownloadQueue.objects.filter(pk=failed.pk).update(added_date=row.added_date)
+        with mock.patch('task.tasks.download_audio_task.delay') as send, \
+                mock.patch('task.tasks.download_message_room', return_value=10):
+            reset_stuck_downloads()
+            retry_failed_downloads()
+            resume_pending_downloads()
+            send.assert_called_once_with(row.pk)
+            self.assertIsNotNone(claim_download(row.pk))
+            DownloadQueue.objects.filter(pk=row.pk).update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+            reset_stuck_downloads()
+            retry_failed_downloads()
+            resume_pending_downloads()
+            send.assert_called_once_with(row.pk)
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.retry_count, row.claim_token), ('failed', MAX_AUTO_RETRIES, None))
+        self.assertFalse(DownloadQueue.objects.filter(pk=cancelled).exists())
+        parked.refresh_from_db()
+        failed.refresh_from_db()
+        self.assertEqual((parked.status, parked.auto_start, failed.status), ('pending', False, 'failed'))
 
     def test_active_work_older_than_thirty_minutes_is_left_alone(self):
         row = self.running_row(
@@ -863,6 +1090,30 @@ class QueueIdentityTests(WorkerTestMixin, TestCase):
         self.client = APIClient()
         self.client.force_authenticate(self.owner)
 
+    @mock.patch('download.serializers.check_public_http_url', return_value=(True, None))
+    @mock.patch('task.tasks.download_audio_task.delay')
+    def test_canonical_length_checked_for_each_link_before_admission(self, delay, check):
+        exact = 'https://example.test/'.ljust(500, 'a')
+        expanded = 'https://youtu.be/' + 'b' * (501 - len('https://www.youtube.com/watch?v='))
+        self.assertLess(len(expanded), 500)
+        self.assertEqual(len(canonical_download_url(expanded)), 501)
+        self.client.raise_request_exception = False
+        with self.captureOnCommitCallbacks(execute=True):
+            refused = self.client.post('/api/download/', {
+                'urls': [exact, exact + 'c', expanded], 'auto_start': True,
+            }, format='json')
+        self.assertEqual(refused.status_code, 400)
+        self.assertEqual(set(refused.json()['urls']), {'1', '2'})
+        self.assertFalse(DownloadQueue.objects.filter(owner=self.owner).exists())
+        delay.assert_not_called()
+
+        long_watch = WATCH_URL + '&list=' + 'd' * 501
+        accepted = self.client.post('/api/download/', {'urls': [exact, long_watch]}, format='json')
+        self.assertEqual(accepted.status_code, 201)
+        self.assertCountEqual(DownloadQueue.objects.filter(owner=self.owner).values_list('url', flat=True),
+                              [exact, WATCH_URL])
+        check.assert_any_call(long_watch)
+
     def test_spellings_of_one_video_share_a_key(self):
         self.assertEqual({canonical_download_url(url) for url in self.URL_SPELLINGS}, {WATCH_URL})
 
@@ -893,6 +1144,27 @@ class QueueIdentityTests(WorkerTestMixin, TestCase):
             duration=1, file_path=file_path, file_size=1, published_date=timezone.now(),
         )
 
+    def test_explicit_request_survives_source_playlist_removal(self):
+        for via in ('link', 'track'):
+            for status, wanted in [('failed', True), ('pending', False), ('pending', True)]:
+                with self.subTest(via=via, status=status, wanted=wanted):
+                    DownloadQueue.objects.filter(owner=self.owner).delete()
+                    Playlist.objects.create(owner=self.owner, playlist_id='PL_old', title='Old')
+                    row = self.queue_row(self.owner, status=status, auto_start=wanted, source_playlist_id='PL_old')
+                    other = self.queue_row(self.owner, url=WATCH_URL + '-other', status='pending',
+                                           source_playlist_id='PL_old', youtube_id='other')
+                    if via == 'track':
+                        audio = Audio.objects.filter(owner=self.owner, youtube_id=YOUTUBE_ID).first() or self._track('')
+                        response, delay = self._redownload_through_audio_view(audio)
+                    else:
+                        response, delay = self._add_again()
+                    self.assertIn(response.status_code, (200, 201, 202))
+                    self.assertEqual(delay.call_count, int(status == 'failed' or not wanted))
+                    self.assertEqual(self.client.delete('/api/playlist/PL_old/').status_code, 200)
+                    self.assertFalse(DownloadQueue.objects.filter(pk=other.pk).exists())
+                    self.assertTrue(DownloadQueue.objects.filter(pk=row.pk, status='pending', auto_start=True,
+                                                                source_playlist_id='', source_channel_id=None).exists())
+
     def test_adding_a_link_again_restarts_a_row_that_would_never_produce_the_track(self):
         """Pasting a link is the owner asking for the track; a stale row must not swallow that (SW-109)."""
         stale_rows = {
@@ -914,7 +1186,13 @@ class QueueIdentityTests(WorkerTestMixin, TestCase):
                 delay.assert_called_once_with(row.pk)
 
     def test_adding_a_track_that_is_in_the_library_starts_nothing(self):
-        self._track('users/1/kept.opus')
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(override_settings(MEDIA_ROOT=root))
+        path = f'users/{self.owner.pk}/kept.opus'
+        media = root / path
+        media.parent.mkdir(parents=True)
+        media.write_bytes(b'x')
+        self._track(path)
         row = self.queue_row(self.owner, status='completed')
 
         response, delay = self._add_again()
@@ -923,6 +1201,14 @@ class QueueIdentityTests(WorkerTestMixin, TestCase):
         delay.assert_not_called()
         row.refresh_from_db()
         self.assertEqual(row.status, 'completed')
+
+        # A stale database path must allow a new download once the file disappears.
+        media.unlink()
+        response, delay = self._add_again()
+        self.assertEqual(response.json()[0]['status'], 'pending')
+        delay.assert_called_once_with(row.pk)
+        row.refresh_from_db()
+        self.assertEqual(row.status, 'pending')
 
     def test_only_the_first_explicit_start_dispatches_a_parked_link(self):
         other = Account.objects.create_user('other_listener', 'other_listener@example.test')
@@ -983,7 +1269,7 @@ class QueueIdentityTests(WorkerTestMixin, TestCase):
         self.assertFalse({'claim_token', 'lease_expires_at', 'source_playlist_id', 'source_channel_id'} & set(data))
 
     def _redownload_through_audio_view(self, audio):
-        with mock.patch('task.tasks.download_audio_task.delay') as delay:
+        with mock.patch('task.tasks.download_audio_task.delay') as delay, self.captureOnCommitCallbacks(execute=True):
             response = self.client.post(f'/api/audio/{audio.youtube_id}/', {'action': 'download'}, format='json')
         return response, delay
 

@@ -117,6 +117,39 @@ class BackfillMissingFeaturesTests(TestCase):
         _, enqueued = self.run_task()
         self.assertNotIn(self.no_file.id, enqueued)
 
+    def test_failed_batch_yields_to_older_track_and_stops_retrying(self):
+        older = self.needs_features
+        broken = {self.also_needs.pk, _make_audio(self.user, 'BF_BROKEN').pk}
+        attempts = []
+
+        def extract(pk):
+            attempts.append(pk)
+            if pk == older.pk:
+                Audio.objects.filter(pk=pk).update(feature_vector=FEATURE_VECTOR)
+            # Unreadable files return without writing a vector.
+
+        with mock.patch('task.tasks.find_spec', return_value=object()), \
+                mock.patch('task.tasks.extract_features_task.delay', side_effect=extract):
+            backfill_missing_features_task(limit=2)
+            self.assertEqual(set(attempts), broken)
+            backfill_missing_features_task(limit=2)
+            self.assertIn(older.pk, attempts)
+            for _ in range(6):
+                backfill_missing_features_task(limit=2)
+        self.assertEqual(attempts.count(older.pk), 1)
+        for pk in broken:
+            self.assertEqual(attempts.count(pk), 3)
+            self.assertEqual(Audio.objects.get(pk=pk).feature_vector, [])
+        self.already_done.refresh_from_db()
+        self.assertEqual(self.already_done.feature_vector, FEATURE_VECTOR)
+
+    def test_dispatch_failure_does_not_spend_attempts(self):
+        with mock.patch('task.tasks.find_spec', return_value=object()), \
+                mock.patch('task.tasks.extract_features_task.delay', side_effect=ConnectionError):
+            with self.assertRaises(ConnectionError):
+                backfill_missing_features_task()
+        self.assertFalse(Audio.objects.filter(feature_backfill_attempts__gt=0).exists())
+
     def test_respects_the_limit(self):
         _, enqueued = self.run_task(limit=1)
         self.assertEqual(len(enqueued), 1)
@@ -387,14 +420,13 @@ class ForceRecheckKeepsTrackTests(TestCase):
 class _RedownloadYDL(_PlaylistEntriesYDL):
     """Stand-in for a finished download that landed on a different path."""
 
-    NEW_PATH = 'Channel/Renamed Title-REPAIR_YT_01.wav'
     INFO = {'id': 'REPAIR_YT_01', 'title': 'Renamed Title'}
 
     def extract_info(self, url, download=False):
         return dict(self.INFO)
 
     def process_ie_result(self, info, download=True):
-        path = absolute_media_path(self.NEW_PATH)
+        path = Path(self.params['outtmpl'] % {'id': info['id'], 'ext': 'wav'})
         path.parent.mkdir(parents=True, exist_ok=True)
         with wave.open(str(path), 'wb') as output:
             output.setnchannels(1)
@@ -429,8 +461,10 @@ class RedownloadRepairsInPlaceTests(TestCase):
             download_audio_task(self.queue_item.pk)
 
         self.audio.refresh_from_db()
-        self.assertEqual(self.audio.file_path, _RedownloadYDL.NEW_PATH)
-        self.assertEqual(self.audio.file_size, absolute_media_path(_RedownloadYDL.NEW_PATH).stat().st_size)
+        path = Path(self.audio.file_path)
+        self.assertEqual(path.parent.parent, Path('users') / str(self.owner.pk))
+        self.assertEqual(path.name, 'REPAIR_YT_01.wav')
+        self.assertEqual(self.audio.file_size, absolute_media_path(path).stat().st_size)
         self.assertEqual(self.audio.audio_format, 'wav')
         self.assertEqual(Audio.objects.filter(owner=self.owner).count(), 1)
         self.assertEqual(AudioProgress.objects.get(pk=self.progress.pk).audio_id, self.audio.pk)
@@ -880,6 +914,25 @@ class PlaylistSnapshotTests(TestCase):
         self.assertEqual(data['local_available'], 2)
         self.assertEqual(data['progress_percent'], 100)
 
+    def test_missing_inaccessible_archive_is_not_an_obtainable_download(self):
+        path = absolute_media_path(self.track_b.file_path)
+        for title in ('[Private video]', '[Deleted video]'):
+            with self.subTest(title):
+                entries = [_entry('SNAP_A'), _entry('SNAP_B', title)]
+                path.unlink(missing_ok=True)
+                self._sync(entries).assert_not_called()
+                data = self._serialized()
+                self.assertEqual(data['local_available'], 1)
+                self.assertEqual(data['remote_unavailable_count'], 1)
+                self.assertEqual(data['progress_percent'], 100)
+                self.assertFalse(DownloadQueue.objects.filter(owner=self.owner).exists())
+                path.write_bytes(b'restored')
+                self._sync(entries).assert_not_called()
+                data = self._serialized()
+                self.assertEqual(data['local_available'], 2)
+                self.assertEqual(data['remote_unavailable_count'], 0)
+                self.assertEqual(data['progress_percent'], 100)
+
     def test_stored_path_without_a_file_is_not_available(self):
         absolute_media_path(self.track_b.file_path).unlink()
 
@@ -1214,6 +1267,30 @@ class DormantTaskApiTests(TestCase):
         admin.save()
         self.client = APIClient()
         self.client.force_authenticate(admin)
+
+    def test_detail_renders_terminal_errors_without_exception_details(self):
+        payload = {'done': [1, True, None]}
+        for state, value, expected in (
+            ('PENDING', None, None),
+            ('SUCCESS', payload, payload),
+            ('FAILURE', ValueError('private diagnostic'), {'code': 'task_failed', 'summary': 'Task failed.'}),
+            ('REVOKED', Exception('private diagnostic'), {'code': 'task_revoked', 'summary': 'Task revoked.'}),
+        ):
+            with self.subTest(state), mock.patch('task.views.AsyncResult') as lookup:
+                result = lookup.return_value
+                result.status = state
+                result.ready.return_value = state != 'PENDING'
+                result.result = value
+                response = self.client.get('/api/task/example/')
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {'task_id': 'example', 'status': state, 'result': expected})
+
+    def test_detail_requires_admin_before_lookup(self):
+        member = Account.objects.create_user('task_b', 'task_b@test.local', 'Taskpw_2026!')
+        with mock.patch('task.views.AsyncResult') as lookup:
+            self.client.force_authenticate(member)
+            self.assertEqual(self.client.get('/api/task/example/').status_code, 403)
+            lookup.assert_not_called()
 
     def test_creating_a_task_does_not_claim_success(self):
         with mock.patch('task.tasks.update_subscriptions_task.delay') as delay:

@@ -3,6 +3,7 @@
 import os
 from io import BytesIO
 from pathlib import Path
+from uuid import uuid4
 
 from django.conf import settings
 from PIL import Image
@@ -33,13 +34,19 @@ def _contained_file(local_path):
 
 
 def write_artwork_file(filename, image_data):
-    """Store image bytes under this name, replacing them whole. Returns the path to record."""
+    """Never overwrite a referenced image before its replacement commits."""
+    from audio.models_artwork import Artwork
     directory = Path(settings.MEDIA_ROOT) / ARTWORK_SUBDIRECTORY
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / filename
-    partial = directory / f'.{filename}.partial'
-    partial.write_bytes(image_data)
-    os.replace(partial, target)
+    if Artwork.objects.filter(local_path=str(target.relative_to(settings.MEDIA_ROOT))).exists():
+        target = directory / f'{target.stem}-{uuid4().hex}{target.suffix}'
+    partial = directory / f'.{target.name}.partial'
+    try:
+        partial.write_bytes(image_data)
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
     return str(target.relative_to(settings.MEDIA_ROOT))
 
 

@@ -8,10 +8,11 @@ import json
 import os
 import shutil
 from collections import defaultdict
+from itertools import islice
 from pathlib import Path
 
 from django.conf import settings
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from audio.models import Audio
 from audio.storage_service import contained_media_path, ensure_private_file
@@ -47,16 +48,23 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        limit = options['limit']
+        if limit is not None and limit <= 0:
+            raise CommandError('--limit must be positive')
         groups = _shared_groups()
         sizes = {path: _existing_size(path) for path in groups}
         missing = [path for path, size in sizes.items() if size is None]
         # The last owner of each group keeps the original, so it needs no copy.
-        bytes_needed = sum(size * (len(groups[path]) - 1) for path, size in sizes.items() if size)
+        candidates = (
+            audio for path, rows in groups.items() if sizes[path] is not None for audio in rows[:-1]
+        )
+        batch = list(islice(candidates, limit))
+        bytes_needed = sum(sizes[audio.file_path] for audio in batch)
         free_bytes = shutil.disk_usage(settings.MEDIA_ROOT).free
 
         self.stdout.write(
             f'{len(groups)} shared file(s) across {sum(len(rows) for rows in groups.values())} row(s); '
-            f'{len(missing)} missing on disk; '
+            f'{len(missing)} missing on disk; {len(batch)} planned copy operation(s); '
             f'{bytes_needed // BYTES_PER_MEGABYTE} MB needed, {free_bytes // BYTES_PER_MEGABYTE} MB free.'
         )
 
@@ -64,33 +72,33 @@ class Command(BaseCommand):
             self.stdout.write('Dry run: nothing changed. Re-run with --apply to migrate.')
             return
 
-        if bytes_needed + FREE_SPACE_MARGIN_BYTES > free_bytes:
-            self.stderr.write('Not enough free space; nothing changed. Use --limit or free some space.')
-            return
+        if batch and bytes_needed + FREE_SPACE_MARGIN_BYTES > free_bytes:
+            raise CommandError('Not enough free space; nothing changed. Use --limit or free some space.')
 
-        migrated, failed = self._migrate(groups, sizes, options['limit'], Path(options['journal']))
-        self.stdout.write(f'Migrated {migrated} row(s); {failed} failed. Re-run to continue.')
+        migrated, failed = self._migrate(batch, Path(options['journal']))
+        summary = f'Migrated {migrated} row(s); {failed} failed. Re-run to continue.'
+        if failed:
+            raise CommandError(summary)
+        self.stdout.write(summary)
 
-    def _migrate(self, groups, sizes, limit, journal_path):
+    def _migrate(self, batch, journal_path):
         migrated = 0
         failed = 0
         journal_path.parent.mkdir(parents=True, exist_ok=True)
         with journal_path.open('a', encoding='utf-8') as journal:
-            for previous_path, rows in groups.items():
-                if sizes[previous_path] is None:
+            for audio in batch:
+                previous_path = audio.file_path
+                if not ensure_private_file(audio):
+                    failed += 1
                     continue
-                for audio in rows[:-1]:
-                    if limit is not None and migrated >= limit:
-                        return migrated, failed
-                    if not ensure_private_file(audio):
-                        failed += 1
-                        continue
-                    migrated += 1
-                    journal.write(json.dumps({
-                        'audio_id': audio.pk,
-                        'owner_id': audio.owner_id,
-                        'previous_path': previous_path,
-                        'new_path': audio.file_path,
-                    }) + '\n')
-                    journal.flush()
+                if audio.file_path == previous_path:
+                    continue
+                migrated += 1
+                journal.write(json.dumps({
+                    'audio_id': audio.pk,
+                    'owner_id': audio.owner_id,
+                    'previous_path': previous_path,
+                    'new_path': audio.file_path,
+                }) + '\n')
+                journal.flush()
         return migrated, failed

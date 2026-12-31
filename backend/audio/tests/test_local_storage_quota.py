@@ -14,14 +14,17 @@ Run: python manage.py test audio --settings=config.settings_test
 """
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase, override_settings
+from django.db import connection, connections, transaction
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from PIL import Image
 from rest_framework.exceptions import PermissionDenied
@@ -29,7 +32,8 @@ from rest_framework.test import APIClient
 
 from audio.models import Audio
 from audio.models_local import LocalAudio, LocalAudioPlaylist
-from audio.views_local import BYTES_PER_GB, LocalAudioViewSet
+from audio.serializers_local import LocalAudioPlaylistSerializer
+from audio.views_local import BYTES_PER_GB, LocalAudioPlaylistViewSet, LocalAudioViewSet
 
 User = get_user_model()
 
@@ -95,14 +99,14 @@ class StorageQuotaAccountingTests(TestCase):
     # --- release on delete ---------------------------------------------------
     def test_delete_releases_quota(self):
         self._set(storage_used_gb=10.0)
-        instance = mock.Mock(owner_id=self.user.pk, file_size=int(3 * BYTES_PER_GB), cover_art_size=0)
+        instance = LocalAudio.objects.create(owner=self.user, title='Synthetic', file_size=3 * BYTES_PER_GB)
         self._view(self.user).perform_destroy(instance)
-        instance.delete.assert_called_once()
+        self.assertFalse(LocalAudio.objects.filter(pk=instance.pk).exists())
         self.assertAlmostEqual(self._used(), 7.0, places=3)
 
     def test_delete_never_drives_the_counter_negative(self):
         self._set(storage_used_gb=1.0)
-        instance = mock.Mock(owner_id=self.user.pk, file_size=int(99 * BYTES_PER_GB), cover_art_size=0)
+        instance = LocalAudio.objects.create(owner=self.user, title='Synthetic', file_size=99 * BYTES_PER_GB)
         self._view(self.user).perform_destroy(instance)
         self.assertEqual(self._used(), 0.0)
 
@@ -349,3 +353,72 @@ class CoverImageQuotaTests(TestCase):
     def test_a_cover_over_the_pixel_limit_is_refused(self):
         with mock.patch('audio.serializers_local.MAX_ARTWORK_PIXELS', SMALL_COVER_SIDE * SMALL_COVER_SIDE - 1):
             self.assert_every_cover_upload_is_refused()
+
+
+class CoverRaceTests(TransactionTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.enterContext(override_settings(MEDIA_ROOT=directory.name))
+        self.owner = User.objects.create_user('cover_race', 'race@test.invalid')
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+
+    def cover(self, data):
+        return SimpleUploadedFile('image.png', data, content_type='image/png')
+
+    def test_rename_preserves_replacement_and_late_updates_cannot_reinsert(self):
+        self.client.post(PLAYLISTS_URL, {'title': 'Mix', 'cover_image': self.cover(SMALL_COVER)})
+        old = LocalAudioPlaylist.objects.get()
+        url = f'{PLAYLISTS_URL}{old.pk}/'
+        rename = LocalAudioPlaylistSerializer(old, data={'title': 'New'}, partial=True)
+        rename.is_valid(raise_exception=True)
+        response = self.client.patch(url, {'cover_image': self.cover(LARGE_COVER), 'description': 'Keep'})
+        self.assertEqual(response.status_code, 200)
+        rename.save()
+        current = LocalAudioPlaylist.objects.get()
+        self.assertEqual((current.title, current.description, current.cover_image_size), ('New', 'Keep', len(LARGE_COVER)))
+        self.assertEqual(Path(current.cover_image.path).read_bytes(), LARGE_COVER)
+        self.assertFalse(Path(old.cover_image.path).exists())
+        self.assertEqual(self.client.delete(url).status_code, 204)
+        with mock.patch.object(LocalAudioPlaylistViewSet, 'get_object', return_value=current):
+            self.assertEqual(self.client.patch(url, {'title': 'Late'}).status_code, 404)
+            self.assertEqual(self.client.delete(url).status_code, 404)
+        self.assertFalse(LocalAudioPlaylist.objects.exists())
+
+    def test_delete_during_cover_replacement(self):
+        if connection.vendor != 'postgresql':
+            self.skipTest('Requires independent row locks')
+        for model, view, base, field in (
+            (LocalAudioPlaylist, LocalAudioPlaylistViewSet, PLAYLISTS_URL, 'cover_image'),
+            (LocalAudio, LocalAudioViewSet, TRACKS_URL, 'cover_art'),
+        ):
+            with self.subTest(model=model):
+                data = {'title': 'Original', field: self.cover(SMALL_COVER)}
+                if model is LocalAudio:
+                    data['file'] = SimpleUploadedFile('a.mp3', AUDIO_BYTES, content_type='audio/mpeg')
+                self.assertEqual(self.client.post(base, data).status_code, 201)
+                old = model.objects.get()
+                url = f'{base}{old.pk}/'
+                ready = Event()
+
+                def delete():
+                    try:
+                        stale = model.objects.get(pk=old.pk)
+                        ready.set()
+                        view().perform_destroy(stale)
+                    finally:
+                        connections.close_all()
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with transaction.atomic():
+                        self.assertEqual(self.client.patch(url, {field: self.cover(LARGE_COVER)}).status_code, 200)
+                        latest = Path(getattr(model.objects.get(), field).path)
+                        future = pool.submit(delete)
+                        self.assertTrue(ready.wait(10))
+                    future.result(timeout=10)
+                self.assertFalse(model.objects.exists())
+                self.assertFalse(latest.exists())
+                self.assertFalse(Path(getattr(old, field).path).exists())
+                self.owner.refresh_from_db()
+                self.assertEqual(self.owner.storage_used_gb, 0)

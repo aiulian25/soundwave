@@ -63,3 +63,22 @@ class ArtistExportListTests(TestCase):
 
         self.assertEqual(self.artists(''), [])
         self.assertEqual(self.client.get(TRACKS_URL).status_code, 400)
+
+    def test_artist_pages_keep_ties_across_the_legacy_limit(self):
+        self.make_audio(self.bob, 'other', artist='Band')
+        Audio.objects.bulk_create([
+            Audio(owner=self.alice, youtube_id=f'track{i}', title='Same', channel_id='UC',
+                  channel_name='Band', duration=1, file_path='track.opus', file_size=1,
+                  published_date=timezone.now())
+            for i in range(5001)
+        ])
+        first = self.client.get(TRACKS_URL, {'name': 'Band'}).json()
+        self.assertEqual(len(first['data']), 5000)
+        self.assertEqual(first['count'], 5001)
+        self.assertEqual(first['next'], 2)
+        last = self.client.get(TRACKS_URL, {'name': 'Band', 'page': first['next']}).json()
+        self.assertIsNone(last['next'])
+        self.assertEqual([row['youtube_id'] for row in first['data'] + last['data']],
+                         [f'track{i}' for i in range(5001)])
+        for page in ('0', '-1', 'bad'):
+            self.assertEqual(self.client.get(TRACKS_URL, {'name': 'Band', 'page': page}).status_code, 400)

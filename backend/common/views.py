@@ -12,6 +12,7 @@ from rest_framework.authentication import SessionAuthentication
 from common.authentication import CsrfExemptTokenAuthentication
 from common.permissions import CanManageUsers
 from common.readiness import readiness_report
+from common.subscription_requests import outcome_of
 
 
 @require_GET
@@ -150,3 +151,10 @@ class AdminOnly(CanManageUsers):
 
 class AuthenticatedOwnerAccess(IsAuthenticated):
     """Any authenticated user; ownership is enforced by each view's owner-scoped queries (APP-04)."""
+
+
+class SubscriptionRequestView(ApiBaseView):
+    """What became of one of the caller's own requests to subscribe to a channel or playlist."""
+
+    def get(self, request, request_id):
+        return Response({'state': outcome_of(request.user.id, request_id)})

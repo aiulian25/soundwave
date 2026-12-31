@@ -2,24 +2,35 @@
 
 from django.conf import settings
 from django.http import HttpResponse
+from drf_spectacular.utils import extend_schema
 from rest_framework.response import Response
 from appsettings.serializers import AppConfigSerializer
 from appsettings import backup as backup_service
 from appsettings import backup_format
 from common.views import ApiBaseView, AuthenticatedOwnerAccess
+from config.version import APP_VERSION
+from user.models import UserConfig
 
 
 class AppConfigView(ApiBaseView):
-    """Application configuration endpoint"""
+    """What this installation runs and what the caller's downloads use.
 
+    `audio_quality` is the caller's own download preference, or the application default when
+    they have never set one. A channel's own quality is not reflected here.
+    `auto_update_ytdlp` is kept for callers that read it and is always false: yt-dlp ships in
+    the image and is updated by a new release, never at runtime.
+    """
+
+    @extend_schema(responses={200: AppConfigSerializer})
     def get(self, request):
         """Get app configuration"""
+        preference = UserConfig.objects.filter(user=request.user).values_list('audio_quality', flat=True).first()
         config = {
             'app_name': 'SoundWave',
-            'version': '1.0.0',
+            'version': APP_VERSION,
             'sw_host': settings.SW_HOST,
-            'audio_quality': 'best',
-            'auto_update_ytdlp': settings.SW_AUTO_UPDATE_YTDLP,
+            'audio_quality': preference or UserConfig._meta.get_field('audio_quality').get_default(),
+            'auto_update_ytdlp': False,
         }
         serializer = AppConfigSerializer(config)
         return Response(serializer.data)

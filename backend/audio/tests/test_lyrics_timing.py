@@ -3,14 +3,16 @@
 Run: python manage.py test audio.tests.test_lyrics_timing --settings=config.settings_test
 """
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock, skipUnless
 
-from django.db import connection, connections
+from django.db import connection, connections, transaction
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
-from unittest import skipUnless
 
 from audio.lrc import parse_lrc
+from audio.lyrics_service import LyricsService
 from audio.lyrics_timing import save_lyrics_timing, LyricsChanged
 from audio.models import Audio
 from audio.models_lyrics import Lyrics
@@ -156,6 +158,43 @@ class SaveTimingTests(TestCase):
 
 @skipUnless(connection.vendor == 'postgresql', 'SQLite has no row locks to race on')
 class ConcurrentSaveTests(TransactionTestCase):
+    def test_timing_commit_wins_while_a_forced_lookup_is_waiting(self):
+        owner = Account.objects.create_user('fetch_race', 'fetch@test.invalid')
+        audio = _track(owner)
+        revision = Lyrics.objects.create(audio=audio, synced_lyrics=SYNCED).revision
+        started = threading.Event()
+        release = threading.Event()
+
+        def provider(**kwargs):
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError('Provider was never released')
+            return {'plain_lyrics': 'late result'}
+
+        def fetch():
+            try:
+                service = LyricsService()
+                with mock.patch.object(service, 'fetch_lyrics', side_effect=provider):
+                    return service.fetch_and_store_lyrics(audio, force=True)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            lookup = pool.submit(fetch)
+            try:
+                self.assertTrue(started.wait(5))
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute("SET LOCAL lock_timeout = '2s'")
+                    save_lyrics_timing(audio, RETIMED, revision)
+            finally:
+                release.set()
+            returned = lookup.result(timeout=10)
+
+        for row in (returned, Lyrics.objects.get(audio=audio)):
+            self.assertEqual(row.synced_lyrics, RETIMED)
+            self.assertEqual(row.original_synced_lyrics, SYNCED)
+            self.assertEqual(row.source, 'manual')
+
     def test_only_one_of_two_simultaneous_saves_wins(self):
         owner = Account.objects.create_user('race_u', 'race@test.local', 'Timingpw_2026!')
         audio = _track(owner, 'raceTrack')

@@ -82,3 +82,22 @@ class ApiKeyUpdateTests(TestCase):
 
         self.assertEqual(response.status_code, 404)
         self.assertEqual(APIKey.objects.get(pk=strangers_key.pk).name, 'theirs')
+
+    def test_documented_statistics_require_only_stats_scope(self):
+        for enabled in (True, False):
+            key, raw = APIKey.create_for_user(self.owner, name='stats example')
+            if not enabled:
+                reserved = dict(permission='admin', scope_channels=True, scope_playlists=True, scope_downloads=True)
+                saved = self.change(dict(scope_stats=False, **reserved), key)
+                self.assertEqual(saved.status_code, 200)
+                for field, value in reserved.items():
+                    self.assertEqual(saved.json()[field], value)
+            for prefix in ('/api/', '/api/v1/'):
+                for route in ('widget/', 'download', 'video', 'channel', 'playlist'):
+                    with self.subTest(enabled=enabled, prefix=prefix, route=route):
+                        scheme = 'ApiKey' if route == 'widget/' else 'Token'
+                        response = APIClient().get(f'{prefix}stats/{route}', HTTP_AUTHORIZATION=f'{scheme} {raw}')
+                        self.assertEqual(response.status_code, 200 if enabled else 403)
+                        if enabled:
+                            field = {'widget/': 'audio', 'download': 'pending'}.get(route, 'doc_count')
+                            self.assertEqual(response.json()[field], 0)

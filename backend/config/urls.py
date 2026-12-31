@@ -4,7 +4,7 @@ from django.contrib import admin
 from django.urls import include, path, re_path
 from django.conf import settings
 from django.conf.urls.static import static
-from django.views.generic import TemplateView
+from django.views.generic import RedirectView, TemplateView
 from django.views.static import serve
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from common.streaming import serve_media_with_range
@@ -24,12 +24,13 @@ api_urlpatterns = [
     path("stats/", include("stats.urls")),
     path("user/", include("user.urls")),
     path("schema/", SpectacularAPIView.as_view(), name="schema"),
-    path("docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="swagger-ui"),
+    path("docs/", SpectacularSwaggerView.as_view(url_name="schema", template_name="api_docs.html"), name="swagger-ui"),
 ]
 
 urlpatterns = [
     path("api/", include(api_urlpatterns)),
     path("api/v1/", include(api_urlpatterns)),
+    re_path(r"^admin/users/?$", RedirectView.as_view(url="/settings/users", query_string=True)),
     path('robots.txt', robots_txt, name='robots-txt'),
     path('sitemap.xml', sitemap_xml, name='sitemap-xml'),
 ]
@@ -56,6 +57,7 @@ if settings.MEDIA_URL and settings.MEDIA_ROOT:
 frontend_dist = settings.BASE_DIR.parent / 'frontend' / 'dist'
 urlpatterns += [
     path('manifest.json', serve, {'path': 'manifest.json', 'document_root': frontend_dist}),
+    path('favicon.ico', serve, {'path': 'favicon.ico', 'document_root': frontend_dist}),
     path('service-worker.js', serve, {'path': 'service-worker.js', 'document_root': frontend_dist}),
     path('offline.html', serve, {'path': 'offline.html', 'document_root': frontend_dist}),
     path('jsmediatags.min.js', serve, {'path': 'jsmediatags.min.js', 'document_root': frontend_dist}),

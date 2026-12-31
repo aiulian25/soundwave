@@ -4,6 +4,8 @@ import logging
 from typing import Optional, Dict, Any, List
 from django.conf import settings
 
+from audio.provider_logging import log_provider_failure
+
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +34,7 @@ class FanartClient:
         if not self.api_key:
             return None
         
+        response = None
         try:
             url = f"{self.BASE_URL}/music/{musicbrainz_id}"
             params = {'api_key': self.api_key}
@@ -113,14 +116,8 @@ class FanartClient:
             
             return images
             
-        except requests.exceptions.HTTPError as e:
-            if e.response.status_code == 404:
-                logger.warning(f"Fanart.tv artist not found: {musicbrainz_id}")
-            else:
-                logger.error(f"HTTP error fetching artist from Fanart.tv: {e}")
-            return None
         except Exception as e:
-            logger.error(f"Error fetching artist from Fanart.tv: {e}")
+            log_provider_failure(logger, 'Fanart.tv artist lookup', e, response=response)
             return None
     
     def get_album_images(self, musicbrainz_release_id: str) -> Optional[Dict[str, Any]]:
@@ -136,6 +133,7 @@ class FanartClient:
         if not self.api_key:
             return None
         
+        response = None
         try:
             url = f"{self.BASE_URL}/music/albums/{musicbrainz_release_id}"
             params = {'api_key': self.api_key}
@@ -176,14 +174,8 @@ class FanartClient:
             
             return images
             
-        except requests.exceptions.HTTPError as e:
-            if e.response.status_code == 404:
-                logger.warning(f"Fanart.tv album not found: {musicbrainz_release_id}")
-            else:
-                logger.error(f"HTTP error fetching album from Fanart.tv: {e}")
-            return None
         except Exception as e:
-            logger.error(f"Error fetching album from Fanart.tv: {e}")
+            log_provider_failure(logger, 'Fanart.tv album lookup', e, response=response)
             return None
     
     def get_best_artist_image(self, musicbrainz_id: str, image_type: str = 'thumbnail') -> Optional[str]:
@@ -243,6 +235,7 @@ class FanartClient:
         Returns:
             MusicBrainz artist ID or None
         """
+        response = None
         try:
             # Use MusicBrainz API for search
             url = 'https://musicbrainz.org/ws/2/artist/'
@@ -263,6 +256,6 @@ class FanartClient:
                 return data['artists'][0]['id']
             
         except Exception as e:
-            logger.error(f"Error searching for artist on MusicBrainz: {e}")
+            log_provider_failure(logger, 'MusicBrainz artist search', e, response=response)
         
         return None

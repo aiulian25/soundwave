@@ -3,6 +3,8 @@ Metadata fetcher for audio files
 Fetches metadata from online sources like MusicBrainz, Last.fm, etc.
 """
 
+from audio.provider_budget import SearchBudget, ProviderTimeout, ProviderUnavailable, validate_search
+
 import logging
 import re
 import time
@@ -47,12 +49,14 @@ class MetadataFetcher:
         })
         self._last_request_time = 0
     
-    def _rate_limit(self):
+    def _rate_limit(self, budget):
         """MusicBrainz requires 1 second between requests"""
-        elapsed = time.time() - self._last_request_time
+        elapsed = time.monotonic() - self._last_request_time
         if elapsed < 1.0:
+            if budget.remaining() <= 1.0 - elapsed:
+                raise ProviderTimeout()
             time.sleep(1.0 - elapsed)
-        self._last_request_time = time.time()
+        self._last_request_time = time.monotonic()
     
     def _clean_title(self, title: str) -> tuple[str, str]:
         """
@@ -114,13 +118,14 @@ class MetadataFetcher:
         
         return artist, song_title
     
-    def search_musicbrainz(self, title: str, artist: str = "", channel_name: str = "") -> List[MetadataResult]:
+    def search_musicbrainz(self, title: str, artist: str = "", channel_name: str = "", *, budget=None) -> List[MetadataResult]:
         """
         Search MusicBrainz for recording metadata
         Returns list of possible matches
         """
         results = []
         
+        validate_search(title, artist, channel_name)
         # Clean the title
         extracted_artist, clean_title = self._clean_title(title)
         
@@ -128,7 +133,8 @@ class MetadataFetcher:
         if not artist:
             artist = extracted_artist or channel_name
         
-        self._rate_limit()
+        budget = budget or SearchBudget()
+        self._rate_limit(budget)
         
         try:
             # Build search query
@@ -140,7 +146,8 @@ class MetadataFetcher:
             
             query = " AND ".join(query_parts) if query_parts else clean_title
             
-            response = self.session.get(
+            response = budget.get(
+                self.session,
                 f"{self.MUSICBRAINZ_API}/recording",
                 params={
                     "query": query,
@@ -154,7 +161,9 @@ class MetadataFetcher:
                 return results
             
             data = response.json()
-            recordings = data.get("recordings", [])
+            recordings = data["recordings"]
+            if not isinstance(recordings, list):
+                raise ProviderUnavailable()
             
             for recording in recordings:
                 result = MetadataResult(source="musicbrainz")
@@ -199,17 +208,19 @@ class MetadataFetcher:
                 
                 results.append(result)
             
-        except Exception as e:
-            logger.warning("Error searching MusicBrainz: %s", e)
-        
+        except (ValueError, AttributeError, KeyError, TypeError, IndexError) as exc:
+            raise ProviderUnavailable() from exc
+
         return results
-    
-    def get_recording_details(self, musicbrainz_id: str) -> Optional[MetadataResult]:
+
+    def get_recording_details(self, musicbrainz_id: str, *, budget=None) -> Optional[MetadataResult]:
         """Get detailed information for a specific MusicBrainz recording"""
-        self._rate_limit()
+        budget = budget or SearchBudget()
+        self._rate_limit(budget)
         
         try:
-            response = self.session.get(
+            response = budget.get(
+                self.session,
                 f"{self.MUSICBRAINZ_API}/recording/{musicbrainz_id}",
                 params={
                     "inc": "artists+releases+genres+tags",
@@ -224,6 +235,8 @@ class MetadataFetcher:
             
             result = MetadataResult(source="musicbrainz")
             result.title = data.get("title")
+            if not data.get("id"):
+                raise ProviderUnavailable()
             result.musicbrainz_id = musicbrainz_id
             
             # Get artist
@@ -264,10 +277,10 @@ class MetadataFetcher:
             result.confidence = 1.0
             return result
             
-        except Exception as e:
-            logger.warning("Error getting recording details: %s", e)
-            return None
-    
+        except (ValueError, AttributeError, KeyError, TypeError, IndexError) as exc:
+            raise ProviderUnavailable() from exc
+
+
     def fetch_cover_art(self, release_id: str) -> Optional[str]:
         """Fetch cover art URL for a release"""
         try:

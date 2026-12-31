@@ -44,7 +44,7 @@ class ChannelSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Channel
-        exclude = ['window_depth', 'refresh_token']
+        exclude = ['window_depth', 'refresh_token', 'consecutive_invalid_failures']
         read_only_fields = ['created_date', 'last_refreshed']
     
     def get_progress_percent(self, obj):

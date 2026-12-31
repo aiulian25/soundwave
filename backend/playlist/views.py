@@ -1,18 +1,22 @@
 """Playlist API views"""
 
 import logging
+from django.http import Http404
 from django.shortcuts import get_object_or_404
-from django.db import transaction
-from django.db.models import Max
+from django.db import connection, transaction
+from django.db.models import Count, F, Max, Q
 from rest_framework import status
 from rest_framework.response import Response
+from playlist.identifiers import routable_playlist_id
 from playlist.models import Playlist, PlaylistItem
 from playlist.serializers import PlaylistSerializer, PlaylistItemSerializer, PlaylistTrackSerializer
 from common.pagination import paginated_response
 from common.search import matching, search_term
+from common.subscription_requests import open_request
 from common.views import ApiBaseView, AuthenticatedOwnerAccess
 from audio.artwork_archive import PLAYLIST
 from audio.models import Audio
+from audio.export_limits import MAX_EXPORT_TRACKS
 from audio.views import kept_artwork_response
 from download.claims import cancel_unfinished_downloads
 
@@ -29,9 +33,8 @@ PLAYLIST_SEARCH_LIMIT = 50
 LEGACY_INCLUDED_ITEMS_LIMIT = 100
 
 
-def _ordered_items(playlist):
-    """`id` breaks ties, so two items sharing a position cannot swap between pages."""
-    return PlaylistItem.objects.filter(playlist=playlist).select_related('audio').order_by('position', 'id')
+REMOTE_ACTIONS = ('download', 'force_recheck')
+NOT_A_YOUTUBE_PLAYLIST_MESSAGE = 'This playlist was made here, so there is nothing at YouTube to sync it with.'
 
 
 class PlaylistListView(ApiBaseView):
@@ -52,8 +55,11 @@ class PlaylistListView(ApiBaseView):
         from playlist.serializers import PlaylistSubscribeSerializer
         import uuid
         
-        # Check playlist quota
-        if not request.user.can_add_playlist:
+        if not isinstance(request.data, dict):
+            return Response({'error': 'Expected a playlist object.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Custom writes check the quota under lock after ID validation.
+        if 'url' in request.data and not request.user.can_add_playlist:
             return Response(
                 {'error': f'Playlist limit reached. Maximum {request.user.max_playlists} playlists allowed.'},
                 status=status.HTTP_403_FORBIDDEN
@@ -67,30 +73,38 @@ class PlaylistListView(ApiBaseView):
             
             # Trigger async Celery task (TubeArchivist pattern)
             from task.tasks import subscribe_to_playlist
-            task = subscribe_to_playlist.delay(request.user.id, playlist_url)
+            request_id = open_request(request.user.id)
+            task = subscribe_to_playlist.delay(request.user.id, playlist_url, request_id)
             
             return Response(
                 {
                     'message': 'Playlist subscription task started',
-                    'task_id': str(task.id)
+                    'task_id': str(task.id),
+                    'request_id': request_id,
                 },
                 status=status.HTTP_202_ACCEPTED
             )
         
-        # Otherwise create custom playlist
-        # Auto-generate required fields for custom playlists
-        data = request.data.copy()
-        if 'playlist_id' not in data:
-            data['playlist_id'] = f'custom-{uuid.uuid4().hex[:12]}'
-        if 'title' not in data and 'name' in data:
-            data['title'] = data['name']
-        if 'playlist_type' not in data:
-            data['playlist_type'] = 'custom'
-            
-        serializer = PlaylistSerializer(data=data)
+        allowed = {'playlist_id', 'title', 'name', 'description', 'playlist_type'}
+        if set(request.data) - allowed or request.data.get('playlist_type', 'custom') != 'custom':
+            return Response({'error': 'Invalid custom playlist fields.'}, status=status.HTTP_400_BAD_REQUEST)
+        key = request.data.get('playlist_id', f'custom-{uuid.uuid4().hex[:12]}')
+        if not routable_playlist_id(key):
+            return Response({'playlist_id': ['Invalid or reserved playlist ID.']}, status=status.HTTP_400_BAD_REQUEST)
+        serializer = PlaylistSerializer(data={
+            'title': request.data.get('title', request.data.get('name')),
+            'description': request.data.get('description', ''),
+            'playlist_type': 'custom',
+            'playlist_id': key,
+        })
         serializer.is_valid(raise_exception=True)
         with transaction.atomic():
+            if connection.vendor == 'sqlite':
+                # Acquire the writer lock before checking uniqueness and quota.
+                type(request.user).objects.filter(pk=request.user.pk).update(max_playlists=F('max_playlists'))
             account = type(request.user).objects.select_for_update().get(pk=request.user.pk)
+            if Playlist.objects.filter(owner=account, playlist_id=key).exists():
+                return Response({'error': 'Playlist ID already exists.'}, status=status.HTTP_409_CONFLICT)
             if not account.can_add_playlist:
                 return Response(
                     {'error': f'Playlist limit reached. Maximum {account.max_playlists} playlists allowed.'},
@@ -116,7 +130,7 @@ class PlaylistDetailView(ApiBaseView):
         
         if include_items:
             # Only an app version loaded before items were paged still asks for this.
-            first_items = _ordered_items(playlist)[:LEGACY_INCLUDED_ITEMS_LIMIT]
+            first_items = playlist.ordered_items()[:LEGACY_INCLUDED_ITEMS_LIMIT]
             response_data['items'] = PlaylistTrackSerializer(first_items, many=True).data
         
         return Response(response_data)
@@ -125,16 +139,27 @@ class PlaylistDetailView(ApiBaseView):
         """Trigger actions on playlist (e.g., download, force_recheck)"""
         playlist = get_object_or_404(Playlist, playlist_id=playlist_id, owner=request.user)
         action = request.data.get('action')
-        
+
+        if action in REMOTE_ACTIONS and not playlist.syncs_with_youtube:
+            return Response({'detail': NOT_A_YOUTUBE_PLAYLIST_MESSAGE}, status=status.HTTP_409_CONFLICT)
+
+        # What the playlist looked like when the request was accepted. Whoever asked compares a
+        # later read with this to tell this run's result from the one before it.
+        accepted_state = {
+            'sync_status': playlist.sync_status,
+            'error_message': playlist.error_message,
+            'last_refresh': PlaylistSerializer(playlist).data['last_refresh'],
+        }
+
         if action == 'download':
             from task.tasks import download_playlist_task
             download_playlist_task.delay(playlist.id)
-            return Response({'detail': 'Download task started'}, status=status.HTTP_202_ACCEPTED)
+            return Response({'detail': 'Download task started', **accepted_state}, status=status.HTTP_202_ACCEPTED)
         
         if action == 'force_recheck':
             from task.tasks import download_playlist_task
             download_playlist_task.delay(playlist.id, force=True)
-            return Response({'detail': 'Force recheck task started'}, status=status.HTTP_202_ACCEPTED)
+            return Response({'detail': 'Force recheck task started', **accepted_state}, status=status.HTTP_202_ACCEPTED)
         
         return Response({'detail': 'Invalid action'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -168,7 +193,7 @@ class PlaylistItemsView(ApiBaseView):
     def get(self, request, playlist_id):
         """One page of the playlist's tracks, in playlist order"""
         playlist = get_object_or_404(Playlist, playlist_id=playlist_id, owner=request.user)
-        return paginated_response(request, _ordered_items(playlist), PlaylistTrackSerializer)
+        return paginated_response(request, playlist.ordered_items(), PlaylistTrackSerializer)
     
     @transaction.atomic
     def post(self, request, playlist_id):
@@ -181,14 +206,14 @@ class PlaylistItemsView(ApiBaseView):
                 return Response({'error': 'youtube_id is required'}, status=status.HTTP_400_BAD_REQUEST)
             
             # Get the audio track
-            audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
+            audio = get_object_or_404(Audio.objects.select_for_update(), youtube_id=youtube_id, owner=request.user)
             
             # Check if already in playlist
             if PlaylistItem.objects.filter(playlist=playlist, audio=audio).exists():
                 return Response({'error': 'Track already in playlist'}, status=status.HTTP_400_BAD_REQUEST)
             
             # Get next position
-            max_position = PlaylistItem.objects.filter(playlist=playlist).aggregate(Max('position'))['position__max']
+            max_position = playlist.owned_items().aggregate(Max('position'))['position__max']
             next_position = (max_position or 0) + 1
             
             # Add to playlist
@@ -207,6 +232,8 @@ class PlaylistItemsView(ApiBaseView):
                 'added_date': item.added_date,
                 'audio': AudioSerializer(item.audio).data
             }, status=status.HTTP_201_CREATED)
+        except Http404:
+            raise
         except Exception as e:
             transaction.set_rollback(True)
             logger.exception(f"Error adding track to playlist {playlist_id}: {str(e)}")
@@ -245,7 +272,9 @@ class TrackPlaylistsView(ApiBaseView):
             playlist_items = PlaylistItem.objects.filter(
                 audio=audio,
                 playlist__owner=request.user
-            ).select_related('playlist')
+            ).select_related('playlist').annotate(
+                owned_count=Count('playlist__items', filter=Q(playlist__items__audio__owner=request.user)),
+            ).order_by('position', 'id')
             
             playlists = []
             for item in playlist_items:
@@ -255,19 +284,17 @@ class TrackPlaylistsView(ApiBaseView):
                     'title': item.playlist.title,
                     'playlist_type': item.playlist.playlist_type,
                     'thumbnail_url': item.playlist.artwork_url,
-                    'item_count': item.playlist.item_count,
+                    'item_count': item.playlist.item_count if item.playlist.syncs_with_youtube else item.owned_count,
                     'position': item.position,
                 })
             
             return Response({'data': playlists})
+        except Http404:
+            raise
         except Exception as e:
             logger.exception(f"Error finding playlists for track {youtube_id}: {str(e)}")
             return Response({'error': 'Failed to find playlists for track'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-
-# Maximum tracks a single synchronous playlist export will process. Each track is one
-# in-request ffmpeg pass, so the cap bounds how long one export can occupy a worker.
-MAX_EXPORT_TRACKS = 50
 
 # One in-flight export per user at a time (best-effort cache lock); the timeout is a
 # safety release in case a worker dies mid-export.
@@ -285,17 +312,16 @@ class PlaylistExportView(ApiBaseView):
     def post(self, request, playlist_id):
         """Convert each downloaded track to the requested format and stream a ZIP."""
         from django.conf import settings
-        from django.core.cache import cache
         from audio.export import exportable_playlist_tracks, sanitize_export_filename, write_playlist_zip
+        from contextlib import ExitStack
         from audio.export_limits import (
             ExportRefused,
-            ScratchFileResponse,
-            estimated_export_bytes,
-            new_scratch_dir,
-            refuse_if_no_room,
+            stream_export,
+            storage_failure,
+            check_playlist_budget,
+            start_export,
             release_slot,
-            remove_scratch_dir,
-            take_sync_slot,
+            reserve,
         )
         from audio.models_export import ACTIVE_STATUSES, ExportJob
         from audio.serializers import EXPORT_OPTIONS_ERROR, ExportOptionsSerializer
@@ -308,7 +334,7 @@ class PlaylistExportView(ApiBaseView):
             return Response({'error': EXPORT_OPTIONS_ERROR}, status=status.HTTP_400_BAD_REQUEST)
         target_format = options.validated_data['format']
 
-        exportable = exportable_playlist_tracks(playlist)
+        exportable = exportable_playlist_tracks(playlist, MAX_EXPORT_TRACKS)
 
         if not exportable:
             return Response(
@@ -318,13 +344,12 @@ class PlaylistExportView(ApiBaseView):
 
         if len(exportable) > MAX_EXPORT_TRACKS:
             return Response(
-                {'error': f'Playlist too large to export ({len(exportable)} tracks; limit is {MAX_EXPORT_TRACKS}).'},
+                {'error': f'Playlist too large to export (limit is {MAX_EXPORT_TRACKS} tracks).'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        estimated_bytes = estimated_export_bytes(exportable, options.validated_data['format'], options.validated_data['quality'])
         try:
-            refuse_if_no_room(estimated_bytes)
+            estimated_bytes = check_playlist_budget(exportable, options.validated_data)
         except ExportRefused as refused:
             return Response({'error': refused.message}, status=refused.status)
 
@@ -350,55 +375,32 @@ class PlaylistExportView(ApiBaseView):
         # its own row, so the lock is released as soon as that exists; a synchronous export
         # has no row and holds the lock until it has finished.
         lock_key = f'playlist_export_lock:{request.user.id}'
-        if not cache.add(lock_key, True, timeout=_EXPORT_LOCK_TIMEOUT_SECONDS):
-            return Response({'error': busy_message}, status=status.HTTP_429_TOO_MANY_REQUESTS)
         try:
-            early_response = refused_or_queued()
-        except Exception:
-            cache.delete(lock_key)
-            raise
-        if early_response is not None:
-            cache.delete(lock_key)
-            return early_response
+            with ExitStack() as stack:
+                lease = reserve(lock_key, _EXPORT_LOCK_TIMEOUT_SECONDS)
+                if not lease:
+                    return Response({'error': busy_message}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+                stack.callback(release_slot, lease)
+                early_response = refused_or_queued()
+                if early_response is not None:
+                    return early_response
 
-        try:
-            slot = take_sync_slot()
+                scratch = start_export(stack)
+                outcome = write_playlist_zip(
+                    exportable, options.validated_data, scratch,
+                    sanitize_export_filename(playlist.title, playlist.playlist_id),
+                )
+                if outcome.exported_count == 0:
+                    return Response(
+                        {'error': 'No tracks could be exported'},
+                        status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    )
+                return stream_export(stack, outcome.path, _ZIP_CONTENT_TYPE, {
+                    _OMITTED_COUNT_HEADER: str(len(outcome.omitted)),
+                    _WARNED_COUNT_HEADER: str(len(outcome.warnings)),
+                })
         except ExportRefused as refused:
-            cache.delete(lock_key)
             return Response({'error': refused.message}, status=refused.status)
-
-        scratch = new_scratch_dir()
-
-        def tidy_up():
-            remove_scratch_dir(scratch)
-            release_slot(slot)
-            cache.delete(lock_key)
-
-        try:
-            outcome = write_playlist_zip(
-                exportable,
-                options.validated_data,
-                scratch,
-                sanitize_export_filename(playlist.title, playlist.playlist_id),
-            )
-        except Exception:
-            tidy_up()
-            raise
-
-        if outcome.exported_count == 0:
-            tidy_up()
-            return Response(
-                {'error': 'No tracks could be exported'},
-                status=status.HTTP_422_UNPROCESSABLE_ENTITY
-            )
-
-        response = ScratchFileResponse(
-            open(outcome.path, 'rb'),
-            as_attachment=True,
-            filename=outcome.path.name,
-            content_type=_ZIP_CONTENT_TYPE,
-            cleanup=tidy_up,
-        )
-        response[_OMITTED_COUNT_HEADER] = str(len(outcome.omitted))
-        response[_WARNED_COUNT_HEADER] = str(len(outcome.warnings))
-        return response
+        except OSError as error:
+            failure = storage_failure(error)
+            return Response({'error': failure.message}, status=failure.status)

@@ -1,5 +1,4 @@
 """Views for lyrics management"""
-import logging
 import re
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
@@ -8,11 +7,15 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.parsers import MultiPartParser, FormParser
 from django.shortcuts import get_object_or_404
-from django.http import HttpResponse
+from django.db import transaction
+from django.db.models import Count, Q
+from common.media_files import available_media_path
+from django.http import Http404, HttpResponse
 
 from audio.models import Audio
 from audio.models_lyrics import Lyrics, LyricsCache
 from audio.serializers_lyrics import (
+    LANGUAGE_MAX_LENGTH,
     LyricsSerializer,
     LyricsUpdateSerializer,
     LyricsSuggestionSerializer,
@@ -24,19 +27,17 @@ from audio.serializers_lyrics import (
     LyricsMissingFetchSerializer,
     LyricsCacheCleanupSerializer,
 )
-from audio.lrc import normalize_lrc_line_endings, offset_tag_line, text_without_timing
+from audio.lrc import normalize_lrc_line_endings, offset_tag_line, parse_lrc, text_without_timing
 from audio.lyrics_timing import InvalidLyricsTiming, LyricsChanged, save_lyrics_timing
-from audio.lyrics_service import LyricsService, LRCLIBClient, clean_title_for_lyrics, LRC_TIMESTAMP_PATTERN
+from audio.lyrics_service import fetch_outcome, locked_lyrics, LyricsService, LRCLIBClient, clean_title_for_lyrics, LRC_TIMESTAMP_PATTERN
 from audio.tasks_lyrics import (
     cleanup_lyrics_cache,
     fetch_lyrics_batch,
     fetch_lyrics_for_audio,
     fetch_missing_lyrics_for_owner,
+    prepare_lyrics_batch,
 )
 from common.views import AdminOnly, ApiBaseView
-
-
-logger = logging.getLogger(__name__)
 
 
 def parse_lrc_content(lrc_content: str) -> tuple[str, str, str]:
@@ -87,6 +88,23 @@ def parse_lrc_content(lrc_content: str) -> tuple[str, str, str]:
     return synced_lyrics, plain_lyrics, language
 
 
+@transaction.atomic
+def _save_user_lyrics(audio, changes, source, filename=''):
+    lyrics = locked_lyrics(audio.pk, audio.owner_id, create=True)
+    if lyrics is None:
+        raise Http404
+    if 'synced_lyrics' in changes:
+        lyrics.original_synced_lyrics = ''
+    for field, value in changes.items():
+        setattr(lyrics, field, value)
+    lyrics.source = source
+    lyrics.uploaded_filename = filename
+    lyrics.fetch_attempted = True
+    lyrics.last_error = ''
+    lyrics.save()
+    return lyrics
+
+
 class LyricsUploadView(ApiBaseView):
     """View for uploading LRC files"""
     
@@ -103,50 +121,19 @@ class LyricsUploadView(ApiBaseView):
         
         lrc_file = serializer.validated_data['lrc_file']
         
+        content = lrc_file.read().decode('utf-8')
+        synced, plain, language = parse_lrc_content(content)
         try:
-            # Read file content
-            content = lrc_file.read().decode('utf-8')
-            
-            # Parse LRC content
-            synced_lyrics, plain_lyrics, language = parse_lrc_content(content)
-            
-            if not synced_lyrics:
-                return Response(
-                    {'error': 'No valid synced lyrics found in LRC file'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-            
-            # Get or create lyrics entry
-            lyrics, created = Lyrics.objects.get_or_create(audio=audio)
-            
-            # Update lyrics with uploaded content
-            lyrics.synced_lyrics = synced_lyrics
-            lyrics.plain_lyrics = plain_lyrics
-            lyrics.language = language
-            lyrics.source = 'upload'
-            lyrics.uploaded_filename = lrc_file.name[:255]  # Store original filename
-            lyrics.is_instrumental = False
-            lyrics.fetch_attempted = True
-            lyrics.last_error = ''
-            lyrics.save()
-            
-            logger.info(
-                "[LRC Upload] Saved lyrics for %s - file: %s, lines: %d",
-                audio.title,
-                lrc_file.name,
-                len(synced_lyrics.splitlines()),
-            )
-            
-            # Return updated lyrics
-            response_serializer = LyricsSerializer(lyrics)
-            return Response(response_serializer.data, status=status.HTTP_200_OK)
-            
-        except Exception:
-            logger.warning("[LRC Upload] failed for %s", youtube_id, exc_info=True)
-            return Response(
-                {'error': 'Failed to process LRC file'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            events = parse_lrc(synced)
+        except ValueError:
+            events = []
+        if not events or '\x00' in content or len(language) > LANGUAGE_MAX_LENGTH:
+            return Response({'lrc_file': ['Invalid timed text or language.']}, status=status.HTTP_400_BAD_REQUEST)
+
+        lyrics = _save_user_lyrics(audio, {
+            'synced_lyrics': synced, 'plain_lyrics': plain, 'language': language, 'is_instrumental': False,
+        }, 'upload', lrc_file.name[:255])
+        return Response(LyricsSerializer(lyrics).data)
 
 
 class LyricsDownloadView(ApiBaseView):
@@ -268,37 +255,25 @@ class LyricsViewSet(viewsets.ModelViewSet):
         # Fetch lyrics synchronously
         service = LyricsService()
         lyrics = service.fetch_and_store_lyrics(audio, force=force)
+        if lyrics is None:
+            return Response({'error': 'No lyrics found for this track'}, status=status.HTTP_404_NOT_FOUND)
         
         serializer = self.get_serializer(lyrics)
-        return Response(serializer.data)
+        return Response(serializer.data, headers={'X-Lyrics-Outcome': fetch_outcome(lyrics)})
     
+    def update(self, request, *args, **kwargs):
+        # DRF partial_update delegates here too. Keep both router spellings.
+        return self.update_lyrics(request, youtube_id=kwargs['youtube_id'])
+
     @action(detail=True, methods=['put', 'patch'])
     def update_lyrics(self, request, youtube_id=None):
-        """Manually update lyrics for an audio track"""
+        """Manually update lyrics for an audio track."""
         audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
-        lyrics, created = Lyrics.objects.get_or_create(audio=audio)
-        
-        # Validate and update
-        update_serializer = LyricsUpdateSerializer(data=request.data)
-        update_serializer.is_valid(raise_exception=True)
-        
-        # Update fields
-        if 'synced_lyrics' in update_serializer.validated_data:
-            lyrics.synced_lyrics = update_serializer.validated_data['synced_lyrics']
-        if 'plain_lyrics' in update_serializer.validated_data:
-            lyrics.plain_lyrics = update_serializer.validated_data['plain_lyrics']
-        if 'is_instrumental' in update_serializer.validated_data:
-            lyrics.is_instrumental = update_serializer.validated_data['is_instrumental']
-        if 'language' in update_serializer.validated_data:
-            lyrics.language = update_serializer.validated_data['language']
-        
-        lyrics.source = 'manual'
-        lyrics.fetch_attempted = True
-        lyrics.save()
-        
-        serializer = self.get_serializer(lyrics)
-        return Response(serializer.data)
-    
+        edit = LyricsUpdateSerializer(data=request.data, partial=request.method == 'PATCH')
+        edit.is_valid(raise_exception=True)
+        lyrics = _save_user_lyrics(audio, edit.validated_data, 'manual')
+        return Response(self.get_serializer(lyrics).data)
+
     @action(detail=True, methods=['post'])
     def timing(self, request, youtube_id=None):
         """Save new timing for existing lyrics; an edit of an older revision is refused"""
@@ -357,18 +332,14 @@ class LyricsViewSet(viewsets.ModelViewSet):
         suggestion_serializer.is_valid(raise_exception=True)
         suggestion = suggestion_serializer.validated_data
         
-        lyrics, created = Lyrics.objects.get_or_create(audio=audio)
-        lyrics.synced_lyrics = suggestion['synced_lyrics']
-        lyrics.plain_lyrics = suggestion['plain_lyrics']
-        lyrics.is_instrumental = suggestion['instrumental']
-        lyrics.language = suggestion['language']
-        lyrics.source = suggestion_serializer.source_label()
-        lyrics.fetch_attempted = True
-        lyrics.save()
-        
-        serializer = self.get_serializer(lyrics)
-        return Response(serializer.data)
-    
+        lyrics = _save_user_lyrics(audio, {
+            'synced_lyrics': suggestion['synced_lyrics'],
+            'plain_lyrics': suggestion['plain_lyrics'],
+            'is_instrumental': suggestion['instrumental'],
+            'language': suggestion['language'],
+        }, suggestion_serializer.source_label())
+        return Response(self.get_serializer(lyrics).data)
+
     @action(detail=True, methods=['delete'])
     def delete_lyrics(self, request, youtube_id=None):
         """Delete lyrics for an audio track"""
@@ -391,10 +362,10 @@ class LyricsViewSet(viewsets.ModelViewSet):
         batch_serializer.is_valid(raise_exception=True)
         
         # Only the requester's tracks go further; a foreign id looks like an unknown one.
-        owned_tracks = Audio.objects.filter(
+        owned_tracks = prepare_lyrics_batch(Audio.objects.filter(
             owner=request.user,
             youtube_id__in=batch_serializer.validated_data['youtube_ids'],
-        ).values_list('pk', 'youtube_id')
+        ))
         audio_ids = [audio_id for audio_id, _ in owned_tracks]
         youtube_ids = [youtube_id for _, youtube_id in owned_tracks]
         
@@ -424,25 +395,25 @@ class LyricsViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def stats(self, request):
         """Get lyrics statistics"""
-        # Scope every count to the requesting user's own library (multi-tenant
-        # isolation), consistent with the rest of the API. `downloaded` is a model
-        # @property, not a DB column, so filter on the underlying file_path — the same
-        # "has a downloaded file" test used in tasks_lyrics.auto_fetch_lyrics.
-        user_audio = Audio.objects.filter(owner=request.user)
-        user_lyrics = Lyrics.objects.filter(audio__owner=request.user)
+        # Project flags instead of transferring complete lyric texts for every track.
+        tracks = Audio.objects.filter(owner=request.user).exclude(file_path='').order_by().values_list(
+            'file_path', 'lyrics__fetch_attempted', Q(lyrics__synced_lyrics__gt=''),
+            Q(lyrics__plain_lyrics__gt=''), 'lyrics__is_instrumental',
+        )
+        total_audio = total_lyrics = with_synced = with_plain = instrumental = failed = covered = 0
+        for path, attempted, synced, plain, music_only in tracks.iterator():
+            if available_media_path(path) is None:
+                continue
+            total_audio += 1
+            total_lyrics += bool(attempted)
+            with_synced += bool(synced)
+            with_plain += bool(plain)
+            instrumental += bool(music_only)
+            if synced or plain or music_only:
+                covered += 1
+            elif attempted:
+                failed += 1
 
-        total_audio = user_audio.exclude(file_path='').exclude(file_path__isnull=True).count()
-        total_lyrics = user_lyrics.filter(fetch_attempted=True).count()
-        with_synced = user_lyrics.exclude(synced_lyrics='').count()
-        with_plain = user_lyrics.exclude(plain_lyrics='').count()
-        instrumental = user_lyrics.filter(is_instrumental=True).count()
-        failed = user_lyrics.filter(
-            fetch_attempted=True,
-            synced_lyrics='',
-            plain_lyrics='',
-            is_instrumental=False
-        ).count()
-        
         return Response({
             'total_audio': total_audio,
             'total_lyrics_attempted': total_lyrics,
@@ -450,7 +421,7 @@ class LyricsViewSet(viewsets.ModelViewSet):
             'with_plain_lyrics': with_plain,
             'instrumental': instrumental,
             'failed': failed,
-            'coverage_percentage': round((with_synced + with_plain + instrumental) / total_audio * 100, 1) if total_audio > 0 else 0,
+            'coverage_percentage': round(covered / total_audio * 100, 1) if total_audio > 0 else 0,
         })
 
 
@@ -478,15 +449,17 @@ class LyricsCacheViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=False, methods=['get'])
     def stats(self, request):
         """Get cache statistics"""
-        total = LyricsCache.objects.count()
-        not_found = LyricsCache.objects.filter(not_found=True).count()
-        with_synced = LyricsCache.objects.exclude(synced_lyrics='').count()
-        with_plain = LyricsCache.objects.exclude(plain_lyrics='').count()
-        
-        return Response({
-            'total_entries': total,
-            'not_found_entries': not_found,
-            'with_synced_lyrics': with_synced,
-            'with_plain_lyrics': with_plain,
-            'hit_rate': round((with_synced + with_plain) / total * 100, 1) if total > 0 else 0,
-        })
+        synced = ~Q(synced_lyrics='')
+        plain = ~Q(plain_lyrics='')
+        usable = Q(not_found=False) & (synced | plain | Q(is_instrumental=True))
+        counts = LyricsCache.objects.aggregate(
+            total_entries=Count('pk'),
+            not_found_entries=Count('pk', filter=Q(not_found=True)),
+            with_synced_lyrics=Count('pk', filter=synced),
+            with_plain_lyrics=Count('pk', filter=plain),
+            positive=Count('pk', filter=usable),
+        )
+        total = counts['total_entries']
+        positive = counts.pop('positive')
+        percentage = round(positive / total * 100, 1) if total else 0
+        return Response({**counts, 'content_percentage': percentage, 'hit_rate': percentage})

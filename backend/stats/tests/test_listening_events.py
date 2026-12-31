@@ -12,13 +12,14 @@ from unittest.mock import patch
 from django.db import connection, connections
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TestCase, TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from audio.metadata_fetcher import MetadataResult, metadata_fetcher
 from audio.models import Audio, AudioProgress
 from stats.achievements import AchievementService
-from stats.models import Achievement, ListeningHistory, ListeningStreak
+from stats.models import Achievement, ListeningHistory, ListeningStreak, ListeningReceipt
 from user.models import Account
 
 RECORD_URL = '/api/stats/record/'
@@ -71,6 +72,67 @@ class ListeningEventTests(TestCase):
         self.assertEqual(first.data['id'], retry.data['id'])
         self.assertEqual(ListeningHistory.objects.count(), 1)
         self.assertEqual(self._play_count(), 1)
+
+    def test_selective_then_full_clear_preserves_only_retry_identity(self):
+        old, recent = str(uuid.uuid4()), str(uuid.uuid4())
+        earlier = (timezone.now() - timedelta(days=10)).isoformat()
+        self._post(event_id=old, occurred_at=earlier)
+        self._post(event_id=recent)
+        awards = set(Achievement.objects.values_list('pk', flat=True))
+        other = Account.objects.create_user('listener_b', 'b@test.local')
+        _track(other)
+        client = APIClient()
+        client.force_authenticate(other)
+        client.post(RECORD_URL, _event(event_id=old), format='json')
+        self.assertEqual(self.client.delete('/api/stats/history/?days=5').data['deleted'], 1)
+        self.assertEqual(ListeningStreak.objects.filter(user=self.owner).count(), 1)
+        self.assertEqual(self._post(event_id=old).data, {'cleared': True})
+        self.assertEqual(self._post(event_id=recent).status_code, 200)
+        self.assertEqual(self.client.delete('/api/stats/history/').data['deleted'], 1)
+        for identity in (old, recent):
+            response = self._post(event_id=identity)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data, {'cleared': True})
+        self.assertEqual(self._play_count(), 2)
+        self.assertFalse(ListeningStreak.objects.filter(user=self.owner).exists())
+        self.assertFalse(ListeningHistory.objects.filter(user=self.owner).exists())
+        self.assertEqual(set(Achievement.objects.filter(user=self.owner).values_list('pk', flat=True)), awards)
+        self.assertEqual(ListeningStreak.objects.get(user=other).tracks_played, 1)
+        self.assertEqual(ListeningHistory.objects.get().user, other)
+        self.assertEqual(self._post(event_id=str(uuid.uuid4()), occurred_at=earlier).status_code, 201)
+        self.assertEqual(self._play_count(), 3)
+
+    def test_audio_cascade_corrects_shared_day_and_reimport_cannot_replay(self):
+        event_id = str(uuid.uuid4())
+        when = '2025-03-20T12:00:00Z'
+        self._post(event_id=event_id, occurred_at=when)
+        second = _track(self.owner, 'OTHER')
+        self._post(youtube_id=second.youtube_id, occurred_at=when, duration_listened=41)
+        Audio.objects.filter(pk=self.track.pk).delete()
+        day = ListeningStreak.objects.get(user=self.owner)
+        self.assertEqual((day.tracks_played, day.duration_listened), (1, 41))
+        replacement = _track(self.owner)
+        self.assertEqual(self._post(event_id=event_id).data, {'cleared': True})
+        replacement.refresh_from_db()
+        self.assertEqual(replacement.play_count, 0)
+        self.assertEqual(ListeningHistory.objects.count(), 1)
+
+    def test_account_removal_discards_receipts(self):
+        self._post(event_id=str(uuid.uuid4()))
+        self.assertEqual(ListeningReceipt.objects.count(), 1)
+        self.owner.delete()
+        self.assertFalse(ListeningReceipt.objects.exists())
+
+    def test_history_pages_break_equal_timestamps_by_descending_id(self):
+        when = timezone.now()
+        rows = ListeningHistory.objects.bulk_create([
+            ListeningHistory(user=self.owner, audio=self.track, listened_at=when) for _ in range(151)
+        ])
+        seen = []
+        for page in (1, 2):
+            result = self.client.get('/api/stats/history/', {'page': page, 'page_size': 100})
+            seen.extend(entry['id'] for entry in result.data['results'])
+        self.assertEqual(seen, [row.pk for row in reversed(rows)])
 
     def test_two_real_plays_count_twice(self):
         self._post(event_id=str(uuid.uuid4()))
@@ -285,14 +347,17 @@ class EventDayTests(TransactionTestCase):
         before = [('stats', '0004_widen_artist_snapshot')]
         executor.migrate(before)
         history = executor.loader.project_state(before).apps.get_model('stats', 'ListeningHistory')
+        identity = uuid.uuid4()
         for seconds in (20, 36):
             history.objects.create(
                 user_id=self.owner.pk, audio_id=self.track.pk, title='Legacy', channel_name='Chan',
+                event_id=identity if seconds == 20 else None,
                 listened_at=datetime(2026, 3, 29, 21, tzinfo=dt_timezone.utc), duration_listened=seconds,
             )
         ListeningStreak.objects.create(user=self.owner, date=date(2026, 4, 1), tracks_played=2)
         award = Achievement.objects.create(user=self.owner, achievement_type='early_bird', seen=True)
         MigrationExecutor(connection).migrate(latest)
+        self.assertEqual(ListeningReceipt.objects.get(user=self.owner).event_id, identity)
         self.assertEqual(self.days(), [(date(2026, 3, 30), 2, 56)])
         self.assertEqual(ListeningHistory.objects.count(), 2)
         self.assertEqual(Achievement.objects.get().pk, award.pk)
@@ -389,6 +454,32 @@ class ConcurrentDeliveryTests(TransactionTestCase):
         with ThreadPoolExecutor(max_workers=len(events)) as workers:
             return list(workers.map(deliver, events, timeout=30))
 
+    def test_clear_and_redelivery_cannot_resurrect_an_event(self):
+        owner = Account.objects.create_user('clear_race', 'race@test.local')
+        track = _track(owner)
+        event = _event(event_id=str(uuid.uuid4()))
+        self.assertEqual(self.deliver_together(owner, [event])[0].status_code, 201)
+        barrier = threading.Barrier(2)
+
+        def run(clear):
+            client = APIClient()
+            client.force_authenticate(owner)
+            try:
+                barrier.wait(timeout=10)
+                if clear:
+                    return client.delete('/api/stats/history/').status_code
+                return client.post(RECORD_URL, event, format='json').status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(2) as workers:
+            self.assertEqual(list(workers.map(run, (True, False), timeout=30)), [200, 200])
+        self.assertEqual(self.deliver_together(owner, [event])[0].data, {'cleared': True})
+        self.assertFalse(ListeningHistory.objects.exists())
+        self.assertFalse(ListeningStreak.objects.exists())
+        track.refresh_from_db()
+        self.assertEqual(track.play_count, 1)
+
     def test_simultaneous_retries_count_once(self):
         owner = Account.objects.create_user('race_u', 'race_u@test.local', 'Racepw_2026!')
         track = _track(owner)
@@ -415,3 +506,159 @@ class ConcurrentDeliveryTests(TransactionTestCase):
         self.assertEqual((day.date, day.tracks_played, day.duration_listened), (date(2025, 6, 10), 6, 21))
         unlocked = [a['achievement_type'] for r in responses for a in r.data.get('new_achievements', [])]
         self.assertCountEqual(unlocked, ['night_owl', 'early_bird'])
+
+
+class AutomaticUnlockTests(TestCase):
+    """FIX-029: recording a play unlocks every award it completes, not only counts and streaks."""
+
+    A_WEEKDAY_NOON = datetime(2026, 3, 4, 12, 0, tzinfo=dt_timezone.utc)
+    A_SATURDAY_NOON = datetime(2026, 3, 7, 12, 0, tzinfo=dt_timezone.utc)
+
+    def setUp(self):
+        self.owner = Account.objects.create_user('unlock_u', 'unlock_u@test.local', 'Unlockpw_2026!')
+        self.track = _track(self.owner)
+        Audio.objects.filter(pk=self.track.pk).update(artist='Played Artist', genre='Played Genre')
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+
+    def earlier_plays(self, count, **fields):
+        """History that is already there, written the way a restore or an older release left it."""
+        defaults = {
+            'user': self.owner, 'audio': self.track, 'title': 'Earlier', 'artist': 'Played Artist',
+            'channel_name': 'Chan', 'genre': 'Played Genre', 'listened_at': self.A_WEEKDAY_NOON,
+        }
+        ListeningHistory.objects.bulk_create(
+            ListeningHistory(**{**defaults, **{name: value(number) if callable(value) else value for name, value in fields.items()}})
+            for number in range(count)
+        )
+
+    def play(self, **fields):
+        event = {'occurred_at': self.A_WEEKDAY_NOON.isoformat(), **fields}
+        return self.client.post(RECORD_URL, _event(**event), format='json')
+
+    @staticmethod
+    def announced(response):
+        return {award['achievement_type'] for award in response.data.get('new_achievements', [])}
+
+    def unlocked(self):
+        return set(Achievement.objects.filter(user=self.owner).values_list('achievement_type', flat=True))
+
+    def test_the_play_that_completes_an_hour_unlocks_it_once(self):
+        self.earlier_plays(1, duration_listened=3590)
+        event_id = str(uuid.uuid4())
+
+        first = self.play(duration_listened=10, event_id=event_id)
+        retry = self.play(duration_listened=10, event_id=event_id)
+        next_play = self.play(duration_listened=10)
+
+        self.assertIn('hours_1', self.announced(first))
+        self.assertNotIn('hours_1', self.announced(retry))
+        self.assertNotIn('hours_1', self.announced(next_play))
+        self.assertEqual(Achievement.objects.filter(user=self.owner, achievement_type='hours_1').count(), 1)
+        self.assertEqual(ListeningHistory.objects.filter(user=self.owner).count(), 3)
+
+    def test_a_play_one_second_short_of_the_hour_unlocks_nothing(self):
+        self.earlier_plays(1, duration_listened=3589)
+
+        self.assertNotIn('hours_1', self.announced(self.play(duration_listened=10)))
+        self.assertNotIn('hours_1', self.unlocked())
+
+    def test_the_tenth_artist_and_the_fifth_channel_are_unlocked_by_the_play_that_adds_them(self):
+        self.earlier_plays(9, artist=lambda number: f'Artist {number}')
+        self.earlier_plays(4, channel_name=lambda number: f'Channel {number}')
+
+        announced = self.announced(self.play())
+
+        self.assertLessEqual({'artists_10', 'channels_5'}, announced)
+
+    def weekend_progress(self):
+        return next(row for row in AchievementService.get_achievement_progress(self.owner)
+                    if row['type'] == 'weekend_warrior')
+
+    def test_separate_weekends_do_not_combine_or_revoke_a_prior_badge(self):
+        self.earlier_plays(25, listened_at=self.A_SATURDAY_NOON)
+        self.earlier_plays(25, listened_at=self.A_SATURDAY_NOON + timedelta(days=7))
+        self.assertNotIn('weekend_warrior', self.announced(self.play()))
+        self.assertNotIn('weekend_warrior', self.announced(self.client.post('/api/stats/achievements/')))
+        self.assertEqual(self.weekend_progress()['current'], 25)
+        Achievement.objects.create(user=self.owner, achievement_type='weekend_warrior')
+        self.play()
+        self.assertTrue(self.weekend_progress()['unlocked'])
+
+    @override_settings(TIME_ZONE='Europe/Bucharest')
+    def test_late_play_completes_one_local_weekend_across_new_year(self):
+        saturday = datetime(2022, 12, 30, 22, 30, tzinfo=dt_timezone.utc)
+        sunday = datetime(2023, 1, 1, 21, 59, tzinfo=dt_timezone.utc)
+        self.earlier_plays(24, listened_at=saturday)
+        self.earlier_plays(25, listened_at=sunday)
+        self.earlier_plays(1, listened_at=sunday + timedelta(minutes=1))  # Monday
+        self.assertEqual(self.weekend_progress()['current'], 49)
+        self.assertIn('weekend_warrior', self.announced(self.play(occurred_at=saturday.isoformat())))
+        self.assertEqual(self.weekend_progress()['current'], 50)
+        self.assertNotIn('weekend_warrior', self.announced(self.client.post('/api/stats/achievements/')))
+
+    def test_manual_weekend_award_uses_the_best_weekend(self):
+        self.earlier_plays(50, listened_at=self.A_SATURDAY_NOON)
+        self.earlier_plays(3, listened_at=self.A_SATURDAY_NOON + timedelta(days=7))
+        self.assertIn('weekend_warrior', self.announced(self.client.post('/api/stats/achievements/')))
+        self.assertEqual(self.weekend_progress()['current'], 50)
+
+    def test_special_awards_are_unlocked_by_the_play_that_completes_them(self):
+        self.earlier_plays(9, genre=lambda number: f'Genre {number}')
+        self.earlier_plays(99, completed=True)
+        self.earlier_plays(49, listened_at=self.A_SATURDAY_NOON)
+
+        announced = self.announced(
+            self.play(completed=True, occurred_at=self.A_SATURDAY_NOON.isoformat())
+        )
+
+        self.assertLessEqual({'genre_master', 'completionist', 'weekend_warrior', 'superfan'}, announced)
+        superfan = Achievement.objects.get(user=self.owner, achievement_type='superfan')
+        self.assertEqual(superfan.context, {'artist': 'Played Artist'})
+
+    def test_a_library_of_five_hundred_tracks_is_noticed_on_the_next_play(self):
+        Audio.objects.bulk_create(
+            Audio(
+                owner=self.owner, youtube_id=f'LIBRARY_{number}', title='T', channel_id='UC', channel_name='Chan',
+                duration=1, file_path=f'{number}.m4a', file_size=1, published_date=timezone.now(),
+            )
+            for number in range(499)
+        )
+
+        self.assertIn('collector', self.announced(self.play()))
+
+    def test_a_play_delivered_late_unlocks_what_it_completes_once(self):
+        self.earlier_plays(1, duration_listened=3590)
+        long_ago = (self.A_WEEKDAY_NOON - timedelta(days=30)).isoformat()
+        event_id = str(uuid.uuid4())
+
+        late = self.play(duration_listened=10, occurred_at=long_ago, event_id=event_id)
+        again = self.play(duration_listened=10, occurred_at=long_ago, event_id=event_id)
+
+        self.assertIn('hours_1', self.announced(late))
+        self.assertEqual(self.announced(again), set())
+        self.assertEqual(ListeningHistory.objects.filter(user=self.owner).count(), 2)
+
+    def test_the_manual_check_still_recovers_awards_that_no_play_announced(self):
+        self.earlier_plays(1, duration_listened=3600)
+
+        recovered = self.client.post('/api/stats/achievements/').data
+
+        self.assertIn('hours_1', {award['achievement_type'] for award in recovered['new_achievements']})
+
+    def test_totals_are_not_read_again_once_every_award_that_needs_them_is_unlocked(self):
+        from stats.achievements import TOTAL_BASED_AWARDS
+
+        self.play()
+        with CaptureQueriesContext(connection) as while_locked:
+            self.play()
+        Achievement.objects.bulk_create(
+            Achievement(user=self.owner, achievement_type=award)
+            for award in TOTAL_BASED_AWARDS - self.unlocked()
+        )
+
+        with CaptureQueriesContext(connection) as once_unlocked:
+            self.play()
+
+        self.assertLess(len(once_unlocked), len(while_locked))
+        self.assertFalse([query['sql'] for query in once_unlocked if 'SUM(' in query['sql'].upper()])

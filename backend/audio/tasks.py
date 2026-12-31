@@ -13,6 +13,9 @@ from django.utils import timezone
 from audio.export import exportable_playlist_tracks, write_playlist_zip
 from audio.export_limits import (
     JOB_SLOT,
+    MAX_EXPORT_TRACKS,
+    ExportRefused,
+    check_playlist_budget,
     cleanup_job_after_commit,
     new_scratch_dir,
     release_slot,
@@ -63,12 +66,33 @@ def _fail(job, work_dir, message):
 
 
 def _run_export(job):
-    work_dir = new_scratch_dir()
-    if not ExportJob.objects.filter(pk=job.pk, status=STATUS_RUNNING).update(scratch_dir=str(work_dir)):
-        remove_scratch_dir(work_dir)
-        return
+    work_dir = None
     try:
-        tracks = exportable_playlist_tracks(job.playlist)
+        work_dir = new_scratch_dir()
+        try:
+            registered = ExportJob.objects.filter(pk=job.pk, status=STATUS_RUNNING).update(scratch_dir=str(work_dir))
+        except Exception:
+            remove_scratch_dir(work_dir)
+            raise
+        if not registered:
+            remove_scratch_dir(work_dir)
+            return
+        if job.playlist.owner_id != job.owner_id:
+            _fail(job, work_dir, NOTHING_EXPORTED_MESSAGE)
+            return
+        tracks = exportable_playlist_tracks(job.playlist, MAX_EXPORT_TRACKS)
+        if not tracks:
+            _fail(job, work_dir, NOTHING_EXPORTED_MESSAGE)
+            return
+        if len(tracks) > MAX_EXPORT_TRACKS:
+            _fail(job, work_dir, f'Playlist exceeds the limit of {MAX_EXPORT_TRACKS} tracks.')
+            return
+        check_playlist_budget(tracks, job.options)
+        if not ExportJob.objects.filter(pk=job.pk, status=STATUS_RUNNING).update(
+            tracks_total=len(tracks), tracks_done=0,
+        ):
+            cleanup_job_after_commit(job.pk, work_dir)
+            return
 
         def still_wanted():
             return ExportJob.objects.filter(pk=job.pk, status=STATUS_RUNNING).exists()
@@ -81,6 +105,9 @@ def _run_export(job):
             still_wanted=still_wanted, report_progress=report_progress,
         )
         file_bytes = outcome.path.stat().st_size if outcome.exported_count else 0
+    except ExportRefused as refusal:
+        _fail(job, work_dir, refusal.message)
+        return
     except SoftTimeLimitExceeded:
         _fail(job, work_dir, TOO_LONG_MESSAGE)
         return
@@ -178,7 +205,9 @@ def sweep_export_scratch():
 
     known_dirs = set(ExportJob.objects.exclude(scratch_dir='').values_list('scratch_dir', flat=True))
     for orphan in removable_orphan_dirs(known_dirs):
-        remove_scratch_dir(orphan)
+        # A worker may have recorded ownership since the initial snapshot.
+        if not ExportJob.objects.filter(scratch_dir=str(orphan)).exists():
+            remove_scratch_dir(orphan, orphan=True)
 
     return (f'{expired} expired, {abandoned} abandoned, '
             f'{never_started} never started, {len(resent)} resent')

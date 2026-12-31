@@ -3,21 +3,14 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
-from django.db import transaction
 from django.db.models import Count, Sum, Q
 from django.contrib.auth import get_user_model
-from django.conf import settings
-from itertools import chain
-from pathlib import Path
-import logging
-import shutil
-
 from rest_framework.authentication import SessionAuthentication
 
 from common.authentication import CsrfExemptTokenAuthentication
 from common.permissions import CanManageUsers
 from user.models import UserYouTubeAccount
-from user.views import AVATAR_DIR, custom_avatar_file, remove_avatar_file
+from user.account_lifecycle import AccountChangeRefused, account_changes, delete_accounts, reset_factors
 from user.serializers_admin import (
     UserDetailSerializer,
     UserCreateSerializer,
@@ -27,34 +20,8 @@ from user.serializers_admin import (
 from channel.models import Channel
 from playlist.models import Playlist
 from audio.models import Audio
-from audio.storage_service import absolute_media_path, remove_if_unreferenced
-from audio.models_local import LocalAudio, LocalAudioPlaylist, remove_local_files
 
 User = get_user_model()
-logger = logging.getLogger(__name__)
-
-
-LAST_ADMIN_MESSAGE = 'Cannot demote or deactivate the last active admin'
-
-
-def active_admins():
-    return User.objects.filter(Q(is_admin=True) | Q(is_superuser=True), is_active=True)
-
-
-def is_active_admin(user):
-    return user.is_active and (user.is_admin or user.is_superuser)
-
-
-def refuse_if_no_admin_would_remain(user):
-    """Call with the change applied to `user` but not saved, inside a transaction.
-
-    The lock makes two admins demoting each other take turns, so one of them is refused.
-    """
-    if is_active_admin(user):
-        return
-    locked_admin_ids = list(active_admins().select_for_update().values_list('pk', flat=True))
-    if all(admin_id == user.pk for admin_id in locked_admin_ids):
-        raise ValidationError({'detail': LAST_ADMIN_MESSAGE})
 
 
 class UserManagementViewSet(viewsets.ModelViewSet):
@@ -63,6 +30,11 @@ class UserManagementViewSet(viewsets.ModelViewSet):
     authentication_classes = [CsrfExemptTokenAuthentication, SessionAuthentication]
     permission_classes = [CanManageUsers]
     
+    def handle_exception(self, exc):
+        if isinstance(exc, AccountChangeRefused):
+            exc = ValidationError({'detail': str(exc)})
+        return super().handle_exception(exc)
+
     def get_serializer_class(self):
         if self.action == 'create':
             return UserCreateSerializer
@@ -85,7 +57,8 @@ class UserManagementViewSet(viewsets.ModelViewSet):
             audio_count=Count('audio_files', distinct=True),
         )
         
-        return queryset.order_by('-date_joined')
+        # Accounts created together share a join time; the id keeps each one on exactly one page.
+        return queryset.order_by('-date_joined', '-pk')
     
     @action(detail=True, methods=['get'])
     def stats(self, request, pk=None):
@@ -109,22 +82,19 @@ class UserManagementViewSet(viewsets.ModelViewSet):
     
     @action(detail=True, methods=['post'])
     def reset_storage(self, request, pk=None):
-        """Reset user storage usage"""
+        """Recalculate the displayed storage figure from the account's media.
+
+        The route keeps its old name. Zeroing the figure, as it once did, freed nothing and
+        left reports wrong until the account was next read.
+        """
         user = self.get_object()
-        user.storage_used_gb = 0.0
-        user.save()
-        return Response({'message': 'Storage reset successfully'})
+        storage_used_gb = user.calculate_storage_usage()
+        return Response({'message': 'Storage usage recalculated', 'storage_used_gb': storage_used_gb})
     
     @action(detail=True, methods=['post'])
     def reset_2fa(self, request, pk=None):
-        """Reset user 2FA"""
-        user = self.get_object()
-        user.two_factor_enabled = False
-        user.two_factor_secret = ''
-        user.backup_codes = []
-        user.save()
-        # A passkey satisfies both factors, so a reset that kept them could leave a planted one.
-        user.passkeys.all().delete()
+        """Disable the authenticator, invalidate backup codes and remove passkeys."""
+        reset_factors([self.get_object().pk])
         return Response({'message': '2FA reset successfully'})
     
     @action(detail=True, methods=['post'])
@@ -135,11 +105,11 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         tickets, passkeys and API keys are refused but not revoked, and work again on
         reactivation. Revoking here would also miss the edit form, which sets is_active too.
         """
-        user = self.get_object()
-        user.is_active = not user.is_active
-        with transaction.atomic():
-            refuse_if_no_admin_would_remain(user)
-            user.save()
+        target_id = self.get_object().pk
+        with account_changes([target_id]) as accounts:
+            user = accounts[target_id]
+            user.is_active = not user.is_active
+            user.save(update_fields=['is_active'])
         return Response({
             'message': f'User {"activated" if user.is_active else "deactivated"}',
             'is_active': user.is_active
@@ -147,13 +117,9 @@ class UserManagementViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         """Apply an edit unless it would leave nobody able to manage the instance."""
-        account = serializer.instance
-        was_active_admin = is_active_admin(account)
-        for field, value in serializer.validated_data.items():
-            setattr(account, field, value)
-        with transaction.atomic():
-            if was_active_admin:
-                refuse_if_no_admin_would_remain(account)
+        target_id = serializer.instance.pk
+        with account_changes([target_id]) as accounts:
+            serializer.instance = accounts[target_id]
             serializer.save()
 
     def destroy(self, request, *args, **kwargs):
@@ -163,83 +129,10 @@ class UserManagementViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['delete'], url_path='delete_user')
     def delete_user(self, request, pk=None):
-        """Permanently delete a user and ALL their data (audio files, playlists, channels, etc.)"""
-        user = self.get_object()
-
-        # Prevent self-deletion
-        if user.id == request.user.id:
-            return Response(
-                {'detail': 'Cannot delete your own account'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        # Prevent deleting the last admin
-        if user.is_admin or user.is_superuser:
-            if active_admins().count() <= 1:
-                return Response(
-                    {'detail': 'Cannot delete the last admin user'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-        username = user.username
-        files_deleted = 0
-        errors = []
-
-        # 1. Remember audio files; they go after the rows, once nothing references them
-        # (CASCADE won't call Audio.delete()).
-        audio_paths = set(Audio.objects.filter(owner=user).exclude(file_path='').values_list('file_path', flat=True))
-
-        # 2. Remember uploaded local audio, cover art and playlist covers too (CASCADE won't
-        # call their delete()), and an uploaded avatar.
-        uploads = chain(
-            LocalAudio.objects.filter(owner=user).iterator(),
-            LocalAudioPlaylist.objects.filter(owner=user).iterator(),
-        )
-        local_paths = [path for upload in uploads for path in upload.stored_file_paths()]
-        avatar_path = custom_avatar_file(user.avatar, AVATAR_DIR)
-
-        # 3. Delete user (CASCADE handles all DB relationships). Bytes go only once this has
-        # succeeded: a failed delete must leave the account with all its files.
-        user.delete()
-
-        # 4. Remove the uploads and the avatar
-        local_files_deleted, local_errors = remove_local_files(local_paths)
-        files_deleted += local_files_deleted
-        errors.extend(local_errors)
-        if avatar_path is not None:
-            remove_avatar_file(avatar_path)
-
-        # 5. Remove the audio files no other owner still uses, then any folders left empty
-        media_root = Path(settings.MEDIA_ROOT)
-        emptied_dirs = set()
-        for file_path in audio_paths:
-            try:
-                if remove_if_unreferenced(file_path):
-                    files_deleted += 1
-                    if absolute_media_path(file_path).parent != media_root:
-                        emptied_dirs.add(absolute_media_path(file_path).parent)
-            except OSError as e:
-                errors.append(f'Could not delete {file_path}: {e}')
-
-        for media_dir in emptied_dirs:
-            try:
-                if media_dir.exists() and not any(media_dir.iterdir()):
-                    media_dir.rmdir()
-            except OSError:
-                pass
-
-        logger.info('User %s (id=%s) permanently deleted by %s. %d audio files removed.',
-                     username, pk, request.user.username, files_deleted)
-
-        result = {
-            'message': f'User "{username}" and all data permanently deleted',
-            'files_deleted': files_deleted,
-        }
-        if errors:
-            result['file_errors'] = errors
-
+        """Remove this account and clean up its unshared files after commit."""
+        result = delete_accounts([self.get_object().pk], request.user)
         return Response(result, status=status.HTTP_200_OK)
-    
+
     @action(detail=True, methods=['get'])
     def channels(self, request, pk=None):
         """Get user's channels"""

@@ -333,3 +333,59 @@ class EmailChangeLegacyTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.user.refresh_from_db()
         self.assertEqual(self.user.email, 'imm@test.local')
+
+
+@override_settings(EMAIL_BACKEND=LOCMEM, SW_HOST='http://localhost:8889')
+class ProfileBoundaryTests(TestCase):
+    def setUp(self):
+        self.password = 'Fixture-only_2026!'
+        self.user = Account.objects.create_user('old-name', 'old@example.test', self.password)
+        self.user.pending_email = 'prior@example.test'
+        self.user.save()
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    def edit(self, **fields):
+        return self.client.patch('/api/user/profile/', fields, format='json')
+
+    def test_reject_whole_edit_before_writing_or_sending(self):
+        row = Account.objects.filter(pk=self.user.pk)
+        original = row.values().get()
+        for verify in (False, True):
+            with self.settings(EMAIL_VERIFICATION_REQUIRED=verify):
+                for field, value in [('first_name', 'a' * 151), ('last_name', 'b' * 151),
+                                     ('first_name', 3), ('last_name', 'x\x00y'), ('username', 1234),
+                                     ('email', 'invalid'), ('email', 'a' * 48 + '@example.test')]:
+                    for mixed in (False, True):
+                        with self.subTest(field=field, verify=verify, mixed=mixed):
+                            data = {'current_password': self.password} if mixed or field in ('email', 'username') else {}
+                            if mixed:
+                                data.update(email='next@example.test', first_name='edited')
+                            data[field] = value
+                            self.assertEqual(self.edit(**data).status_code, 400)
+                            self.assertEqual(row.values().get(), original)
+                            self.assertEqual(mail.outbox, [])
+
+    def test_name_only_limits(self):
+        self.assertEqual(self.edit(first_name='a' * 150, last_name='b' * 150).status_code, 200)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.first_name, 'a' * 150)
+        self.assertEqual(self.user.last_name, 'b' * 150)
+        self.assertEqual(mail.outbox, [])
+
+    def assert_email_limit(self, verify):
+        address = 'a' * 47 + '@example.test'
+        with self.settings(EMAIL_VERIFICATION_REQUIRED=verify):
+            response = self.edit(username='a' * 30, email=address, first_name='b' * 150,
+                                 last_name='c' * 150, current_password=self.password)
+        self.assertEqual(response.status_code, 200)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.username, 'a' * 30)
+        self.assertEqual(self.user.pending_email if verify else self.user.email, address)
+        self.assertEqual(len(mail.outbox), int(verify))
+
+    def test_immediate_limit(self):
+        self.assert_email_limit(False)
+
+    def test_pending_limit(self):
+        self.assert_email_limit(True)

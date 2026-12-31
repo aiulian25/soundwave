@@ -1,10 +1,11 @@
 """Artists in the requester's library, for exporting an artist's tracks in one go."""
 from django.db.models import Count, Value
 from django.db.models.functions import Coalesce, NullIf
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.response import Response
 
 from audio.models import Audio
+from common.pagination import paginated_response
 from common.search import search_term
 from common.views import ApiBaseView
 
@@ -12,7 +13,7 @@ from common.views import ApiBaseView
 ARTIST_NAME = Coalesce(NullIf('artist', Value('')), 'channel_name')
 ARTIST_NAME_PARAMETER = 'name'
 MAX_ARTISTS = 20
-# ponytail: one response holds every track of an artist; page it if a library outgrows this.
+# Keep the original first page size for older clients.
 MAX_ARTIST_TRACKS = 5000
 TRACK_FIELDS = ('youtube_id', 'title', 'duration', 'audio_format', 'file_size')
 
@@ -42,6 +43,12 @@ class ArtistListView(ExportableTracksView):
         ]})
 
 
+class ArtistTrackSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Audio
+        fields = TRACK_FIELDS
+
+
 class ArtistTracksView(ExportableTracksView):
     """Every exportable track of one artist, by title"""
 
@@ -50,4 +57,5 @@ class ArtistTracksView(ExportableTracksView):
         if not name:
             return Response({'error': 'An artist name is required'}, status=status.HTTP_400_BAD_REQUEST)
         tracks = self.exportable_tracks().filter(artist_name=name).order_by('title', 'pk')
-        return Response({'data': list(tracks.values(*TRACK_FIELDS)[:MAX_ARTIST_TRACKS])})
+        return paginated_response(request, tracks.only(*TRACK_FIELDS), ArtistTrackSerializer,
+                                  page_size=MAX_ARTIST_TRACKS)

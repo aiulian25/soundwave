@@ -240,7 +240,7 @@ class AudioArtworkViewSet(viewsets.ViewSet):
         audio = get_object_or_404(Audio, pk=pk, owner=request.user)
         artwork_id = request.data.get('artwork_id')
         
-        if not artwork_id:
+        if 'artwork_id' not in request.data:
             embed_artwork_in_audio.delay(audio.id)
             return Response({
                 'message': 'Artwork embed queued',

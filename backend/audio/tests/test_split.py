@@ -188,11 +188,23 @@ class SplitEndpointTests(TestCase):
         stored = [(s.title, s.start_seconds, s.end_seconds) for s in AudioSegment.objects.filter(audio=mix)]
         self.assertEqual(stored, [('a', 0, 120), ('b', 120, 300)])
 
+        client = self.client_for(self.alice)
+        url = f'/api/audio/{mix.youtube_id}/'
+        listed = client.get('/api/audio/list/').json()['data']
+        row = next(track for track in listed if track['id'] == mix.pk)
+        self.assertEqual(resp.data['count'], len(stored))
+        for track in (resp.data['audio'], client.get(url).json(), row):
+            self.assertEqual([(c['title'], c['start'], c['end']) for c in track['chapters']], stored)
+        segments = client.get(url + 'segments/').json()['segments']
+        self.assertEqual(segments, resp.data['segments'])
+        self.assertEqual([(s['title'], s['start_seconds'], s['end_seconds']) for s in segments], stored)
+
     def test_a_failed_replacement_keeps_the_previous_split(self):
         client = self.client_for(self.alice)
         client.post(f'/api/audio/{self.mix.youtube_id}/split/')
         before = list(AudioSegment.objects.filter(audio=self.mix).values_list('title', 'start_seconds', 'end_seconds'))
-        chapters_before = Audio.objects.get(pk=self.mix.pk).chapters
+        chapters_before = [{'title': 'Only one', 'start': 0, 'end': 100}]
+        Audio.objects.filter(pk=self.mix.pk).update(chapters=chapters_before)
         client.raise_request_exception = False
 
         with mock.patch.object(AudioSegment.objects, 'bulk_create', side_effect=DatabaseError('synthetic')):
@@ -203,3 +215,97 @@ class SplitEndpointTests(TestCase):
         self.assertEqual(after, before)
         self.assertEqual(len(after), 3)
         self.assertEqual(Audio.objects.get(pk=self.mix.pk).chapters, chapters_before)
+
+
+class SplitPublishesChaptersTests(TestCase):
+    """FIX-012: the parts a split accepts are the parts the player can step through."""
+
+    TRACKLIST = '0:00 A\n3:20 B\n7:10 C'
+    DURATION = 4200
+    PARTS = [('A', 0, 200), ('B', 200, 430), ('C', 430, 4200)]
+    ONE_CHAPTER = [{'title': 'Whole mix', 'start': 0, 'end': 4200}]
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = Account.objects.create_user('splitter', 'splitter@test.local', 'Splitterpw_2026!')
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+
+    def mix(self, youtube_id, chapters, description=TRACKLIST):
+        return _make_audio(self.owner, youtube_id, youtube_id, description=description, duration=self.DURATION, chapters=chapters)
+
+    def split(self, mix):
+        return self.client.post(f'/api/audio/{mix.youtube_id}/split/')
+
+    @staticmethod
+    def parts_of(chapters):
+        return [(chapter['title'], chapter['start'], chapter['end']) for chapter in chapters]
+
+    def stored_chapters(self, mix):
+        return self.parts_of(Audio.objects.get(pk=mix.pk).chapters)
+
+    def test_a_mix_with_one_chapter_gets_the_parts_from_its_description_everywhere(self):
+        mix = self.mix('ONE_CHAPTER', self.ONE_CHAPTER)
+
+        response = self.split(mix)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['count'], 3)
+        self.assertEqual(self.parts_of(response.data['audio']['chapters']), self.PARTS)
+        self.assertEqual(self.stored_chapters(mix), self.PARTS)
+        detail = self.client.get(f'/api/audio/{mix.youtube_id}/').json()
+        self.assertEqual(self.parts_of(detail['chapters']), self.PARTS)
+        listed = self.client.get(f'/api/audio/{mix.youtube_id}/segments/').json()['segments']
+        self.assertEqual([(s['title'], s['start_seconds'], s['end_seconds']) for s in listed], self.PARTS)
+
+    def test_chapters_with_unusable_times_give_way_to_the_description_too(self):
+        mix = self.mix('BAD_TIMES', [
+            {'title': 'negative', 'start': -5, 'end': 10},
+            {'title': 'only usable one', 'start': 0, 'end': 4200},
+            {'title': 'after the end', 'start': 9000, 'end': 9100},
+        ])
+
+        self.assertEqual(self.split(mix).status_code, 201)
+
+        self.assertEqual(self.stored_chapters(mix), self.PARTS)
+
+    def test_splitting_again_changes_nothing(self):
+        mix = self.mix('TWICE', self.ONE_CHAPTER)
+        self.split(mix)
+
+        again = self.split(mix)
+
+        self.assertEqual(again.data['count'], 3)
+        self.assertEqual(self.stored_chapters(mix), self.PARTS)
+        self.assertEqual(AudioSegment.objects.filter(audio=mix).count(), 3)
+
+    def test_a_usable_set_of_original_chapters_is_kept(self):
+        original = [{'title': 'First half', 'start': 0, 'end': 2100, 'label': 'intro'}, {'title': 'Second half', 'start': 2100, 'end': 4200}]
+        mix = self.mix('GOOD_CHAPTERS', original)
+
+        response = self.split(mix)
+
+        self.assertEqual(response.data['count'], 2)
+        self.assertEqual(Audio.objects.get(pk=mix.pk).chapters, original)
+
+    def test_a_mix_with_no_tracklist_keeps_its_one_chapter(self):
+        mix = self.mix('NO_LIST', self.ONE_CHAPTER, description='Thanks for watching!')
+
+        response = self.split(mix)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Audio.objects.get(pk=mix.pk).chapters, self.ONE_CHAPTER)
+        self.assertFalse(AudioSegment.objects.filter(audio=mix).exists())
+
+    def test_parts_that_cannot_be_published_leave_no_half_made_split(self):
+        mix = self.mix('ROLLBACK', self.ONE_CHAPTER)
+        self.client.raise_request_exception = False
+
+        with mock.patch.object(Audio, 'save', side_effect=DatabaseError('synthetic')):
+            response = self.split(mix)
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(Audio.objects.get(pk=mix.pk).chapters, self.ONE_CHAPTER)
+        self.assertFalse(AudioSegment.objects.filter(audio=mix).exists())

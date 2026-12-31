@@ -12,6 +12,7 @@ from importlib import import_module
 from pathlib import Path
 from unittest import mock, skipUnless
 from urllib.parse import quote
+from uuid import uuid4
 
 from django.apps import apps
 from django.conf import settings
@@ -24,11 +25,14 @@ from rest_framework.test import APIClient
 from audio.models import Audio
 
 from user.models import Account, UserConfig
-from channel.models import Channel
+from channel.models import Channel, REENABLED_SUBSCRIPTION_STATE
 from channel.serializers import ChannelSerializer
 from download.claims import cancel_unfinished_downloads
 from download.models import DownloadQueue
-from task.tasks import _resolve_download_quality, download_channel_task, retry_failed_downloads, subscribe_to_channel
+from task.tasks import (
+    INVALID_CHANNEL_FAILURE_THRESHOLD, _resolve_download_quality, download_channel_task,
+    register_channel_sync_failure, retry_failed_downloads, subscribe_to_channel,
+)
 
 
 def _make_channel(owner, channel_id, name='Test Channel', **extra):
@@ -64,7 +68,7 @@ class ChannelSubscriptionTests(TestCase):
         self.submit('https://www.youtube.com/@artist')
         self.submit('https://music.youtube.com/@artist.live/videos?view=0#top')
         self.assertEqual(dict(Channel.objects.values_list('channel_name', 'channel_id')), ids)
-        self.enqueue.assert_called_once_with(self.owner.pk, 'artist.live')
+        self.enqueue.assert_called_once_with(self.owner.pk, 'artist.live', mock.ANY)
         self.assertEqual(self.download.call_count, 2)
 
     def test_resolved_handle_does_not_require_provider_counts(self):
@@ -635,6 +639,18 @@ class ChannelCountTests(TestCase):
         self.assertEqual((self.channel.downloaded_count, self.channel.video_count), (2, 6))
         self.assertEqual(list(DownloadQueue.objects.values_list('youtube_id', flat=True)), ['other_owner'])
 
+    def test_valid_and_stale_listings_break_a_run_of_invalid_reports(self):
+        for incomplete in (False, True):
+            with self.subTest(incomplete=incomplete):
+                Channel.objects.filter(pk=self.channel.pk).update(
+                    consecutive_sync_failures=4, consecutive_invalid_failures=2,
+                )
+                self._sync([{'id': 'LISTED_1'}], playlist_count=2 if incomplete else 1)
+                self.assertEqual(self.channel.sync_status, 'stale' if incomplete else 'success')
+                self.assertEqual(self.channel.consecutive_sync_failures, 0)
+                self.assertEqual(self.channel.consecutive_invalid_failures, 0)
+                self.assertNotIn('consecutive_invalid_failures', ChannelSerializer(self.channel).data)
+
     def test_incomplete_or_failed_fetch_keeps_the_last_verified_window(self):
         self._track(self.owner, 'LISTED_1')
         self._sync()
@@ -692,3 +708,142 @@ class ChannelCountTests(TestCase):
         self.channel.refresh_from_db()
         self.assertEqual(self.channel.downloaded_count, 1)
         self.assertEqual(Audio.objects.count(), tracks_before)
+
+
+class AutoDisabledChannelTests(TestCase):
+    """FIX-019: a subscription the sync switched off stays in view, and its owner can resume or remove it."""
+
+    CHANNEL_ID = 'UC_gone_away'
+    INVALID_CHANNEL_ERROR = 'ERROR: [youtube:tab] This channel does not exist'
+
+    def setUp(self):
+        self.owner = Account.objects.create_user('one_slot', 'one_slot@test.local', 'Oneslotpw_2026!')
+        Account.objects.filter(pk=self.owner.pk).update(max_channels=1)
+        self.owner.refresh_from_db()
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+        self.sync = self.enterContext(mock.patch('task.tasks.download_channel_task.delay'))
+        self.channel = _make_channel(self.owner, self.CHANNEL_ID)
+        self.fail_until_disabled()
+
+    def fail_until_disabled(self):
+        for _ in range(INVALID_CHANNEL_FAILURE_THRESHOLD):
+            Channel.objects.filter(pk=self.channel.pk).update(refresh_token=uuid4())
+            self.channel.refresh_from_db()
+            register_channel_sync_failure(self.channel, self.INVALID_CHANNEL_ERROR)
+        self.channel.refresh_from_db()
+
+    def listed(self):
+        return {row['channel_id']: row for row in self.client.get('/api/channel/').json()['data']}
+
+    def resume(self, channel_id=CHANNEL_ID):
+        return self.client.post(f'/api/channel/{channel_id}/resume/')
+
+    def test_the_disabled_subscription_stays_listed_with_its_reason_and_is_not_restarted(self):
+        row = self.listed()[self.CHANNEL_ID]
+
+        self.assertTrue(row['auto_disabled'])
+        self.assertFalse(row['subscribed'])
+        self.assertIn('Auto-disabled', row['auto_disabled_reason'])
+        self.assertFalse(Channel.objects.filter(subscribed=True, auto_download=True).exists())
+        self.sync.assert_not_called()
+
+    def test_an_ordinary_unsubscribed_row_is_still_left_out(self):
+        _make_channel(self.owner, 'UC_plain_off', subscribed=False)
+
+        self.assertEqual(set(self.listed()), {self.CHANNEL_ID})
+
+    def test_resuming_restores_the_subscription_and_schedules_one_sync(self):
+        response = self.resume()
+
+        self.assertEqual(response.status_code, 202, response.content)
+        self.channel.refresh_from_db()
+        restored = {name: getattr(self.channel, name) for name in REENABLED_SUBSCRIPTION_STATE}
+        self.assertEqual(restored, REENABLED_SUBSCRIPTION_STATE)
+        self.sync.assert_called_once_with(self.channel.id)
+
+    def test_resume_commits_even_if_notification_must_wait_for_periodic_sync(self):
+        from task.tasks import update_subscriptions_task
+
+        self.sync.side_effect = OSError('offline')
+        with self.assertLogs('task.tasks', level='WARNING'):
+            response = self.resume()
+        self.assertEqual(response.status_code, 202)
+        self.assertTrue(response.json()['sync_deferred'])
+        self.assertIsNone(response.json()['task_id'])
+        self.assertTrue(self.listed()[self.CHANNEL_ID]['subscribed'])
+        self.sync.reset_mock()
+        self.sync.side_effect = None
+        update_subscriptions_task()
+        self.sync.assert_called_once_with(self.channel.pk)
+
+    def test_a_second_resume_schedules_nothing_more(self):
+        self.resume()
+
+        self.assertEqual(self.resume().status_code, 409)
+        self.sync.assert_called_once()
+
+    def test_only_a_disabled_subscription_of_the_caller_can_be_resumed(self):
+        stranger = Account.objects.create_user('stranger', 'stranger@test.local', 'Strangerpw_2026!')
+        _make_channel(stranger, 'UC_not_mine', auto_disabled=True, subscribed=False)
+        Channel.objects.filter(pk=self.channel.pk).update(**REENABLED_SUBSCRIPTION_STATE)
+
+        self.assertEqual(self.resume('UC_not_mine').status_code, 404)
+        self.assertEqual(self.resume().status_code, 409)
+        self.sync.assert_not_called()
+
+    @mock.patch('task.tasks.INVALID_CHANNEL_FAILURE_THRESHOLD', 3)
+    def test_only_uninterrupted_current_invalid_reports_can_pause(self):
+        self.resume()
+        def fail(message):
+            Channel.objects.filter(pk=self.channel.pk).update(refresh_token=uuid4())
+            self.channel.refresh_from_db()
+            register_channel_sync_failure(self.channel, message)
+            self.channel.refresh_from_db()
+
+        invalid = self.INVALID_CHANNEL_ERROR
+        for message in ('temporary', 'timeout', invalid):
+            fail(message)
+        self.assertFalse(self.channel.auto_disabled)
+        self.assertEqual(self.channel.consecutive_sync_failures, 3)
+        self.assertEqual(self.channel.consecutive_invalid_failures, 1)
+        fail('temporary')
+        self.assertEqual(self.channel.consecutive_invalid_failures, 0)
+        fail(invalid)
+        fail(invalid)
+        stale = Channel.objects.get(pk=self.channel.pk)
+        stale.refresh_token = uuid4()
+        for message in ('timeout', invalid):
+            register_channel_sync_failure(stale, message)
+        self.channel.refresh_from_db()
+        self.assertFalse(self.channel.auto_disabled)
+        self.assertEqual(self.channel.consecutive_invalid_failures, 2)
+        fail(invalid)
+        self.assertTrue(self.channel.auto_disabled)
+        self.assertEqual(self.channel.consecutive_sync_failures, 7)
+        self.assertEqual(self.channel.consecutive_invalid_failures, 3)
+        self.assertEqual(self.resume().status_code, 202)
+        self.channel.refresh_from_db()
+        self.assertEqual(self.channel.consecutive_invalid_failures, 0)
+
+    def test_a_resumed_subscription_that_keeps_failing_is_disabled_again_after_a_full_count(self):
+        self.resume()
+        self.channel.refresh_from_db()
+        self.assertEqual(self.channel.consecutive_sync_failures, 0)
+
+        self.fail_until_disabled()
+
+        self.assertTrue(self.channel.auto_disabled)
+        self.assertEqual(self.channel.consecutive_sync_failures, INVALID_CHANNEL_FAILURE_THRESHOLD)
+
+    def test_removing_it_frees_the_slot_and_keeps_its_tracks(self):
+        Audio.objects.create(
+            owner=self.owner, youtube_id='kept_track1', title='kept', channel_id=self.CHANNEL_ID, channel_name='x',
+            duration=1, file_path='kept.m4a', file_size=1, published_date=timezone.now(),
+        )
+        self.assertFalse(self.owner.can_add_channel)
+
+        self.assertEqual(self.client.delete(f'/api/channel/{self.CHANNEL_ID}/').status_code, 200)
+
+        self.assertTrue(self.owner.can_add_channel)
+        self.assertTrue(Audio.objects.filter(youtube_id='kept_track1').exists())

@@ -1,6 +1,7 @@
 """Models for user-uploaded local audio files"""
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.contrib.auth import get_user_model
 import logging
@@ -166,7 +167,9 @@ class LocalAudioPlaylist(models.Model):
         """Add the track after the last item. Returns `(item, created)`; a track already here is left as it is."""
         with transaction.atomic():
             # Locked, so two appends cannot both read the same last position.
-            LocalAudioPlaylist.objects.select_for_update().get(pk=self.pk)
+            locked = LocalAudioPlaylist.objects.select_for_update().get(pk=self.pk)
+            if not LocalAudio.objects.select_for_update().filter(pk=audio.pk, owner_id=locked.owner_id).exists():
+                raise ValidationError('Track must belong to the playlist owner.')
             last_position = self.items.aggregate(last=models.Max('position'))['last']
             next_position = 0 if last_position is None else last_position + 1
             return LocalAudioPlaylistItem.objects.get_or_create(
@@ -178,7 +181,7 @@ class LocalAudioPlaylist(models.Model):
         with transaction.atomic():
             # Locked, so items cannot be added or removed between the check and the write.
             LocalAudioPlaylist.objects.select_for_update().get(pk=self.pk)
-            items_by_id = {item.pk: item for item in self.items.all()}
+            items_by_id = {item.pk: item for item in self.items.filter(audio__owner_id=models.F("playlist__owner_id"))}
             lists_each_item_once = len(item_ids) == len(items_by_id) and set(item_ids) == set(items_by_id)
             if not lists_each_item_once:
                 raise InvalidItemOrder
@@ -213,5 +216,15 @@ class LocalAudioPlaylistItem(models.Model):
         ordering = ['position']
         unique_together = ('playlist', 'audio')
     
+    def clean(self):
+        super().clean()
+        owners = LocalAudioPlaylist.objects.filter(pk=self.playlist_id).values('owner_id')
+        if not LocalAudio.objects.filter(pk=self.audio_id, owner_id__in=owners).exists():
+            raise ValidationError({'audio': 'Track must belong to the playlist owner.'})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        return super().save(*args, **kwargs)
+
     def __str__(self):
         return f"{self.playlist.title} - {self.audio.title}"

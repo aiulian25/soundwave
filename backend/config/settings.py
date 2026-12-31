@@ -4,8 +4,9 @@ Django settings for SoundWave project.
 
 import logging
 import os
+import sys
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, unquote, urlparse
 
 # Build paths inside the project
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -14,7 +15,15 @@ logger = logging.getLogger(__name__)
 # Security settings
 _SECRET_KEY_DEFAULT = 'dev-secret-key-change-in-production'
 SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', _SECRET_KEY_DEFAULT)
-DEBUG = os.environ.get('DJANGO_DEBUG', 'False') == 'True'
+_debug_value = os.environ.get('DJANGO_DEBUG', '').lower()
+if _debug_value not in ('', '0', 'false', '1', 'true'):
+    raise ValueError('DJANGO_DEBUG must be true, false, 1 or 0.')
+DEBUG = _debug_value in ('1', 'true')
+
+# The entrypoint needs only the server choice, before any filesystem setup.
+if __name__ == '__main__' and sys.argv[1:] == ['--debug-mode']:
+    print('development' if DEBUG else 'production')
+    sys.exit(0)
 
 # Fail loudly if using the default secret key in production
 if SECRET_KEY == _SECRET_KEY_DEFAULT and not DEBUG:
@@ -131,7 +140,6 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     # Security headers (CSP, Referrer-Policy, Permissions-Policy)
     'config.security_middleware.SecurityHeadersMiddleware',
-    'config.middleware.StorageQuotaMiddleware',
 ]
 
 if os.environ.get('AUTH_DEBUG', 'false').lower() == 'true':
@@ -163,6 +171,27 @@ if not os.path.exists(DATA_DIR):
     os.makedirs(DATA_DIR, exist_ok=True)
 
 
+def _sqlite_database(path, query=''):
+    options = {'timeout': 30}
+    if path in (':memory:', '/:memory:'):
+        path = ':memory:'
+    else:
+        params = parse_qs(query)
+        mode = params.get('mode', [None])[-1]
+        immutable = params.get('immutable', [None])[-1]
+        # Only forward access modes, never arbitrary SQLite driver flags.
+        flags = {}
+        if mode in ('ro', 'rw', 'rwc', 'memory'):
+            flags['mode'] = mode
+        if immutable and immutable.lower() in ('1', 'true', 'yes', 'on'):
+            flags['immutable'] = '1'
+        if flags:
+            path = Path(path).absolute().as_uri() + '?' + urlencode(flags)
+        if mode not in ('ro', 'memory') and 'immutable' not in flags:
+            options['init_command'] = 'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL'
+    return {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': path, 'OPTIONS': options}}
+
+
 def _build_database_config():
     database_url = os.environ.get('DATABASE_URL', '').strip()
     postgres_host = os.environ.get('POSTGRES_HOST', '').strip()
@@ -184,19 +213,12 @@ def _build_database_config():
                     'HOST': parsed.hostname or postgres_host or 'localhost',
                     'PORT': str(parsed.port or postgres_port),
                     'CONN_MAX_AGE': int(os.environ.get('POSTGRES_CONN_MAX_AGE', '60')),
+                    'CONN_HEALTH_CHECKS': True,
                 }
             }
         if parsed.scheme == 'sqlite':
             sqlite_path = parsed.path or os.path.join(DATA_DIR, 'db.sqlite3')
-            return {
-                'default': {
-                    'ENGINE': 'django.db.backends.sqlite3',
-                    'NAME': sqlite_path,
-                    'OPTIONS': {
-                        'timeout': 30,
-                    },
-                }
-            }
+            return _sqlite_database(sqlite_path, parsed.query)
 
     if postgres_host or os.environ.get('POSTGRES_DB') or os.environ.get('POSTGRES_USER') or os.environ.get('POSTGRES_PASSWORD'):
         return {
@@ -208,46 +230,14 @@ def _build_database_config():
                 'HOST': postgres_host or 'localhost',
                 'PORT': postgres_port,
                 'CONN_MAX_AGE': int(os.environ.get('POSTGRES_CONN_MAX_AGE', '60')),
+                'CONN_HEALTH_CHECKS': True,
             }
         }
 
-    return {
-        'default': {
-            'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': os.path.join(DATA_DIR, 'db.sqlite3'),
-            'OPTIONS': {
-                'timeout': 30,  # Wait up to 30 seconds for lock to be released
-            },
-        }
-    }
+    return _sqlite_database(os.path.join(DATA_DIR, 'db.sqlite3'))
 
 
 DATABASES = _build_database_config()
-
-
-# Enable SQLite WAL mode for better concurrent access performance
-# This is set via direct connection on module load
-def enable_wal_mode():
-    """Enable WAL mode for SQLite to prevent 'database is locked' errors"""
-    if DATABASES['default']['ENGINE'] != 'django.db.backends.sqlite3':
-        return
-
-    import sqlite3
-
-    db_path = os.path.join(DATA_DIR, 'db.sqlite3')
-    if os.path.exists(db_path):
-        try:
-            conn = sqlite3.connect(db_path)
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA busy_timeout=30000;")  # 30 second timeout
-            conn.close()
-            logger.info("[Settings] Enabled WAL mode for SQLite: %s", db_path)
-        except Exception as e:
-            logger.warning("[Settings] Failed to enable WAL mode: %s", e)
-
-# Try to enable WAL mode on module load
-enable_wal_mode()
 
 # Custom user model
 AUTH_USER_MODEL = 'user.Account'
@@ -293,10 +283,34 @@ MEDIA_ROOT = os.environ.get('MEDIA_ROOT', '/app/audio')
 if not os.path.exists(MEDIA_ROOT):
     os.makedirs(MEDIA_ROOT, exist_ok=True)
 
-# Uploads too large to hold in memory are written to disk while they arrive. The system temp
-# directory is a small tmpfs in production, shared with other work, so they go to the cache
-# volume, as export scratch files do.
+
+# Check both locations before the container can collect interrupted uploads. Keep this
+# settings check usable in the standalone installer, without Django or other imports.
+def validate_scratch_roots(export_dir, upload_dir, media_dir, data_dir):
+    media = Path(media_dir).resolve()
+    data = Path(data_dir).resolve()
+    export, upload = Path(export_dir), Path(upload_dir)
+    for name, root in (('EXPORT_SCRATCH_DIR', export), ('UPLOAD_TEMP_DIR', upload)):
+        # Linux treats //foo as /foo, but pathlib retains a distinct // anchor.
+        if root.anchor != '/' or '..' in root.parts:
+            raise ValueError(f'{name} must be an absolute, dedicated directory without "..".')
+        if any(part.is_symlink() for part in (root, *root.parents)):
+            raise ValueError(f'{name} must not traverse symbolic links.')
+        if root.exists() and not root.is_dir():
+            raise ValueError(f'{name} must be a directory.')
+        # Standalone development uses sibling scratch directories below DATA_DIR.
+        if (root in (Path('/'), Path('/tmp'), Path('/var/tmp'), Path('/app'), Path('/app/cache'))
+                or root.is_relative_to(media) or media.is_relative_to(root)
+                or data.is_relative_to(root) or root.is_relative_to(data / 'avatars')):
+            raise ValueError(f'{name} must be dedicated to scratch and separate from persistent files.')
+    if export.is_relative_to(upload) or upload.is_relative_to(export):
+        raise ValueError('EXPORT_SCRATCH_DIR and UPLOAD_TEMP_DIR must not overlap.')
+
+
+# Use the cache volume for large uploads and exports. /tmp is a small tmpfs in production.
+EXPORT_SCRATCH_DIR = os.environ.get('EXPORT_SCRATCH_DIR', '/app/cache/export-scratch')
 FILE_UPLOAD_TEMP_DIR = os.environ.get('UPLOAD_TEMP_DIR', '/app/cache/upload-tmp')
+validate_scratch_roots(EXPORT_SCRATCH_DIR, FILE_UPLOAD_TEMP_DIR, MEDIA_ROOT, DATA_DIR)
 try:
     os.makedirs(FILE_UPLOAD_TEMP_DIR, exist_ok=True)
 except OSError:
@@ -445,42 +459,35 @@ PASSKEY_ALLOWED_ORIGINS = [
 # Django's CSRF protection remains enabled via middleware.
 WTF_CSRF_ENABLED = _env_bool('WTF_CSRF_ENABLED', True)
 
-# Determine if running in production/HTTPS mode
-# Set SECURE_COOKIES=True in production with HTTPS
+# SW_HOST describes the browser-facing scheme. Compose may supply localhost
+# CORS defaults even when the public site is behind an HTTPS proxy.
+_sw_scheme = urlparse(os.environ.get('SW_HOST', '').strip()).scheme.lower()
 _USE_SECURE_COOKIES = os.environ.get('SECURE_COOKIES', 'auto').lower()
 if _USE_SECURE_COOKIES == 'auto':
-    # If SW_HOST is explicitly HTTP, force non-secure cookies for LAN/dev usability.
-    # This avoids setting `Secure` cookies that browsers will not send over HTTP.
-    _sw_host = os.environ.get('SW_HOST', '').strip()
-    _sw_scheme = urlparse(_sw_host).scheme.lower() if _sw_host else ''
-    if _sw_scheme == 'http':
-        USE_SECURE_COOKIES = False
+    if _sw_scheme in ('http', 'https'):
+        USE_SECURE_COOKIES = _sw_scheme == 'https'
     else:
-        # Auto-detect: secure if any CORS origin uses HTTPS (excluding localhost)
-        _has_https = any(
+        USE_SECURE_COOKIES = any(
             origin.startswith('https://') and 'localhost' not in origin
             for origin in CSRF_TRUSTED_ORIGINS
         )
-        USE_SECURE_COOKIES = _has_https
 elif _USE_SECURE_COOKIES in ('true', '1', 'yes'):
     USE_SECURE_COOKIES = True
 else:
     USE_SECURE_COOKIES = False
 
-# DEP-05/06: warn loudly if the deployment looks like HTTPS (a public https origin is
-# configured) but Secure cookies / HSTS are OFF — the exact silent misconfiguration
-# found live. The fix is SECURE_COOKIES=true (+ SW_HOST=https://..., SSL_REDIRECT=True).
-_has_https_origin = any(
+# Warn about both an explicit opt-out on HTTPS and mixed HTTP/HTTPS deployments.
+_has_https_origin = _sw_scheme == 'https' or any(
     o.startswith('https://') and 'localhost' not in o and '127.0.0.1' not in o
     for o in CSRF_TRUSTED_ORIGINS
 )
 if _has_https_origin and not USE_SECURE_COOKIES and not DEBUG:
     logger.warning(
         '[Security] An HTTPS origin is configured but Secure cookies and HSTS are '
-        'DISABLED (SECURE_COOKIES=%s, SW_HOST=%s). Session/CSRF cookies are being sent '
+        'DISABLED (SECURE_COOKIES=%s, SW_HOST scheme=%s). Session/CSRF cookies are being sent '
         'without the Secure flag. Set SECURE_COOKIES=true (and SW_HOST=https://..., '
         'SSL_REDIRECT=True) so cookies are Secure and HSTS is emitted.',
-        _USE_SECURE_COOKIES, os.environ.get('SW_HOST', '') or '(unset)',
+        _USE_SECURE_COOKIES, _sw_scheme or '(unset)',
     )
 
 # Cookie security settings
@@ -521,8 +528,14 @@ ENABLE_DJANGO_ADMIN = _env_bool('DJANGO_ENABLE_ADMIN', False)
 # Spectacular settings
 SPECTACULAR_SETTINGS = {
     'TITLE': 'SoundWave API',
-    'DESCRIPTION': 'Audio archiving and streaming platform',
-    'VERSION': '1.0.0',
+    # Only operations that are written out and checked are described. The hooks are named, not
+    # imported: this file must load on its own. They also set the version, the description and
+    # the API-key sign-in (see config/api_schema.py).
+    'PREPROCESSING_HOOKS': ['config.api_schema.keep_documented_operations'],
+    'POSTPROCESSING_HOOKS': [
+        'drf_spectacular.hooks.postprocess_schema_enums',
+        'config.api_schema.describe_scope_and_version',
+    ],
     # APP-06: the OpenAPI schema and Swagger UI expose the full API surface, so they
     # must not be public. Restrict both /api/schema/ and /api/docs/ to admins.
     'SERVE_PERMISSIONS': ['common.permissions.CanManageUsers'],
@@ -566,7 +579,6 @@ CELERY_TIMEZONE = TIME_ZONE
 CELERY_RESULT_EXPIRES = int(os.environ.get('CELERY_RESULT_EXPIRES', str(60 * 60)))
 
 # Exports. Scratch lives on the cache volume because /tmp is a small tmpfs in production.
-EXPORT_SCRATCH_DIR = os.environ.get('EXPORT_SCRATCH_DIR', '/app/cache/export-scratch')
 EXPORT_MAX_BYTES = int(os.environ.get('EXPORT_MAX_BYTES', str(2 * 1024 ** 3)))
 EXPORT_MIN_FREE_BYTES = int(os.environ.get('EXPORT_MIN_FREE_BYTES', str(1024 ** 3)))
 # Above this a playlist export becomes a background job instead of holding a web thread.
@@ -577,16 +589,25 @@ EXPORT_JOB_SOFT_LIMIT_SECONDS = 1800
 
 # SoundWave settings
 SW_HOST = os.environ.get('SW_HOST', 'http://localhost:8889')
-SW_AUTO_UPDATE_YTDLP = os.environ.get('SW_AUTO_UPDATE_YTDLP', 'false') == 'true'
+
+# .env.example used to ship these as sample values. A copied file must not switch the
+# lookups on and send track titles out under a key that was never real.
+_SAMPLE_INTEGRATION_KEYS = frozenset({'your-lastfm-api-key-here', 'your-fanart-api-key-here'})
+
+
+def _integration_key(name):
+    value = os.environ.get(name, '').strip()
+    return '' if value in _SAMPLE_INTEGRATION_KEYS else value
+
 
 # Last.fm API settings
 # Register for API keys at: https://www.last.fm/api/account/create
-LASTFM_API_KEY = os.environ.get('LASTFM_API_KEY', '')
-LASTFM_API_SECRET = os.environ.get('LASTFM_API_SECRET', '')
+LASTFM_API_KEY = _integration_key('LASTFM_API_KEY')
+LASTFM_API_SECRET = _integration_key('LASTFM_API_SECRET')
 
 # Fanart.tv API settings
 # Register for API key at: https://fanart.tv/get-an-api-key/
-FANART_API_KEY = os.environ.get('FANART_API_KEY', '')
+FANART_API_KEY = _integration_key('FANART_API_KEY')
 
 # Security logging — log auth events and security-relevant actions
 # Avoids logging sensitive personal data; focuses on events for anomaly detection

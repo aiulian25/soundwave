@@ -112,17 +112,17 @@ LASTFM_API_SECRET=your_api_secret_here
 FANART_API_KEY=your_api_key_here
 ```
 
-### 3. Run Migrations
+### 3. Migrations
 
-```bash
-python manage.py makemigrations audio
-python manage.py migrate
-```
+Nothing to run. The tables this feature needs come from migrations already in the
+repository, and the container applies them when it starts. Do not run `makemigrations`
+to install or upgrade. Only a contributor who changes a model creates a migration, and
+commits it with the change. For installation, follow the [main README](../../README.md).
 
 ### 4. Configure Celery Tasks
 
 The following periodic tasks are configured in `config/celery.py`:
-- **Auto-fetch artwork**: Every 2 hours (50 tracks per batch)
+- **Auto-fetch metadata** (`audio.auto_fetch_artwork_batch`): Every 2 hours, 50 tracks per batch. Picks tracks with no Last.fm metadata yet; a match also fetches artwork. A track with no match is tried again after 7 days. Does nothing without `LASTFM_API_KEY` and `LASTFM_API_SECRET`
 - **Auto-fetch artist info**: Daily at 2 AM (20 channels per batch)
 
 ## Usage
@@ -371,14 +371,14 @@ mbid = client.search_by_artist_name('Artist Name')
 
 ## Django Admin
 
-The artwork models are registered in Django admin with useful actions:
+Django admin is disabled by default. When enabled with `DJANGO_ENABLE_ADMIN`, staff with view permission can inspect records. Changes use the actions below and require change permission on the corresponding model.
 
 ### Artwork Admin
 - Filter by type, source, primary flag
-- Search by audio/channel name and URL
+- Search by track title, channel name, playlist title and URL
 - Actions:
   - Download selected artwork
-  - Set as primary
+  - Set as primary for the same track, channel or playlist and artwork type. Highest priority wins, then newest.
 
 ### Music Metadata Admin
 - Filter by genre, year

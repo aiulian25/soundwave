@@ -3,8 +3,12 @@
 Run: python manage.py test audio.tests.test_local_playlist_append --settings=config.settings_test
 """
 import threading
+from io import StringIO
+
 from unittest import mock, skipUnless
 
+from django.core.exceptions import ValidationError
+from django.core.management import call_command
 from django.db import connection, connections
 from django.test import TestCase, TransactionTestCase
 from rest_framework.test import APIClient
@@ -34,6 +38,38 @@ class AppendToLocalPlaylistTests(TestCase):
         self.playlist = LocalAudioPlaylist.objects.create(owner=self.owner, title='Mix')
         self.client = APIClient()
         self.client.force_authenticate(self.owner)
+
+    def test_admin_adds_only_the_playlists_own_tracks(self):
+        admin = Account.objects.create_superuser('manager', 'manager@test.local', 'Synthetic_71!')
+        self.client.force_authenticate(admin)
+        foreign = track_of(admin, 'foreign')
+        self.assertEqual(add_to_playlist(self.client, self.playlist, foreign).status_code, 404)
+        self.assertEqual(add_to_playlist(self.client, self.playlist, track_of(self.owner, 'mine')).status_code, 201)
+        foreign.owner = self.owner  # stale in-memory state must not decide ownership
+        with self.assertRaises(ValidationError):
+            self.playlist.append_item(foreign)
+        with self.assertRaises(ValidationError):
+            LocalAudioPlaylistItem.objects.create(playlist=self.playlist, audio=foreign)
+
+    def test_historical_mismatch_is_reported_and_excluded(self):
+        other = Account.objects.create_user('other', 'other@test.local', 'Synthetic_71!')
+        foreign = track_of(other, 'foreign')
+        LocalAudioPlaylistItem.objects.bulk_create([LocalAudioPlaylistItem(playlist=self.playlist, audio=foreign)])
+        bad = self.playlist.items.get()
+        good, _ = self.playlist.append_item(track_of(self.owner, 'mine'))
+        url = f'/api/audio/local-playlists/{self.playlist.pk}/'
+        for response in (self.client.get(url), self.client.patch(url, {'title': 'Updated'}, format='json')):
+            self.assertEqual(response.json()['items_count'], 1)
+            self.assertEqual([i['id'] for i in response.json()['items']], [good.pk])
+        self.assertEqual([i['id'] for i in self.client.get(url + 'items/').json()['data']], [good.pk])
+        self.assertEqual(self.client.post(url + 'remove_item/', {'audio_id': foreign.pk}, format='json').status_code, 404)
+        self.assertEqual(self.client.post(url + 'reorder/', {'item_order': [good.pk]}, format='json').status_code, 200)
+        output = StringIO()
+        call_command('report_local_playlist_mismatches', stdout=output)
+        self.assertEqual(output.getvalue().splitlines()[1:], [
+            f'{bad.pk},{self.playlist.pk},{self.owner.pk},{foreign.pk},{other.pk}'
+        ])
+        self.assertEqual(self.playlist.items.count(), 2)
 
     def test_tracks_are_added_one_after_another(self):
         for title in ('first', 'second', 'third'):

@@ -1,247 +1,106 @@
-"""Admin configuration for artwork and metadata"""
+"""Optional operator views for artwork and provider-managed metadata."""
 from django.contrib import admin
-from audio.models_artwork import Artwork, MusicMetadata, ArtistInfo
+from django.db import transaction
+
+from audio.models_artwork import ArtistInfo, Artwork, MusicMetadata, lock_artwork_publication
+
+
+class ProviderAdmin(admin.ModelAdmin):
+    """Only the documented actions may change provider data and media paths."""
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_readonly_fields(self, request, obj=None):
+        return [field.name for field in self.model._meta.fields]
+
+    def enqueue(self, request, queryset, task):
+        count = 0
+        for pk in queryset.values_list('pk', flat=True).iterator():
+            task.delay(pk)
+            count += 1
+        self.message_user(request, f'Queued {count} jobs')
 
 
 @admin.register(Artwork)
-class ArtworkAdmin(admin.ModelAdmin):
-    """Admin for Artwork model"""
-    
-    list_display = [
-        'id',
-        'audio',
-        'channel',
-        'artwork_type',
-        'source',
-        'priority',
-        'is_primary',
-        'has_local_file',
-        'created_at',
-    ]
-    list_filter = [
-        'artwork_type',
-        'source',
-        'is_primary',
-        'created_at',
-    ]
-    search_fields = [
-        'audio__audio_title',
-        'channel__channel_name',
-        'url',
-    ]
-    readonly_fields = ['created_at']
-    ordering = ['-priority', '-created_at']
-    
-    fieldsets = (
-        ('Related Objects', {
-            'fields': ('audio', 'channel')
-        }),
-        ('Artwork Details', {
-            'fields': ('artwork_type', 'source', 'url', 'local_path')
-        }),
-        ('Image Properties', {
-            'fields': ('width', 'height', 'priority', 'is_primary')
-        }),
-        ('Metadata', {
-            'fields': ('created_at',)
-        }),
-    )
-    
+class ArtworkAdmin(ProviderAdmin):
+    list_display = ('id', 'audio', 'channel', 'playlist', 'artwork_type', 'source', 'priority',
+                    'is_primary', 'has_local_file', 'fetched_date')
+    list_select_related = ('audio', 'channel', 'playlist')
+    list_filter = ('artwork_type', 'source', 'is_primary', 'fetched_date')
+    search_fields = ('audio__title', 'channel__channel_name', 'playlist__title', 'url')
+    actions = ('download_artwork', 'set_as_primary')
+
+    @admin.display(boolean=True, description='Local File')
     def has_local_file(self, obj):
-        """Check if artwork has local file"""
         return bool(obj.local_path)
-    has_local_file.boolean = True
-    has_local_file.short_description = 'Local File'
-    
-    actions = ['download_artwork', 'set_as_primary']
-    
+
+    @admin.action(permissions=['change'], description='Download selected artwork')
     def download_artwork(self, request, queryset):
-        """Download artwork from URLs"""
         from audio.tasks_artwork import download_artwork
-        count = 0
-        for artwork in queryset:
-            if artwork.url:
-                download_artwork.delay(artwork.id)
-                count += 1
-        self.message_user(request, f'Queued {count} artwork downloads')
-    download_artwork.short_description = 'Download selected artwork'
-    
+        self.enqueue(request, queryset.exclude(url=''), download_artwork)
+
+    @admin.action(permissions=['change'], description='Set as primary')
+    @transaction.atomic
     def set_as_primary(self, request, queryset):
-        """Set selected artwork as primary"""
-        count = 0
-        for artwork in queryset:
-            # Unset other primary
-            if artwork.audio:
-                Artwork.objects.filter(
-                    audio=artwork.audio,
-                    artwork_type=artwork.artwork_type
-                ).update(is_primary=False)
-            elif artwork.channel:
-                Artwork.objects.filter(
-                    channel=artwork.channel,
-                    artwork_type=artwork.artwork_type
-                ).update(is_primary=False)
-            
-            artwork.is_primary = True
-            artwork.save()
-            count += 1
-        self.message_user(request, f'Set {count} artwork as primary')
-    set_as_primary.short_description = 'Set as primary'
+        lock_artwork_publication()
+        selected = set()
+        for artwork in queryset.order_by('-priority', '-fetched_date', '-pk'):
+            subjects = [(field, getattr(artwork, field)) for field in ('audio_id', 'channel_id', 'playlist_id')
+                        if getattr(artwork, field) is not None]
+            if len(subjects) != 1:
+                continue
+            field, pk = subjects[0]
+            key = (field, pk, artwork.artwork_type)
+            if key in selected:
+                continue
+            selected.add(key)
+            group = Artwork.objects.filter(**{field: pk}, artwork_type=artwork.artwork_type)
+            group.filter(is_primary=True).update(is_primary=False)
+            group.filter(pk=artwork.pk).update(is_primary=True)
+        self.message_user(request, f'Set {len(selected)} primary images')
 
 
 @admin.register(MusicMetadata)
-class MusicMetadataAdmin(admin.ModelAdmin):
-    """Admin for MusicMetadata model"""
-    
-    list_display = [
-        'id',
-        'audio',
-        'album_name',
-        'album_artist',
-        'genre',
-        'release_year',
-        'play_count',
-        'listeners',
-        'updated_at',
-    ]
-    list_filter = [
-        'genre',
-        'release_year',
-        'updated_at',
-    ]
-    search_fields = [
-        'audio__audio_title',
-        'album_name',
-        'album_artist',
-        'genre',
-    ]
-    readonly_fields = ['created_at', 'updated_at']
-    ordering = ['-updated_at']
-    
-    fieldsets = (
-        ('Audio', {
-            'fields': ('audio',)
-        }),
-        ('Album Information', {
-            'fields': (
-                'album_name',
-                'album_artist',
-                'release_year',
-                'track_number',
-                'disc_number',
-            )
-        }),
-        ('Genre & Tags', {
-            'fields': ('genre', 'tags')
-        }),
-        ('Last.fm Data', {
-            'fields': (
-                'lastfm_url',
-                'lastfm_mbid',
-                'play_count',
-                'listeners',
-            )
-        }),
-        ('Fanart.tv IDs', {
-            'fields': ('fanart_artist_id', 'fanart_album_id')
-        }),
-        ('Metadata', {
-            'fields': ('created_at', 'updated_at')
-        }),
-    )
-    
-    actions = ['fetch_from_lastfm', 'update_id3_tags']
-    
+class MusicMetadataAdmin(ProviderAdmin):
+    list_display = ('audio', 'album_name', 'album_artist', 'genre', 'release_year',
+                    'play_count', 'listeners', 'last_updated')
+    list_filter = ('genre', 'release_year', 'last_updated')
+    search_fields = ('audio__title', 'album_name', 'album_artist', 'genre')
+    ordering = ('-last_updated',)
+    actions = ('fetch_from_lastfm', 'update_id3_tags')
+
+    @admin.action(permissions=['change'], description='Fetch from Last.fm')
     def fetch_from_lastfm(self, request, queryset):
-        """Fetch metadata from Last.fm"""
         from audio.tasks_artwork import fetch_metadata_for_audio
-        count = 0
-        for metadata in queryset:
-            fetch_metadata_for_audio.delay(metadata.audio.id)
-            count += 1
-        self.message_user(request, f'Queued {count} metadata fetches')
-    fetch_from_lastfm.short_description = 'Fetch from Last.fm'
-    
+        self.enqueue(request, queryset, fetch_metadata_for_audio)
+
+    @admin.action(permissions=['change'], description='Update ID3 tags')
     def update_id3_tags(self, request, queryset):
-        """Update ID3 tags in audio files"""
         from audio.tasks_artwork import update_id3_tags_from_metadata
-        count = 0
-        for metadata in queryset:
-            update_id3_tags_from_metadata.delay(metadata.audio.id)
-            count += 1
-        self.message_user(request, f'Queued {count} ID3 tag updates')
-    update_id3_tags.short_description = 'Update ID3 tags'
+        self.enqueue(request, queryset, update_id3_tags_from_metadata)
 
 
 @admin.register(ArtistInfo)
-class ArtistInfoAdmin(admin.ModelAdmin):
-    """Admin for ArtistInfo model"""
-    
-    list_display = [
-        'id',
-        'channel',
-        'lastfm_listeners',
-        'lastfm_playcount',
-        'has_bio',
-        'tags_count',
-        'updated_at',
-    ]
-    list_filter = [
-        'updated_at',
-    ]
-    search_fields = [
-        'channel__channel_name',
-        'bio',
-        'tags',
-    ]
-    readonly_fields = ['created_at', 'updated_at']
-    ordering = ['-updated_at']
-    
-    fieldsets = (
-        ('Channel', {
-            'fields': ('channel',)
-        }),
-        ('Biography', {
-            'fields': ('bio', 'bio_summary')
-        }),
-        ('Last.fm Data', {
-            'fields': (
-                'lastfm_url',
-                'lastfm_mbid',
-                'lastfm_listeners',
-                'lastfm_playcount',
-            )
-        }),
-        ('Tags & Similar', {
-            'fields': ('tags', 'similar_artists')
-        }),
-        ('Fanart.tv', {
-            'fields': ('fanart_id',)
-        }),
-        ('Metadata', {
-            'fields': ('created_at', 'updated_at')
-        }),
-    )
-    
+class ArtistInfoAdmin(ProviderAdmin):
+    list_display = ('channel', 'lastfm_listeners', 'lastfm_playcount', 'has_bio', 'tags_count', 'last_updated')
+    list_filter = ('last_updated',)
+    search_fields = ('channel__channel_name', 'bio', 'tags')
+    ordering = ('-last_updated',)
+    actions = ('fetch_from_lastfm',)
+
+    @admin.display(boolean=True, description='Has Bio')
     def has_bio(self, obj):
-        """Check if artist has bio"""
         return bool(obj.bio)
-    has_bio.boolean = True
-    has_bio.short_description = 'Has Bio'
-    
+
+    @admin.display(description='Tags')
     def tags_count(self, obj):
-        """Get number of tags"""
-        return len(obj.tags) if obj.tags else 0
-    tags_count.short_description = 'Tags'
-    
-    actions = ['fetch_from_lastfm']
-    
+        return len(obj.tags or [])
+
+    @admin.action(permissions=['change'], description='Fetch from Last.fm')
     def fetch_from_lastfm(self, request, queryset):
-        """Fetch artist info from Last.fm"""
         from audio.tasks_artwork import fetch_artist_info
-        count = 0
-        for artist_info in queryset:
-            fetch_artist_info.delay(artist_info.channel.id)
-            count += 1
-        self.message_user(request, f'Queued {count} artist info fetches')
-    fetch_from_lastfm.short_description = 'Fetch from Last.fm'
+        self.enqueue(request, queryset, fetch_artist_info)

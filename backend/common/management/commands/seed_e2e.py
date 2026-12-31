@@ -33,6 +33,12 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         user = self._seed_account(E2E_USERNAME, 'e2e@example.local')
         self._seed_account(E2E_SECOND_USERNAME, 'e2e-two@example.local')
+        # First login is one-shot. CI seeds once for the original run and its single retry.
+        for attempt in range(2):
+            self._seed_account(
+                f'e2e_password_change_{attempt}', f'password-change-{attempt}@example.local',
+                password_change_required=True,
+            )
 
         # --- tiny silent WAV the browser can actually play ---
         media_root = Path(settings.MEDIA_ROOT)
@@ -61,13 +67,11 @@ class Command(BaseCommand):
         ))
 
     @staticmethod
-    def _seed_account(username: str, email: str) -> Account:
-        # Forced-password-change off so login goes straight through.
+    def _seed_account(username: str, email: str, *, password_change_required: bool = False) -> Account:
         user, _ = Account.objects.get_or_create(username=username, defaults={'email': email})
         user.set_password(E2E_PASSWORD)
         user.is_active = True
-        if hasattr(user, 'password_change_required'):
-            user.password_change_required = False
+        user.password_change_required = password_change_required
         user.save()
         return user
 

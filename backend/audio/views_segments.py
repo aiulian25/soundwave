@@ -1,9 +1,8 @@
 """Views for splitting a long mix into segments and listing them (F3).
 
-Source precedence for the split: F2's captured `Audio.chapters` when present, otherwise
-the tracklist parsed from `Audio.description`. Parsed parts are persisted as AudioSegment
-rows AND (when the audio had no chapters) written into `Audio.chapters` so the player's
-existing chapter/part UI immediately renders them as navigable parts.
+Source precedence for the split: F2's captured `Audio.chapters` when they give at least two
+usable parts, otherwise the tracklist parsed from `Audio.description`. Parts are persisted as
+AudioSegment rows. The player reads the same accepted parts from Audio.chapters.
 """
 
 import logging
@@ -11,7 +10,8 @@ import math
 
 from django.db import transaction
 from django.shortcuts import get_object_or_404
-from rest_framework import status
+from drf_spectacular.utils import extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.response import Response
 
 from audio.models import Audio
@@ -22,6 +22,19 @@ from audio.tracklist_parser import parse_tracklist
 from common.views import ApiBaseView
 
 logger = logging.getLogger(__name__)
+
+# What the two views answer, for the generated API description. Checked against the real
+# answers in common/tests/test_api_schema.py.
+SPLIT_RESULT = inline_serializer('SplitResult', {
+    'count': serializers.IntegerField(),
+    'segments': AudioSegmentSerializer(many=True),
+    'audio': AudioSerializer(),
+})
+SPLIT_REFUSAL = inline_serializer('SplitRefusal', {
+    'error': serializers.CharField(),
+    'code': serializers.CharField(),
+})
+SEGMENT_LIST = inline_serializer('SegmentList', {'segments': AudioSegmentSerializer(many=True)})
 
 
 def _offset(value):
@@ -61,22 +74,22 @@ def _segments_from_chapters(chapters, duration):
         end = min(bounds if declared_end is None else [declared_end, *bounds], default=start)
         if end <= start:
             continue
-        parts.append({'title': chapter.get('title', '') or '', 'start': start, 'end': end})
+        parts.append({**chapter, 'title': chapter.get('title', '') or '', 'start': start, 'end': end})
     return parts
 
 
 class AudioSplitView(ApiBaseView):
     """POST: split a mix into segments from its chapters/description tracklist."""
 
+    @extend_schema(request=None, responses={201: SPLIT_RESULT, 400: SPLIT_REFUSAL})
+    @transaction.atomic
     def post(self, request, youtube_id):
-        audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
+        audio = get_object_or_404(Audio.objects.select_for_update(), youtube_id=youtube_id, owner=request.user)
 
         # Prefer F2 chapters; fall back to parsing the stored description.
         parts = _segments_from_chapters(audio.chapters, audio.duration)
-        from_description = False
         if len(parts) < 2:
             parts = parse_tracklist(audio.description, audio.duration)
-            from_description = True
 
         if len(parts) < 2:
             return Response(
@@ -84,28 +97,22 @@ class AudioSplitView(ApiBaseView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Idempotent: replace any prior split for this audio. All or nothing, so a failed
-        # insert keeps the previous split instead of leaving the mix with none.
-        with transaction.atomic():
-            AudioSegment.objects.filter(audio=audio).delete()
-            AudioSegment.objects.bulk_create([
-                AudioSegment(
-                    audio=audio,
-                    title=p['title'],
-                    start_seconds=p['start'],
-                    end_seconds=p['end'],
-                    order=i,
-                )
-                for i, p in enumerate(parts)
-            ])
+        # The parent lock serializes even the first split, when there are no child rows to lock.
+        if audio.chapters != parts:
+            audio.chapters = parts
+            audio.save(update_fields=['chapters'])
 
-            # If the parts came from the description (no chapters yet), surface them via the
-            # existing chapter/part player UI so the split is immediately navigable.
-            if from_description and not audio.chapters:
-                audio.chapters = [
-                    {'title': p['title'], 'start': p['start'], 'end': p['end']} for p in parts
-                ]
-                audio.save(update_fields=['chapters'])
+        AudioSegment.objects.filter(audio=audio).delete()
+        AudioSegment.objects.bulk_create([
+            AudioSegment(
+                audio=audio,
+                title=p['title'],
+                start_seconds=p['start'],
+                end_seconds=p['end'],
+                order=i,
+            )
+            for i, p in enumerate(parts)
+        ])
 
         segments = AudioSegment.objects.filter(audio=audio)
         return Response(
@@ -121,6 +128,7 @@ class AudioSplitView(ApiBaseView):
 class AudioSegmentsView(ApiBaseView):
     """GET: list the segments previously created for a mix."""
 
+    @extend_schema(responses={200: SEGMENT_LIST})
     def get(self, request, youtube_id):
         audio = get_object_or_404(Audio, youtube_id=youtube_id, owner=request.user)
         segments = AudioSegment.objects.filter(audio=audio)

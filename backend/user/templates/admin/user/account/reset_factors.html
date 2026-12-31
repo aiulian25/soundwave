@@ -1,0 +1,18 @@
+{% extends "admin/base_site.html" %}
+
+{% block content %}
+<p>This will disable authenticator app sign-in, invalidate all backup codes and remove
+all passkeys for the accounts below, even if two-factor authentication is off.</p>
+<form method="post">
+  {% csrf_token %}
+  <input type="hidden" name="action" value="reset_2fa">
+  <input type="hidden" name="confirm_reset" value="yes">
+  <ul>
+    {% for account in accounts %}
+      <li>{{ account.username }}<input type="hidden" name="_selected_action" value="{{ account.pk }}"></li>
+    {% endfor %}
+  </ul>
+  <input type="submit" value="Reset 2FA and remove passkeys">
+  <a href="{{ request.get_full_path }}">Cancel</a>
+</form>
+{% endblock %}

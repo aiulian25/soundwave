@@ -4,7 +4,8 @@ import os
 import logging
 from django.db import models
 from django.contrib.auth import get_user_model
-from audio.storage_service import absolute_media_path, remove_after_commit
+from audio.storage_service import remove_after_commit
+from common.media_files import available_media_path
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -58,6 +59,7 @@ class Audio(models.Model):
     bpm = models.FloatField(null=True, blank=True, help_text="Estimated tempo (beats/min)")
     music_key = models.CharField(max_length=8, blank=True, help_text="Estimated musical key, e.g. 'A'")
     energy = models.FloatField(null=True, blank=True, help_text="Normalized RMS energy 0..1")
+    feature_backfill_attempts = models.PositiveSmallIntegerField(default=0, editable=False)
     feature_vector = models.JSONField(default=list, blank=True, help_text="Normalized 6-dim sonic feature vector")
 
     # Enhanced metadata (from external sources)
@@ -108,9 +110,9 @@ class Audio(models.Model):
         return f"{self.owner.username} - {self.title}"
     
     @property
-    def downloaded(self):
+    def downloaded(self) -> bool:
         """Check if audio file is present on disk"""
-        return bool(self.file_path) and absolute_media_path(self.file_path).is_file()
+        return available_media_path(self.file_path) is not None
     
     @property
     def has_lyrics(self):

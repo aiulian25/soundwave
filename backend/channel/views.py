@@ -1,20 +1,24 @@
 """Channel API views"""
 
 from django.db import transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.response import Response
 from audio.artwork_archive import CHANNEL
 from audio.views import audio_list_page, compact_audio, kept_artwork_response
-from channel.models import Channel
+from channel.models import Channel, REENABLED_SUBSCRIPTION_STATE
 from channel.serializers import ChannelSerializer, ChannelSyncDepthSerializer
 from download.claims import cancel_unfinished_downloads
 from common.pagination import paginated_response
 from common.search import matching, search_term
+from common.subscription_requests import open_request
 from common.views import ApiBaseView, AuthenticatedOwnerAccess
 
 
 CHANNEL_SEARCH_FIELDS = ('channel_name',)
+# A subscription the sync switched off still holds a slot and needs its owner, so it stays listed.
+LISTED_SUBSCRIPTIONS = Q(subscribed=True) | Q(auto_disabled=True)
 
 
 class ChannelListView(ApiBaseView):
@@ -23,7 +27,7 @@ class ChannelListView(ApiBaseView):
 
     def get(self, request):
         """Get channel list"""
-        channels = self.filter_owned(Channel.objects.filter(subscribed=True)).order_by('channel_name', 'pk')
+        channels = self.filter_owned(Channel.objects.filter(LISTED_SUBSCRIPTIONS)).order_by('channel_name', 'pk')
         channels = matching(channels, search_term(request), CHANNEL_SEARCH_FIELDS)
         return paginated_response(request, channels, ChannelSerializer)
 
@@ -53,12 +57,14 @@ class ChannelListView(ApiBaseView):
         
         # Trigger async Celery task (TubeArchivist pattern)
         from task.tasks import subscribe_to_channel
-        task = subscribe_to_channel.delay(request.user.id, reference)
+        request_id = open_request(request.user.id)
+        task = subscribe_to_channel.delay(request.user.id, reference, request_id)
         
         return Response(
             {
                 'message': 'Channel subscription task started',
-                'task_id': str(task.id)
+                'task_id': str(task.id),
+                'request_id': request_id,
             },
             status=status.HTTP_202_ACCEPTED
         )
@@ -145,5 +151,34 @@ class ChannelSyncView(ApiBaseView):
         task = download_channel_task.delay(channel.id)
         return Response(
             {'message': 'Channel sync started', 'task_id': str(task.id)},
+            status=status.HTTP_202_ACCEPTED
+        )
+
+
+class ChannelResumeView(ApiBaseView):
+    """Put an auto-disabled subscription back to work when its owner asks, and sync it once."""
+    permission_classes = [AuthenticatedOwnerAccess]
+
+    def post(self, request, channel_id):
+        with transaction.atomic():
+            channel = get_object_or_404(
+                Channel.objects.select_for_update(), channel_id=channel_id, owner=request.user,
+            )
+            if not channel.auto_disabled:
+                return Response(
+                    {'message': 'Channel is not auto-disabled'},
+                    status=status.HTTP_409_CONFLICT
+                )
+            Channel.objects.filter(pk=channel.pk).update(**REENABLED_SUBSCRIPTION_STATE)
+
+        from task.tasks import download_channel_task, notify_initial_sync
+        task = notify_initial_sync(download_channel_task, channel)
+        if task is None:
+            return Response({
+                'message': 'Channel subscription resumed. Initial sync deferred until periodic sync.',
+                'sync_deferred': True, 'task_id': None,
+            }, status=status.HTTP_202_ACCEPTED)
+        return Response(
+            {'message': 'Channel subscription resumed', 'task_id': str(task.id)},
             status=status.HTTP_202_ACCEPTED
         )

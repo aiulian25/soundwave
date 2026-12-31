@@ -29,6 +29,7 @@ from pathlib import Path
 from redis.exceptions import RedisError
 from rest_framework.exceptions import AuthenticationFailed
 from common.expiring_token import ExpiringTokenAuthentication
+from common.media_files import available_media_path, media_content_type
 from common.rate_limiter import get_client_ip
 
 logger = logging.getLogger(__name__)
@@ -398,42 +399,12 @@ def serve_media_with_range(request, path, document_root):
         logger.warning("Blocked cross-tenant media access: user=%s path=%s", getattr(user, 'pk', None), path)
         raise Http404("Media file not found")
 
-    # Build full file path
-    full_path = Path(document_root) / path
-    
-    # Security: Verify the resolved path is still within document_root
-    # This prevents symlink attacks and ensures files are in allowed directory
-    try:
-        full_path = full_path.resolve()
-        document_root = Path(document_root).resolve()
-        full_path.relative_to(document_root)
-    except (ValueError, OSError) as e:
-        logger.warning(f"Access denied for path: {path} - {e}")
-        raise Http404("Access denied")
-    
-    # Check if file exists and is a file (not directory)
-    if not full_path.exists() or not full_path.is_file():
-        logger.debug(f"Media file not found: {path}")
-        raise Http404(f"Media file not found: {path}")
-    
+    full_path = available_media_path(path, document_root)
+    if full_path is None:
+        raise Http404("Media file not found")
     file_stat = full_path.stat()
     file_size = file_stat.st_size
-
-    # Determine content type
-    content_type = 'application/octet-stream'
-    ext = full_path.suffix.lower()
-    content_types = {
-        '.mp3': 'audio/mpeg',
-        '.mp4': 'video/mp4',
-        '.m4a': 'audio/mp4',
-        '.webm': 'video/webm',
-        '.ogg': 'audio/ogg',
-        '.wav': 'audio/wav',
-        '.flac': 'audio/flac',
-        '.aac': 'audio/aac',
-        '.opus': 'audio/opus',
-    }
-    content_type = content_types.get(ext, content_type)
+    content_type = media_content_type(full_path)
 
     # Limit concurrent media streaming requests per user/IP to reduce abuse.
     stream_slot, stream_limit_error = _acquire_media_stream_slot(request, user)

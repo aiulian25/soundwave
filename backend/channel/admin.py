@@ -2,7 +2,7 @@
 
 from django.contrib import admin
 from django.utils import timezone
-from channel.models import Channel
+from channel.models import Channel, REENABLED_SUBSCRIPTION_STATE
 
 
 @admin.register(Channel)
@@ -33,14 +33,5 @@ class ChannelAdmin(admin.ModelAdmin):
 
     @admin.action(description='Re-enable selected auto-disabled subscriptions')
     def reenable_selected_subscriptions(self, request, queryset):
-        updated = queryset.update(
-            subscribed=True,
-            auto_download=True,
-            active=True,
-            auto_disabled=False,
-            auto_disabled_reason='',
-            consecutive_sync_failures=0,
-            sync_status='pending',
-            error_message='',
-        )
+        updated = queryset.update(**REENABLED_SUBSCRIPTION_STATE)
         self.message_user(request, f'{updated} channel subscription(s) re-enabled.')

@@ -1,7 +1,5 @@
 """Views for local audio files"""
 
-from functools import partial
-
 from rest_framework import serializers, viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -11,6 +9,7 @@ from rest_framework.exceptions import PermissionDenied
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.http import Http404
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.db.models import Count, F, Prefetch, Q, Sum, Value
 from django.db.models.functions import Coalesce, Greatest
@@ -25,6 +24,8 @@ from audio.models_local import (
 from audio.serializers_local import (
     BYTES_PER_MB,
     items_in_order,
+    owned_upload_ids,
+    owned_items,
     LocalAudioSerializer,
     LocalAudioUploadSerializer,
     LocalAudioPlaylistSerializer,
@@ -77,6 +78,19 @@ def _adjust_usage_counter(owner_pk, changed_bytes):
     get_user_model().objects.filter(pk=owner_pk).update(
         storage_used_gb=Greatest(F('storage_used_gb') + changed_bytes / BYTES_PER_GB, Value(0.0))
     )
+
+
+@transaction.atomic
+def _delete_within_quota(instance, *size_fields):
+    # Match the cover replacement lock order before reading paths or sizes.
+    owner_pk = instance.owner_id
+    get_object_or_404(get_user_model().objects.select_for_update(), pk=owner_pk)
+    current = get_object_or_404(
+        type(instance).objects.select_for_update(), pk=instance.pk, owner_id=owner_pk,
+    )
+    released_bytes = sum(getattr(current, field) for field in size_fields)
+    current.delete()
+    _adjust_usage_counter(owner_pk, -released_bytes)
 
 
 def _save_within_quota(serializer, owner_pk, cover_fields, audio_bytes=0, **fields):
@@ -188,12 +202,7 @@ class LocalAudioViewSet(viewsets.ModelViewSet):
 
     def perform_destroy(self, instance):
         """Release the owner's quota when a local file is removed."""
-        owner_pk = instance.owner_id
-        released_bytes = instance.file_size + instance.cover_art_size
-
-        with transaction.atomic():
-            instance.delete()
-            _adjust_usage_counter(owner_pk, -released_bytes)
+        _delete_within_quota(instance, 'file_size', 'cover_art_size')
     
     @action(detail=True, methods=['post'])
     def play(self, request, pk=None):
@@ -271,8 +280,8 @@ class LocalAudioPlaylistViewSet(viewsets.ModelViewSet):
         """Filter by user"""
         queryset = LocalAudioPlaylist.objects.order_by('-created_date')
 
-        # Regular users see only their playlists
-        if not (self.request.user.is_admin or self.request.user.is_superuser):
+        admin = self.request.user.is_admin or self.request.user.is_superuser
+        if not admin:
             queryset = queryset.filter(owner=self.request.user)
 
         if self.action not in ACTIONS_RETURNING_PLAYLISTS:
@@ -280,8 +289,16 @@ class LocalAudioPlaylistViewSet(viewsets.ModelViewSet):
 
         # Each playlist comes with its first page of items and a count of them all; a long
         # playlist's other items are never loaded here.
-        first_items = LocalAudioPlaylistItem.objects.select_related('audio').order_by('position', 'id')[:PAGE_SIZE]
-        return queryset.annotate(items_total=Count('items')).prefetch_related(
+        if admin:
+            visible = Q(audio__owner_id=F('playlist__owner_id'))
+            counted = Q(items__audio__owner_id=F('owner_id'))
+        else:
+            visible = owned_items(self.request.user.pk)
+            counted = Q(items__audio_id__in=owned_upload_ids(self.request.user.pk))
+        first_items = LocalAudioPlaylistItem.objects.filter(visible).prefetch_related('audio').order_by(
+            'position', 'id',
+        )[:PAGE_SIZE]
+        return queryset.annotate(items_total=Count('items', filter=counted)).prefetch_related(
             Prefetch('items', queryset=first_items, to_attr='first_items')
         )
     
@@ -292,23 +309,28 @@ class LocalAudioPlaylistViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         """A replaced cover counts against the owner's quota like any other upload."""
-        _save_within_quota(serializer, serializer.instance.owner_id, PLAYLIST_COVER_FIELDS)
+        try:
+            _save_within_quota(serializer, serializer.instance.owner_id, PLAYLIST_COVER_FIELDS)
+        except LocalAudioPlaylist.DoesNotExist as exc:
+            raise Http404 from exc
 
     def perform_destroy(self, instance):
         """Release the cover's share of the owner's quota with the playlist."""
-        owner_pk = instance.owner_id
-        released_bytes = instance.cover_image_size
-
-        with transaction.atomic():
-            instance.delete()
-            _adjust_usage_counter(owner_pk, -released_bytes)
+        _delete_within_quota(instance, 'cover_image_size')
     
     @action(detail=True, methods=['get'])
     def items(self, request, pk=None):
         """The playlist's items, a page at a time"""
         playlist = self.get_object()
-        item_serializer = partial(LocalAudioPlaylistItemSerializer, context={'request': request})
-        return paginated_response(request, items_in_order(playlist), item_serializer)
+
+        def serialize_page(page, many):
+            # Select visible membership IDs before joining the wider audio rows.
+            items = LocalAudioPlaylistItem.objects.filter(pk__in=page.values('pk')).select_related(
+                'audio',
+            ).order_by('position', 'id')[:PAGE_SIZE]
+            return LocalAudioPlaylistItemSerializer(items, many=many, context={'request': request})
+
+        return paginated_response(request, items_in_order(playlist), serialize_page)
 
     @action(detail=True, methods=['post'])
     def add_item(self, request, pk=None):
@@ -323,7 +345,7 @@ class LocalAudioPlaylistViewSet(viewsets.ModelViewSet):
             )
         
         try:
-            audio = LocalAudio.objects.get(id=audio_id, owner=request.user)
+            audio = LocalAudio.objects.get(id=audio_id, owner_id=playlist.owner_id)
         except LocalAudio.DoesNotExist:
             return Response(
                 {'error': 'Audio not found'},
@@ -356,7 +378,7 @@ class LocalAudioPlaylistViewSet(viewsets.ModelViewSet):
         try:
             item = LocalAudioPlaylistItem.objects.get(
                 playlist=playlist,
-                audio_id=audio_id
+                audio_id=audio_id, audio__owner_id=playlist.owner_id,
             )
             item.delete()
             return Response({'message': 'Item removed from playlist'})

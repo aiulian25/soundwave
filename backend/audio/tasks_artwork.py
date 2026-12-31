@@ -1,16 +1,18 @@
 """Celery tasks for artwork and metadata management"""
 from celery import shared_task
 from celery.utils.log import get_task_logger
+from datetime import timedelta
+
+from django.conf import settings
 from django.core.cache import cache
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.db.models import Q
+from django.utils import timezone
 from functools import partial
 import os
-from pathlib import Path
 
 from audio.models import Audio
-from audio.models_artwork import Artwork, MusicMetadata, ArtistInfo, remove_image_nothing_keeps
+from audio.models_artwork import Artwork, MusicMetadata, ArtistInfo, lock_artwork_publication, remove_image_nothing_keeps
 from audio.artwork_images import (
     InvalidArtworkImage,
     MAX_ARTWORK_BYTES,
@@ -25,8 +27,8 @@ from audio.fanart_client import FanartClient
 from audio.id3_service import ID3TagService
 from audio.storage_service import (
     IngestionRefused,
-    ensure_private_file,
     lock_storage_owner,
+    publish_tagged_copy,
     refuse_if_added_bytes_exceed_quota,
 )
 from audio.artwork_archive import EXTENSION_BY_MIME_TYPE, THUMBNAIL_TYPE, archive_artwork, archive_track_artwork
@@ -42,6 +44,35 @@ ARTWORK_TASK_LIMIT_SECONDS = 40
 # own in case the task is lost before it can clear it.
 PENDING_DOWNLOAD_KEY = 'artwork_download_pending:{account_id}'
 PENDING_DOWNLOAD_EXPIRY_SECONDS = 10 * 60
+# A lookup that found nothing is tried again only after this long, so misses cannot fill every
+# batch and keep tracks that were never tried waiting.
+ENRICHMENT_RETRY_AFTER = timedelta(days=7)
+
+
+def lastfm_is_configured():
+    """Without both values the client has no network, and every lookup would look like a miss."""
+    return bool(settings.LASTFM_API_KEY and settings.LASTFM_API_SECRET)
+
+
+def _record_miss(record):
+    """Saving stamps `last_updated`, which is when the batch counts the wait before another try."""
+    record.save()
+
+
+def _due_for_enrichment(subjects, record_name, record_model, limit):
+    """Subjects never looked up, then those whose last miss is old enough, oldest miss first.
+
+    A record with a Last.fm address was filled in before the flag was kept; it is marked as
+    fetched here once, so it is neither reported as missing nor looked up again.
+    """
+    record_model.objects.filter(metadata_fetched=False).exclude(lastfm_url='').update(metadata_fetched=True)
+
+    never_tried = list(subjects.filter(**{f'{record_name}__isnull': True}).order_by('pk')[:limit])
+    old_misses = subjects.filter(**{
+        f'{record_name}__metadata_fetched': False,
+        f'{record_name}__last_updated__lt': timezone.now() - ENRICHMENT_RETRY_AFTER,
+    }).order_by(f'{record_name}__last_updated')
+    return never_tried + list(old_misses[:limit - len(never_tried)])
 
 
 @shared_task(bind=True, max_retries=3)
@@ -52,6 +83,8 @@ def fetch_metadata_for_audio(self, audio_id: int):
     Args:
         audio_id: Audio ID
     """
+    if not lastfm_is_configured():
+        return
     try:
         audio = Audio.objects.get(id=audio_id)
         client = LastFMClient()
@@ -62,13 +95,12 @@ def fetch_metadata_for_audio(self, audio_id: int):
         
         # Search Last.fm
         track_info = client.search_track(artist, title)
-        
+        metadata, created = MusicMetadata.objects.get_or_create(audio=audio)
+
         if not track_info:
             logger.warning(f"No track info found on Last.fm for: {artist} - {title}")
+            _record_miss(metadata)
             return
-        
-        # Create or update metadata
-        metadata, created = MusicMetadata.objects.get_or_create(audio=audio)
         
         # Update metadata fields
         if 'album' in track_info:
@@ -79,8 +111,13 @@ def fetch_metadata_for_audio(self, audio_id: int):
         
         metadata.lastfm_url = track_info.get('url', '')
         metadata.lastfm_mbid = track_info.get('mbid', '')
+        # Fanart.tv finds an artist by the artist's MusicBrainz ID. A match that lacks one
+        # leaves an ID already known in place.
+        if track_info.get('artist_mbid'):
+            metadata.fanart_artist_id = track_info['artist_mbid']
         metadata.play_count = track_info.get('playcount', 0)
         metadata.listeners = track_info.get('listeners', 0)
+        metadata.metadata_fetched = True
         
         metadata.save()
         
@@ -138,12 +175,13 @@ def fetch_artwork_for_audio(self, audio_id: int):
                         logger.info(f"Created Last.fm artwork for audio {audio_id}")
                     break
         
-        # Try Fanart.tv if we have MusicBrainz ID
+        # Try Fanart.tv if the artist's MusicBrainz ID is known. The track's own ID
+        # (lastfm_mbid) names a recording and must not stand in for it.
         try:
             metadata = MusicMetadata.objects.get(audio=audio)
-            if metadata.lastfm_mbid:
+            if metadata.fanart_artist_id:
                 fanart_client = FanartClient()
-                artist_images = fanart_client.get_artist_images(metadata.lastfm_mbid)
+                artist_images = fanart_client.get_artist_images(metadata.fanart_artist_id)
                 
                 if artist_images:
                     # Save artist thumbnail
@@ -184,19 +222,20 @@ def fetch_artist_info(self, channel_id: int):
     Args:
         channel_id: Channel ID
     """
+    if not lastfm_is_configured():
+        return
     try:
         channel = Channel.objects.get(id=channel_id)
         client = LastFMClient()
         
         artist_name = channel.channel_name
         artist_info = client.get_artist_info(artist_name)
-        
+        info, created = ArtistInfo.objects.get_or_create(channel=channel)
+
         if not artist_info:
             logger.warning(f"No artist info found on Last.fm for: {artist_name}")
+            _record_miss(info)
             return
-        
-        # Create or update artist info
-        info, created = ArtistInfo.objects.get_or_create(channel=channel)
         
         info.bio = artist_info.get('bio', '')
         info.bio_summary = artist_info.get('bio_summary', '')
@@ -206,6 +245,7 @@ def fetch_artist_info(self, channel_id: int):
         info.lastfm_playcount = artist_info.get('playcount', 0)
         info.tags = artist_info.get('tags', [])
         info.similar_artists = artist_info.get('similar_artists', [])
+        info.metadata_fetched = True
         
         info.save()
         
@@ -366,9 +406,12 @@ def _keep_downloaded_image(artwork, image_data, extension):
     One file per row, so deleting any row frees exactly the bytes it was counted for.
     """
     with transaction.atomic():
+        lock_artwork_publication()
         account = lock_storage_owner(artwork.owner_id)
         # Raises if the row was deleted during the fetch, before anything is written.
         kept = Artwork.objects.select_for_update().get(pk=artwork.pk)
+        if kept.owner_id != artwork.owner_id or kept.url != artwork.url:
+            raise IngestionRefused('Artwork changed during download.')
         if account is not None:
             refuse_if_added_bytes_exceed_quota(account, len(image_data) - (kept.file_size or 0))
         replaced_path = kept.local_path
@@ -445,49 +488,29 @@ def embed_artwork_in_audio(self, audio_id: int, artwork_id: int = None):
             logger.warning(f"No media file for audio {audio_id}")
             return
         
-        # Get artwork
-        if artwork_id:
-            # Re-checked here: queued ids and stored rows may predate or bypass the API checks.
+        if artwork_id is not None:
             artwork = Artwork.embeddable_in(audio).filter(id=artwork_id).first()
+            if not artwork or not artwork.local_path:
+                return
+            try:
+                image_data, mime_type = load_artwork_image(artwork)
+            except InvalidArtworkImage:
+                return
         else:
-            # Get best artwork (highest priority)
-            artwork = Artwork.objects.filter(
-                audio=audio,
-                local_path__isnull=False
-            ).order_by('-priority', '-id').first()
-        
-        if not artwork or not artwork.local_path:
-            logger.warning(f"No local artwork found for audio {audio_id}")
-            return
-        
-        # Read image data
-        try:
-            image_data, mime_type = load_artwork_image(artwork)
-        except InvalidArtworkImage as e:
-            logger.warning(f"Refused artwork {artwork.id} for audio {audio_id}: {e}")
-            return
-        
-        # Embed in audio file
-        from django.conf import settings
+            from audio.artwork_archive import TRACK, usable_artwork
+
+            selected = usable_artwork(TRACK, audio)
+            if not selected:
+                return
+            artwork, image_data, mime_type = selected
+
         service = ID3TagService()
-        if not ensure_private_file(audio):
-            logger.error(f"Could not make a private copy of audio {audio_id}")
-            return
-        audio_path = Path(settings.MEDIA_ROOT) / audio.file_path
-        
-        if audio_path.exists():
-            success = service.embed_cover_art(str(audio_path), image_data, mime_type)
-            if success:
-                # The image is now part of the track's file, which counts against the quota.
-                Audio.objects.filter(pk=audio.pk, file_path=audio.file_path).update(
-                    file_size=audio_path.stat().st_size
-                )
-                logger.info(f"Embedded artwork in audio {audio_id}")
-            else:
-                logger.error(f"Failed to embed artwork in audio {audio_id}")
+        if publish_tagged_copy(audio, lambda path: service.embed_cover_art(path, image_data, mime_type), artwork=artwork):
+            logger.info(f"Embedded artwork in audio {audio_id}")
         else:
-            logger.error(f"Audio file not found: {audio_path}")
-        
+            logger.warning(f"Did not publish embedded artwork for audio {audio_id}")
+    except IngestionRefused:
+        logger.info("No quota for embedded artwork on audio %s", audio_id)
     except Audio.DoesNotExist:
         logger.error(f"Audio {audio_id} not found")
     except Exception as e:
@@ -497,22 +520,22 @@ def embed_artwork_in_audio(self, audio_id: int, artwork_id: int = None):
 @shared_task(name='audio.auto_fetch_artwork_batch')
 def auto_fetch_artwork_batch(limit: int = 50):
     """
-    Auto-fetch artwork for audio without artwork
-    
+    Look up Last.fm metadata for tracks that have none yet; a match also fetches its artwork.
+
+    Selection goes by the metadata record alone. Every download keeps a thumbnail, so going
+    by artwork would leave almost every track out. The name is the scheduled task's name.
+
     Args:
         limit: Maximum number of audio to process
     """
-    # Find audio without artwork
-    audio_without_artwork = Audio.objects.filter(
-        ~Q(artworks__isnull=False)
-    )[:limit]
-    
-    count = 0
-    for audio in audio_without_artwork:
+    if not lastfm_is_configured():
+        return
+
+    due = _due_for_enrichment(Audio.objects.all(), 'music_metadata', MusicMetadata, limit)
+    for audio in due:
         fetch_metadata_for_audio.delay(audio.id)
-        count += 1
-    
-    logger.info(f"Queued artwork fetch for {count} audio tracks")
+
+    logger.info(f"Queued metadata fetch for {len(due)} audio tracks")
 
 
 @shared_task(name='audio.auto_fetch_artist_info_batch')
@@ -523,17 +546,14 @@ def auto_fetch_artist_info_batch(limit: int = 20):
     Args:
         limit: Maximum number of channels to process
     """
-    # Find channels without artist info
-    channels_without_info = Channel.objects.filter(
-        ~Q(artist_info__isnull=False)
-    )[:limit]
-    
-    count = 0
-    for channel in channels_without_info:
+    if not lastfm_is_configured():
+        return
+
+    due = _due_for_enrichment(Channel.objects.all(), 'artist_info', ArtistInfo, limit)
+    for channel in due:
         fetch_artist_info.delay(channel.id)
-        count += 1
-    
-    logger.info(f"Queued artist info fetch for {count} channels")
+
+    logger.info(f"Queued artist info fetch for {len(due)} channels")
 
 
 @shared_task
@@ -549,16 +569,6 @@ def update_id3_tags_from_metadata(audio_id: int):
         
         if not audio.file_path:
             logger.warning(f"No media file for audio {audio_id}")
-            return
-        
-        from django.conf import settings
-        if not ensure_private_file(audio):
-            logger.error(f"Could not make a private copy of audio {audio_id}")
-            return
-        audio_path = Path(settings.MEDIA_ROOT) / audio.file_path
-        
-        if not audio_path.exists():
-            logger.error(f"Audio file not found: {audio_path}")
             return
         
         # Prepare tags
@@ -586,8 +596,16 @@ def update_id3_tags_from_metadata(audio_id: int):
             pass
         
         # Write tags
-        service = ID3TagService()
-        success = service.write_tags(str(audio_path), tags)
+        def write(path):
+            if audio.metadata_updated:
+                from audio.tag_writer import write_metadata_to_file
+                return write_metadata_to_file(
+                    path, title=audio.title, artist=audio.artist, album=audio.album, year=audio.year,
+                    genre=audio.genre, track_number=audio.track_number,
+                )
+            return ID3TagService().write_tags(path, tags)
+
+        success = publish_tagged_copy(audio, write)
         
         if success:
             logger.info(f"Updated ID3 tags for audio {audio_id}")

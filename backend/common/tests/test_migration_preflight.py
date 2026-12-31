@@ -78,6 +78,41 @@ class MigrationPreflightTests(TestCase):
         cls.refused = helper['MigrationRefused']
         super().setUpClass()
 
+    @classmethod
+    def setUpTestData(cls):
+        # Wait for existing VACUUM/ANALYZE work once, outside the importer's
+        # savepoints. Hold its lock mode until TestCase rolls back the class.
+        # Ordinary writers can still enter and must be refused by the importer.
+        with connection.cursor() as cursor:
+            tables = connection.introspection.table_names(cursor)
+            names = ', '.join(connection.ops.quote_name(name) for name in sorted(tables))
+            cursor.execute('SHOW lock_timeout')
+            previous = cursor.fetchone()[0]
+            cursor.execute("SET LOCAL lock_timeout = '10s'")
+            cursor.execute(f'LOCK TABLE {names} IN SHARE UPDATE EXCLUSIVE MODE')
+            cursor.execute("SELECT set_config('lock_timeout', %s, true)", [previous])
+
+    def test_maintenance_is_excluded_but_importer_still_refuses_a_writer(self):
+        other = connection.copy()
+        try:
+            other.set_autocommit(False)
+            with other.cursor() as cursor:
+                for table in ('auth_permission', 'audio_audio'):
+                    with self.assertRaises(DatabaseError) as conflict:
+                        cursor.execute(f'LOCK TABLE {table} IN SHARE UPDATE EXCLUSIVE MODE NOWAIT')
+                    self.assertEqual(conflict.exception.__cause__.sqlstate, '55P03')
+                    other.rollback()
+                cursor.execute('LOCK TABLE audio_audio IN ROW EXCLUSIVE MODE NOWAIT')
+                with CaptureQueriesContext(connection) as queries, self.assertRaises(DatabaseError) as busy:
+                    self.migrate(self.source)
+                self.assertEqual(busy.exception.__cause__.sqlstate, '55P03')
+                self.assertTrue(any('IN SHARE ROW EXCLUSIVE MODE NOWAIT' in q['sql'] for q in queries))
+                self.assertFalse(Account.objects.exists())
+        finally:
+            other.close()
+        self.migrate(self.source)
+        self.assertTrue(Account.objects.filter(pk=41).exists())
+
     def setUp(self):
         self.source = self.folder / 'test.sqlite3'
         shutil.copyfile(self.folder / 'library.sqlite3', self.source)

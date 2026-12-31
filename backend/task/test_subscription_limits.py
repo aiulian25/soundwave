@@ -208,7 +208,8 @@ class BrokerMessageTests(SubscriptionLimitTestCase):
 
         self.broker.messages.clear()
         self.rows().update(status='failed')
-        self.assertEqual(client.post('/api/download/retry/', {}, format='json').json()['count'], 6)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(client.post('/api/download/retry/', {}, format='json').json()['count'], 6)
         self.assertEqual(self.rows(status='pending', auto_start=True).count(), 6)
         self.assertEqual(len(self.broker.messages), MESSAGE_LIMIT)
 

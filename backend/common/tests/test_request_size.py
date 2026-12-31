@@ -69,14 +69,16 @@ class RequestSizeTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
 
     def test_extra_settings_too_large_to_keep_are_refused_and_nothing_changes(self):
-        self.client.post(CONFIG_URL, {'extra_settings': {'equalizer': 'flat'}}, format='json')
-        too_many = {'equalizer': 'x' * EXTRA_SETTINGS_MAX_BYTES}
+        original = {'equalizer': {'activePresetId': 'flat'}}
+        saved = self.client.post(CONFIG_URL, {'extra_settings': original}, format='json')
+        self.assertEqual(saved.status_code, 200)
+        too_many = {'extension': 'x' * EXTRA_SETTINGS_MAX_BYTES}
 
         response = self.client.post(CONFIG_URL, {'extra_settings': too_many}, format='json')
 
         self.assertEqual(response.status_code, 400, response.content)
         self.assertIn('extra_settings', response.json())
-        self.assertEqual(self.stored_extra_settings(), {'equalizer': 'flat'})
+        self.assertEqual(self.stored_extra_settings(), original)
 
     def test_ordinary_extra_settings_are_saved(self):
         response = self.client.post(CONFIG_URL, {'extra_settings': {'keep_screen_on': True}}, format='json')
@@ -88,7 +90,7 @@ class RequestSizeTests(TestCase):
         backup = {
             'schema_version': 1, 'app': 'soundwave', 'exported_at': timezone.now().isoformat(),
             'audio': [], 'playlists': [], 'smart_playlists': [], 'channels': [],
-            'user_config': {'theme': 'light', 'extra_settings': {'equalizer': 'x' * EXTRA_SETTINGS_MAX_BYTES}},
+            'user_config': {'theme': 'light', 'extra_settings': {'extension': 'x' * EXTRA_SETTINGS_MAX_BYTES}},
         }
 
         response = self.client.post('/api/appsettings/restore/', json.dumps(backup), content_type=JSON)

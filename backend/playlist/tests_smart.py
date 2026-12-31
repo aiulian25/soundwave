@@ -4,9 +4,12 @@ Run: python manage.py test playlist --settings=config.settings_test
 """
 import random
 from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest import mock
 
-from django.test import TestCase
+from django.db import connection, connections
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -44,6 +47,85 @@ class SmartRuleTestCase(TestCase):
 
     def _detail_url(self, playlist, suffix=''):
         return f'{LIST_URL}{playlist.pk}/{suffix}'
+
+
+class PresetTests(SmartRuleTestCase):
+    name = '🔥 Most Played'
+
+    def assert_presets(self):
+        for _ in range(2):
+            response = self.client.get(LIST_URL)
+            self.assertEqual(response.status_code, 200)
+            rows = response.json()['data']
+            presets = [row for row in rows if row['is_system']]
+            self.assertEqual(len(rows), 7)
+            self.assertEqual(len({row['name'] for row in rows}), 7)
+            self.assertEqual(len(presets), 6)
+            self.assertEqual(len({row['preset_type'] for row in presets}), 6)
+            custom, = [row for row in rows if not row['is_system']]
+            self.assertEqual(custom['name'], self.name)
+            self.assertEqual(custom['rules'][0]['field'], 'year')
+
+    def test_custom_before_first_read(self):
+        response = self.client.post(LIST_URL, {'name': self.name, 'rules': [_rule()]}, format='json')
+        self.assertEqual(response.status_code, 201)
+        self.assert_presets()
+
+    def test_restore_before_first_read(self):
+        source = Account.objects.create_user('writer', 'writer@test.local')
+        writer = APIClient()
+        writer.force_authenticate(source)
+        self.assertEqual(writer.post(LIST_URL, {'name': self.name, 'rules': [_rule()]}, format='json').status_code, 201)
+        backup = writer.post('/api/appsettings/backup/')
+        self.assertEqual(backup.status_code, 200)
+        restored = self.client.post('/api/appsettings/restore/', backup.content, content_type='application/json')
+        self.assertEqual(restored.status_code, 200)
+        self.assert_presets()
+
+    def test_repairs_missing_and_partial_system_rules_without_resetting_preferences(self):
+        empty = self._playlist(is_system=True, preset_type='most_played', limit=13)
+        partial = self._playlist([_rule('last_played', 'not_in_last_days', '60')],
+                                 is_system=True, name='Rediscover', preset_type='not_played_recently')
+        create_system_smart_playlists(self.owner)
+        empty.refresh_from_db()
+        self.assertEqual(empty.limit, 13)
+        self.assertEqual(empty.rules.get().field, 'play_count')
+        self.assertEqual(list(partial.rules.values_list('field', flat=True)), ['last_played', 'play_count'])
+        self.assertEqual(SmartPlaylist.objects.count(), 6)
+
+    def test_rule_failure_does_not_publish_an_empty_preset(self):
+        with mock.patch.object(SmartPlaylistRule.objects, 'create', side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                create_system_smart_playlists(self.owner)
+        self.assertFalse(SmartPlaylist.objects.exists())
+
+
+class ConcurrentPresetTests(TransactionTestCase):
+    def test_simultaneous_first_reads(self):
+        if connection.vendor == 'sqlite' and connection.creation.is_in_memory_db(connection.settings_dict['NAME']):
+            self.skipTest('Shared in-memory SQLite uses table locks. Run with a file database or PostgreSQL.')
+        for round_id in range(3):
+            owner = Account.objects.create_user(f'first{round_id}', f'first{round_id}@test.local')
+            SmartPlaylist.objects.create(owner=owner, name='🔥 Most Played')
+            ready = Barrier(3, timeout=10)
+
+            def read():
+                try:
+                    client = APIClient()
+                    client.force_authenticate(owner)
+                    ready.wait()
+                    response = client.get(LIST_URL)
+                    self.assertEqual(response.status_code, 200)
+                    return sorted(row['id'] for row in response.json()['data'])
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                results = [pool.submit(read) for _ in range(3)]
+                expected = results[0].result()
+                self.assertEqual(len(expected), 7)
+                self.assertEqual([future.result() for future in results], [expected] * 3)
+            self.assertEqual(SmartPlaylist.objects.filter(owner=owner, is_system=True).count(), 6)
 
 
 class RuleValidationTests(SmartRuleTestCase):
@@ -445,6 +527,25 @@ class RatingRuleTests(SmartRuleTestCase):
             with self.subTest(stars=stars):
                 self._rate('MOVING', stars)
                 self.assertEqual(self._shown(), expected)
+
+    def test_favorite_and_delete_refresh_cards_including_unrestricted_lists(self):
+        favorites = self._playlist([_rule('is_favorite', 'is_true', '')], name='Starred')
+        all_tracks = self._playlist(name='Everything')
+        self.assertEqual(self._shown(favorites), set())
+        url = '/api/audio/STEADY/'
+        self.assertEqual(self.client.post(url, {'action': 'toggle_favorite'}).status_code, 200)
+        self.assertEqual(self._shown(favorites), {'STEADY'})
+        self.assertEqual(self._shown(all_tracks), {'STEADY', 'MOVING'})
+        self.assertEqual(self.client.delete(url).status_code, 204)
+        self.assertEqual(self._shown(favorites), set())
+        self.assertEqual(self._shown(all_tracks), {'MOVING'})
+
+    def test_capped_rating_change_promotes_next_match(self):
+        limited = self._playlist([_rule('rating', 'greater_equal', '4')], name='Best', limit=1, order_by='-rating')
+        self._rate('MOVING', 4)
+        self.assertEqual(self._shown(limited), {'STEADY'})
+        self._rate('STEADY', 2)
+        self.assertEqual(self._shown(limited), {'MOVING'})
 
     def test_unrated_tracks_count_as_zero_stars(self):
         unrated = self._playlist([_rule('rating', 'equals', '0')], name='Not rated yet')

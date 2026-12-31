@@ -32,6 +32,7 @@ from audio.export import (
 )
 from audio.models_lyrics import Lyrics
 from audio.tag_writer import write_metadata_to_file
+from audio.tests.test_artwork_archive import _image_bytes, COVER_LINK, THUMBNAIL_LINK
 from playlist.models import Playlist, PlaylistItem
 
 
@@ -103,11 +104,7 @@ class ExportSourceGuardTests(TestCase):
             export_track_to_file(audio, 'mp3', 'high', tempfile.mkdtemp())
 
 
-# A one-pixel PNG, enough for tag readers to see a picture.
-PNG_BYTES = bytes.fromhex(
-    '89504e470d0a1a0a0000000d4948445200000001000000010806000000'
-    '1f15c4890000000d49444154789c6360000002000001e221bc330000000049454e44ae426082'
-)
+PNG_BYTES = _image_bytes('blue', 'PNG')
 BITRATE_TOLERANCE = 0.1
 FIXTURE_SECONDS = '3'
 
@@ -153,6 +150,132 @@ class RealExportTests(TestCase):
     def _export(self, target_format='mp3', quality='low', **options):
         with mock.patch('audio.export._fetch_cover_art', return_value=PNG_BYTES):
             return export_track_to_file(self.audio, target_format, quality, self.output, **options)
+
+    def test_explicit_clears_remove_old_tags_and_omissions_preserve_them(self):
+        from mutagen.mp4 import MP4
+        for ext, reader, keys in (
+            ('mp3', ID3, ('TALB', 'TDRC', 'TRCK', 'TPE1', 'TCON')),
+            ('m4a', MP4, ('©alb', '©day', 'trkn', '©ART', '©gen')),
+            ('opus', OggOpus, ('album', 'date', 'tracknumber', 'artist', 'genre')),
+            ('flac', FLAC, ('album', 'date', 'tracknumber', 'artist', 'genre')),
+        ):
+            with self.subTest(ext=ext):
+                path = self.media / f'tags.{ext}'
+                _make_source(path)
+                self.assertTrue(write_metadata_to_file(str(path), album='Old', year=2001, track_number=3,
+                                                       artist='Keep', genre='Jazz'))
+                self.assertTrue(write_metadata_to_file(str(path), title='New title'))
+                self.assertTrue(all(key in reader(path) for key in keys))
+                self.assertTrue(write_metadata_to_file(str(path), album='', year=None, track_number=None, genre=''))
+                self.assertEqual([key for key in keys if key in reader(path)], [keys[3]])
+
+    def _apply(self, **changes):
+        client = APIClient()
+        client.force_authenticate(self.owner)
+        response = client.post('/api/audio/REAL_1/metadata/apply/', changes, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.audio.refresh_from_db()
+        return response.data
+
+    def test_unedited_copy_preserves_an_album_unknown_to_the_catalog(self):
+        self.assertTrue(write_metadata_to_file('source.mp3', album='Original album'))
+        self.assertEqual(ID3(self._export(quality='original').path)['TALB'].text, ['Original album'])
+
+    def test_failed_stage_preserves_original_and_exports_catalog_clears(self):
+        source = self.media / self.audio.file_path
+        self.assertTrue(write_metadata_to_file(str(source), artist='Old', album='Old', year=2005))
+        before = source.read_bytes()
+        with mock.patch('audio.storage_service.shutil.copyfile', side_effect=OSError('full')):
+            result = self._apply(artist='', album='', year=None)
+        self.assertEqual(result['tag_status'], 'failed')
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(self.audio.file_path, source.name)
+        tags = ID3(self._export(quality='original').path)
+        for field in ('TPE1', 'TALB', 'TDRC'):
+            self.assertNotIn(field, tags)
+
+    def test_stale_writer_cannot_publish_after_newer_catalog_edit(self):
+        def race(**kwargs):
+            Audio.objects.filter(pk=self.audio.pk).update(album='Later', metadata_updated=timezone.now())
+            return write_metadata_to_file(**kwargs)
+
+        with mock.patch('audio.tag_writer.write_metadata_to_file', side_effect=race):
+            result = self._apply(album='First')
+        self.assertEqual(result['tag_status'], 'failed')
+        self.assertEqual(self.audio.album, 'Later')
+        self.assertEqual(self.audio.file_path, 'source.mp3')
+
+    def test_failed_writer_does_not_publish_and_retry_records_real_size(self):
+        source = self.media / self.audio.file_path
+        before = source.read_bytes()
+
+        def fail(file_path, **kwargs):
+            Path(file_path).write_bytes(b'partial')
+            return False
+
+        with mock.patch('audio.tag_writer.write_metadata_to_file', side_effect=fail):
+            result = self._apply(album='Edited')
+        self.assertEqual(result['tag_status'], 'failed')
+        self.assertEqual(self.audio.album, 'Edited')
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(self._apply(album='Edited')['tag_status'], 'written')
+        current = self.media / self.audio.file_path
+        self.assertEqual(ID3(current)['TALB'].text, ['Edited'])
+        self.assertEqual(self.audio.file_size, current.stat().st_size)
+
+    def test_picture_only_track_and_second_kept_selection(self):
+        from audio.models_artwork import Artwork
+
+        client = APIClient()
+        client.force_authenticate(self.owner)
+        url = '/api/audio/REAL_1/export/'
+        (self.media / 'artwork').mkdir()
+        rows = []
+        for priority, link, colour in [(20, COVER_LINK, 'blue'), (10, THUMBNAIL_LINK, 'red')]:
+            path = f'artwork/{priority}.webp'
+            data = _image_bytes(colour, 'WEBP')
+            (self.media / path).write_bytes(data)
+            row = Artwork.objects.create(audio=self.audio, artwork_type='audio_cover', priority=priority,
+                                         source='manual', url=link, local_path=path)
+            rows.append((row, data))
+        options = json.loads(client.get(url).content)
+        self.assertTrue(options['has_artwork'])
+        sources = options['artwork_sources']
+        self.assertEqual([item['id'] for item in sources], [row.pk for row, _ in rows])
+        for item, (_, data) in zip(sources, rows):
+            self.assertTrue(item['url'].startswith('/api/audio/REAL_1/'))
+            self.assertEqual(client.get(item['url']).content, data)
+        self.audio.cover_art_url = COVER_LINK
+        self.audio.save()
+        with mock.patch('common.safe_http.fetch_public_url') as direct, mock.patch('audio.artwork_archive.fetch_public_url') as archive:
+            for body, index in [({}, 0), ({'artwork_id': rows[1][0].pk}, 1), ({'artwork_url': THUMBNAIL_LINK}, 1)]:
+                response = client.post(url, {**body, 'quality': 'original'}, format='json')
+                self.assertEqual(response.status_code, 200)
+                picture = ID3(BytesIO(b''.join(response.streaming_content))).getall('APIC')[0]
+                self.assertEqual((picture.mime, picture.data), ('image/webp', rows[index][1]))
+            direct.assert_not_called()
+            archive.assert_not_called()
+        other = Account.objects.create_user('other_art', 'other_art@test.local')
+        client.force_authenticate(other)
+        self.assertEqual(client.get(sources[0]['url']).status_code, 404)
+        client.force_authenticate(self.owner)
+        rows[1][0].delete()
+        self.assertEqual(client.post(url, {'artwork_id': sources[1]['id']}, format='json').status_code, 404)
+
+    def test_webp_is_labeled_in_flac_and_converted_for_m4a(self):
+        from mutagen.mp4 import MP4, MP4Cover
+        data = _image_bytes('red', 'WEBP')
+        for ext in ('flac', 'm4a'):
+            path = self.media / f'cover.{ext}'
+            _make_source(path)
+            self.assertTrue(write_metadata_to_file(str(path), cover_art_data=data))
+            if ext == 'flac':
+                picture = FLAC(path).pictures[0]
+                self.assertEqual((picture.mime, picture.data), ('image/webp', data))
+            else:
+                picture = MP4(path)['covr'][0]
+                self.assertEqual(picture.imageformat, MP4Cover.FORMAT_PNG)
+                self.assertTrue(picture.startswith(b'\x89PNG'))
 
     def test_requested_bitrate_is_what_the_file_has(self):
         for quality, kilobits in (('low', 128), ('medium', 192), ('high', 320)):
@@ -350,7 +473,10 @@ class PlaylistExportSummaryTests(TestCase):
         self.addCleanup(cache.clear)
         self.owner = Account.objects.create_user('zip_u', 'zip_u@test.local', 'Zippw_2026!')
         self.playlist = Playlist.objects.create(owner=self.owner, playlist_id='PLzip', title='Zip')
+        media = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(override_settings(MEDIA_ROOT=media))
         for position, name in enumerate(('good', 'warned', 'broken')):
+            (media / f'{name}.mp3').write_bytes(b'audio')
             audio = Audio.objects.create(
                 owner=self.owner, youtube_id=name, title=name, channel_id='UC', channel_name='Chan',
                 duration=3, file_path=f'{name}.mp3', file_size=1, published_date=timezone.now(),

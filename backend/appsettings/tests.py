@@ -24,6 +24,7 @@ from kombu.exceptions import OperationalError as BrokerError
 from redis import RedisError
 from rest_framework.test import APIClient
 
+from appsettings import backup, backup_format
 from user.models import Account, UserConfig
 from audio.models import Audio
 from audio.models_lyrics import Lyrics
@@ -97,6 +98,26 @@ class BackupRestoreTests(TestCase):
         self.assertEqual(len(data['audio']), 2)
         favorite = next(a for a in data['audio'] if a['youtube_id'] == 'YT_track01')
         self.assertTrue(favorite['is_favorite'])
+
+    def test_listening_totals_transfer_only_to_new_tracks_without_events(self):
+        self._seed_alice_library()
+        source = Audio.objects.get(owner=self.alice, youtube_id='YT_track01')
+        ListeningHistory.objects.create(user=self.alice, audio=source, title=source.title, duration_listened=7)
+        played = timezone.now().replace(microsecond=0)
+        Audio.objects.filter(owner=self.alice).update(play_count=9, last_played=played)
+        existing = _make_audio(self.bob, 'YT_track02', 'My track')
+        earlier = played.replace(year=2020)
+        Audio.objects.filter(pk=existing.pk).update(play_count=3, last_played=earlier)
+
+        payload = self._backup_as_alice()
+        response = self._client(self.bob).post('/api/appsettings/restore/', payload, format='json')
+        self.assertEqual(response.status_code, 200)
+        new = Audio.objects.get(owner=self.bob, youtube_id=source.youtube_id)
+        existing.refresh_from_db()
+        self.assertEqual((new.play_count, new.last_played), (9, played))
+        self.assertEqual((existing.play_count, existing.last_played), (3, earlier))
+        self.assertFalse(ListeningHistory.objects.filter(user=self.bob).exists())
+        self.assertEqual(ListeningHistory.objects.filter(user=self.alice).count(), 1)
 
     def test_round_trip_into_empty_account_recreates_and_enqueues(self):
         self._seed_alice_library()
@@ -335,16 +356,20 @@ class RestoredTrackTests(TransactionTestCase):
                     self.assertEqual(data['progress_percent'], available * 50)
 
         check_counts(1)
-        path = self.root / 'second.wav'
-        with wave.open(str(path), 'wb') as output:
-            output.setparams((1, 2, 8000, 0, 'NONE', ''))
-            output.writeframes(bytes(1600))
+        def transfer(info, download):
+            options = session.call_args.args[0]
+            path = Path(options['outtmpl'] % {'id': info['id'], 'ext': 'wav'})
+            with wave.open(str(path), 'wb') as output:
+                output.setparams((1, 2, 8000, 0, 'NONE', ''))
+                output.writeframes(bytes(1600))
+            return {**info, 'requested_downloads': [{'filepath': str(path)}]}
+
         with mock.patch('task.tasks.youtube_session') as session, \
                 mock.patch('common.url_security.check_public_http_url', return_value=(True, None)), \
                 mock.patch('audio.storage_service.shutil.disk_usage', return_value=mock.Mock(free=10**12)):
             provider = session.return_value.__enter__.return_value
             provider.extract_info.return_value = self.info
-            provider.process_ie_result.return_value = {**self.info, 'requested_downloads': [{'filepath': str(path)}]}
+            provider.process_ie_result.side_effect = transfer
             download_audio_task(row.pk)
             download_audio_task(row.pk)
             provider.process_ie_result.assert_called_once()
@@ -455,6 +480,19 @@ class RestoreQueueTests(TransactionTestCase):
         self.assertEqual(response.status_code, 200, response.content)
         return response.json()['summary']
 
+    def test_restored_retry_survives_old_playlist_deletion(self):
+        Playlist.objects.create(owner=self.owner, playlist_id='PL_before', title='Old')
+        row = DownloadQueue.objects.create(owner=self.owner, youtube_id='restore1234', status='failed',
+                                           source_playlist_id='PL_before', url='https://www.youtube.com/watch?v=restore1234')
+        self.delay.side_effect = OSError('offline')
+        self.assertEqual(self.restore(row.youtube_id, preview=True)['downloads_to_enqueue'], 1)
+        row.refresh_from_db()
+        self.assertEqual(row.source_playlist_id, 'PL_before')
+        self.assertEqual(self.restore(row.youtube_id)['downloads_deferred'], 1)
+        self.assertEqual(self.client.delete('/api/playlist/PL_before/').status_code, 200)
+        self.assertTrue(DownloadQueue.objects.filter(pk=row.pk, status='pending', auto_start=True,
+                                                    source_playlist_id='', source_channel_id=None).exists())
+
     def test_broker_outage_at_each_position_then_reimport_and_resume(self):
         for index, failure in enumerate((OSError, BrokerError, RedisError)):
             with self.subTest(disconnect_at=index + 1):
@@ -532,6 +570,10 @@ class RestoreQueueTests(TransactionTestCase):
             )
 
         existing = _make_audio(self.owner, 'present', 'Existing', downloaded=True)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(override_settings(MEDIA_ROOT=root))
+        (root / existing.file_path).parent.mkdir()
+        (root / existing.file_path).write_bytes(b'present')
         parked = queue('parked', auto_start=False)
         running = queue('running', youtube_id='running', auto_start=True, reserved_bytes=0)
         token = claim_download(running.pk)
@@ -621,6 +663,123 @@ class RestoreQueueTests(TransactionTestCase):
         self.delay.assert_called_once_with(row.pk)
 
 
+class RestoreSubscriptionLimitTests(TestCase):
+    def setUp(self):
+        self.owner = Account.objects.create_user('destination', 'destination@example.test')
+        self.owner.max_channels = self.owner.max_playlists = 1
+        self.owner.save(update_fields=['max_channels', 'max_playlists'])
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+        self.dispatch = self.enterContext(mock.patch('task.tasks.download_audio_task.delay'))
+        self.enterContext(mock.patch('download.broker_room.download_message_room', return_value=10))
+
+    def restore(self, data, *, preview=False, status=200):
+        url = '/api/appsettings/restore/?recover_legacy=1' + ('&dry_run=1' if preview else '')
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, status, response.content)
+        return response.json()['summary' if status == 200 else 'error']
+
+    def test_both_formats_refuse_each_limit_before_any_write_or_notification(self):
+        config = UserConfig.objects.create(user=self.owner, volume=37)
+        for section, key in (('channels', 'channel_id'), ('playlists', 'playlist_id')):
+            data = {
+                'app': 'soundwave', 'schema_version': 1, 'exported_at': '2026-01-01T00:00:00Z',
+                'user_config': {'volume': 81}, 'audio': [{'youtube_id': 'song'}],
+                'channels': [{'channel_id': 'channel'}], 'playlists': [{'playlist_id': 'list'}],
+                'smart_playlists': [{'name': 'Smart'}],
+            }
+            data[section].append({key: 'extra'})
+            multipart = backup_format.pack(data, backup._section_limits(), backup.MAX_PART_BYTES, backup.MAX_PARTS)
+            for payload in (data, multipart):
+                for preview in (True, False):
+                    with (
+                        self.subTest(section=section, version=payload['schema_version'], preview=preview),
+                        transaction.atomic(),
+                    ):
+                        error = self.restore(payload, preview=preview, status=403)
+                        self.assertIn(section[:-1], error.lower())
+                        self.assertIn('needs 2', error)
+                        self.assertIn('room for 1', error)
+                        self.assertEqual(UserConfig.objects.get(pk=config.pk).updated_at, config.updated_at)
+                        for model in (Channel, Playlist, SmartPlaylist, Audio, DownloadQueue):
+                            self.assertFalse(model.objects.exists(), model.__name__)
+                        self.dispatch.assert_not_called()
+
+    def test_exact_fit_skips_invalid_legacy_channels_and_counts_only_this_owner(self):
+        other = Account.objects.create_user('source', 'source@example.test')
+        Channel.objects.create(owner=other, channel_id='C', channel_name='Other')
+        Playlist.objects.create(owner=other, playlist_id='P', title='Other')
+        data = {
+            'app': 'soundwave', 'schema_version': 1,
+            'channels': [{'channel_id': 'invalid id'}, {'channel_id': 'C', 'subscribed': False}],
+            'playlists': [{'playlist_id': 'P', 'playlist_type': 'custom'}],
+            'smart_playlists': [{'name': 'Smart'}],
+        }
+        preview = self.restore(data, preview=True)
+        self.assertEqual((preview['channels_new'], preview['playlists_new']), (1, 1))
+        self.assertIn('Channels with invalid IDs will be skipped.', preview['warnings'])
+        self.assertIn('invalidChannels', preview['warning_codes'])
+        self.assertEqual([backup.RESTORE_WARNINGS[code] for code in preview['warning_codes']], preview['warnings'])
+        summary = self.restore(data)
+        self.assertEqual((summary['channels_created'], summary['playlists_created']), (1, 1))
+        self.assertEqual(summary['smart_playlists_created'], 1)
+        self.assertFalse(Channel.objects.get(owner=self.owner).subscribed)
+        self.assertEqual(Playlist.objects.get(owner=self.owner).playlist_type, 'custom')
+
+    def test_v2_only_needs_room_for_missing_keys_in_a_partially_full_account(self):
+        self.owner.max_channels = self.owner.max_playlists = 2
+        self.owner.save(update_fields=['max_channels', 'max_playlists'])
+        Channel.objects.create(owner=self.owner, channel_id='keep', channel_name='Here', subscribed=False)
+        Playlist.objects.create(owner=self.owner, playlist_id='keep', title='Here', playlist_type='custom')
+        data = {
+            'app': 'soundwave', 'schema_version': 1, 'exported_at': '2026-01-01T00:00:00Z',
+            'user_config': {}, 'audio': [], 'smart_playlists': [],
+            'channels': [{'channel_id': 'keep', 'subscribed': True}, {'channel_id': 'new'}],
+            'playlists': [{'playlist_id': 'keep', 'title': 'There'}, {'playlist_id': 'new'}],
+        }
+        multipart = backup_format.pack(data, backup._section_limits(), backup.MAX_PART_BYTES, backup.MAX_PARTS)
+        preview = self.restore(multipart, preview=True)
+        for section in ('channels', 'playlists'):
+            self.assertEqual((preview[f'{section}_total'], preview[f'{section}_new']), (2, 1))
+        result = self.restore(multipart)
+        self.assertEqual((result['channels_created'], result['playlists_created']), (1, 1))
+        self.assertFalse(Channel.objects.get(channel_id='keep').subscribed)
+        self.assertEqual(Playlist.objects.get(playlist_id='keep').title, 'Here')
+
+    def test_existing_keys_can_be_reimported_above_lowered_limits_but_new_keys_cannot(self):
+        for key in ('first', 'second'):
+            Channel.objects.create(owner=self.owner, channel_id=key, channel_name=key, subscribed=False)
+            Playlist.objects.create(owner=self.owner, playlist_id=key, title=key, playlist_type='custom')
+        exported = self.client.post('/api/appsettings/backup/').json()
+        preview = self.restore(exported, preview=True)
+        self.assertEqual((preview['channels_new'], preview['playlists_new']), (0, 0))
+        result = self.restore(exported)
+        self.assertEqual((result['channels_created'], result['playlists_created']), (0, 0))
+        for section, key in (('channels', 'channel_id'), ('playlists', 'playlist_id')):
+            data = {**exported, section: [*exported[section], {key: 'next'}]}
+            self.restore(data, preview=True, status=403)
+            self.restore(data, status=403)
+        self.assertEqual(Channel.objects.filter(subscribed=False).count(), 2)
+        self.assertEqual(Playlist.objects.filter(playlist_type='custom').count(), 2)
+
+    def test_apply_rereads_limits_under_lock_after_a_successful_preview(self):
+        data = {'app': 'soundwave', 'schema_version': 1, 'channels': [{'channel_id': 'new'}]}
+        self.assertEqual(self.restore(data, preview=True)['channels_new'], 1)
+        Account.objects.filter(pk=self.owner.pk).update(max_channels=0)
+        self.restore(data, status=403)
+        self.assertFalse(Channel.objects.exists())
+
+    def test_admin_queue_exemption_does_not_waive_subscription_limits(self):
+        self.owner.is_admin = True
+        self.owner.save(update_fields=['is_admin'])
+        Playlist.objects.create(owner=self.owner, playlist_id='local', title='Local', playlist_type='custom')
+        data = {'app': 'soundwave', 'schema_version': 1, 'playlists': [{'playlist_id': 'new'}]}
+        self.restore(data, preview=True, status=403)
+        self.restore(data, status=403)
+        self.assertEqual(Playlist.objects.get().playlist_id, 'local')
+
+
 class BackupBoundaryTests(TestCase):
     """SW-005. Exercise the actual downloaded bytes and both restore modes."""
 
@@ -678,6 +837,10 @@ class BackupBoundaryTests(TestCase):
         self._assert_empty()
 
     def test_legacy_and_recovery_entity_limits_are_inclusive(self):
+        # Give the destination room for the largest valid recovery file.
+        self.target.max_playlists = 1000
+        self.target.max_channels = 2000
+        self.target.save(update_fields=['max_playlists', 'max_channels'])
         for section, key, cap in (
             ('audio', 'youtube_id', 5000), ('playlists', 'playlist_id', 500),
             ('smart_playlists', 'name', 200), ('channels', 'channel_id', 1000),
@@ -956,3 +1119,122 @@ class MalformedRestoreTests(TestCase):
         for label, sections in cases.items():
             with self.subTest(label):
                 self._assert_refused_with_nothing_restored(self._restore(**sections))
+
+
+class LegacyPageSizeTests(TestCase):
+    """`items_per_page` drives no list any more, but older backups and clients still carry it."""
+
+    BACKUP_URL = '/api/appsettings/backup/'
+    RESTORE_URL = '/api/appsettings/restore/'
+    SETTINGS_URL = '/api/user/config/'
+    LEGACY_FIELD = 'items_per_page'
+    MODEL_DEFAULT = 50
+    OLD_VALUE = 25
+    OLD_BACKUP = {'schema_version': 1, 'app': 'soundwave', 'user_config': {LEGACY_FIELD: OLD_VALUE, 'theme': 'green'}}
+
+    def setUp(self):
+        self.owner = Account.objects.create_user(username='keeper', email='keeper@example.com', password='x')
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.owner)
+
+    def stored(self):
+        return UserConfig.objects.get(user=self.owner).items_per_page
+
+    def test_an_old_backup_is_previewed_restored_and_exported_again_with_its_value(self):
+        preview = self.client.post(f'{self.RESTORE_URL}?dry_run=1', self.OLD_BACKUP, format='json')
+        self.assertEqual(preview.status_code, 200, preview.content)
+        self.assertFalse(UserConfig.objects.filter(user=self.owner, items_per_page=self.OLD_VALUE).exists())
+
+        restored = self.client.post(self.RESTORE_URL, self.OLD_BACKUP, format='json')
+        self.assertEqual(restored.status_code, 200, restored.content)
+        self.assertEqual(self.stored(), self.OLD_VALUE)
+
+        exported = self.client.post(self.BACKUP_URL).json()
+        self.assertEqual(exported['user_config'][self.LEGACY_FIELD], self.OLD_VALUE)
+        self.assertEqual(exported['user_config']['theme'], 'green')
+
+    def test_a_backup_without_the_value_restores_and_leaves_the_stored_one(self):
+        backup = {'schema_version': 1, 'app': 'soundwave', 'user_config': {'theme': 'green'}}
+
+        self.assertEqual(self.client.post(self.RESTORE_URL, backup, format='json').status_code, 200)
+
+        self.assertEqual(self.stored(), self.MODEL_DEFAULT)
+
+    def test_an_older_client_still_loads_and_saves_settings_that_carry_the_value(self):
+        loaded = self.client.get(self.SETTINGS_URL)
+        self.assertEqual(loaded.status_code, 200)
+        self.assertEqual(loaded.json()[self.LEGACY_FIELD], self.MODEL_DEFAULT)
+
+        saved = self.client.post(self.SETTINGS_URL, {**loaded.json(), self.LEGACY_FIELD: self.OLD_VALUE}, format='json')
+        self.assertEqual(saved.status_code, 200, saved.content)
+        self.assertEqual(self.stored(), self.OLD_VALUE)
+
+    def test_the_current_client_saves_a_supported_setting_without_sending_or_losing_the_value(self):
+        UserConfig.objects.update_or_create(user=self.owner, defaults={'items_per_page': self.OLD_VALUE})
+
+        saved = self.client.post(self.SETTINGS_URL, {'volume': 35}, format='json')
+
+        self.assertEqual(saved.status_code, 200, saved.content)
+        config = UserConfig.objects.get(user=self.owner)
+        self.assertEqual((config.volume, config.items_per_page), (35, self.OLD_VALUE))
+
+    def test_page_boundaries_do_not_follow_the_stored_value(self):
+        UserConfig.objects.update_or_create(user=self.owner, defaults={'items_per_page': 1})
+        for number in range(3):
+            _make_audio(self.owner, f'YT_page{number:04d}', f'Track {number}')
+
+        listed = self.client.get('/api/audio/list/')
+
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(len(listed.json()['data']), 3)
+
+    def test_the_admin_form_no_longer_offers_it(self):
+        from user.admin_users import UserConfigAdmin
+
+        offered = [name for _title, options in UserConfigAdmin.fieldsets for name in options['fields']]
+
+        self.assertNotIn(self.LEGACY_FIELD, offered)
+
+
+class AppConfigContractTests(TestCase):
+    """FIX-004: the configuration endpoint reports what this installation and this account use."""
+
+    CONFIG_URL = '/api/appsettings/config/'
+
+    def setUp(self):
+        self.owner = Account.objects.create_user('config_reader', 'config_reader@test.local', 'Configpw_2026!')
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+
+    def reported(self):
+        response = self.client.get(self.CONFIG_URL)
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()
+
+    def test_a_fresh_account_sees_the_running_version_and_the_application_default_quality(self):
+        from config.version import APP_VERSION
+        from task.tasks import _DEFAULT_QUALITY
+
+        config = self.reported()
+
+        self.assertEqual(config['version'], APP_VERSION)
+        self.assertEqual(config['audio_quality'], 'original')
+        self.assertEqual(config['audio_quality'], _DEFAULT_QUALITY)
+        self.assertEqual(set(config), {'app_name', 'version', 'sw_host', 'audio_quality', 'auto_update_ytdlp'})
+
+    def test_the_quality_is_the_callers_own_download_preference(self):
+        UserConfig.objects.update_or_create(user=self.owner, defaults={'audio_quality': 'high'})
+        stranger = Account.objects.create_user('other_reader', 'other_reader@test.local', 'Otherpw_2026!')
+        UserConfig.objects.update_or_create(user=stranger, defaults={'audio_quality': 'low'})
+
+        self.assertEqual(self.reported()['audio_quality'], 'high')
+
+    def test_no_runtime_updater_is_ever_reported_as_enabled(self):
+        from django.conf import settings
+
+        with mock.patch.dict('os.environ', {'SW_AUTO_UPDATE_YTDLP': 'true'}):
+            self.assertIs(self.reported()['auto_update_ytdlp'], False)
+        self.assertFalse(hasattr(settings, 'SW_AUTO_UPDATE_YTDLP'))
+
+    def test_the_configuration_is_for_signed_in_callers(self):
+        self.assertIn(APIClient().get(self.CONFIG_URL).status_code, (401, 403))

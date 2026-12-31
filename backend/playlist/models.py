@@ -3,8 +3,9 @@
 from itertools import islice
 
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models.signals import pre_delete
+from django.db.models.signals import post_delete, pre_delete
 from django.dispatch import receiver
 
 from audio.models import Audio
@@ -17,11 +18,15 @@ ARTWORK_PATH_TEMPLATE = '/api/playlist/{playlist_id}/artwork/'
 COUNT_BATCH_SIZE = 500
 
 
+CUSTOM_PLAYLIST_TYPE = 'custom'
+SAME_OWNER = models.Q(audio__owner_id=models.F('playlist__owner_id'))
+
+
 class Playlist(models.Model):
     """Playlist model"""
     PLAYLIST_TYPE_CHOICES = [
         ('youtube', 'YouTube Playlist'),
-        ('custom', 'Custom Playlist'),
+        (CUSTOM_PLAYLIST_TYPE, 'Custom Playlist'),
     ]
 
     # User isolation
@@ -93,6 +98,11 @@ class Playlist(models.Model):
         """Where clients load the cover: always this server, never the host `thumbnail_url` names."""
         return ARTWORK_PATH_TEMPLATE.format(playlist_id=self.playlist_id) if self.thumbnail_url else ''
 
+    @property
+    def syncs_with_youtube(self):
+        """A playlist made here has no list at YouTube to sync with or recheck against."""
+        return self.playlist_type != CUSTOM_PLAYLIST_TYPE
+
     def __str__(self):
         return f"{self.owner.username} - {self.title}"
 
@@ -103,9 +113,18 @@ class Playlist(models.Model):
             return None
         return self.item_count
 
+    def owned_items(self):
+        """Keep the unfiltered relation available for backup validation and diagnostics."""
+        return self.items.filter(SAME_OWNER)
+
+    def ordered_items(self):
+        """Use the same stable order for pages, inline items and exports."""
+        # The playlist may have changed hands since the caller checked its owner.
+        return self.owned_items().filter(audio__owner_id=self.owner_id).select_related('audio').order_by('position', 'id')
+
     def _local_counts(self, *, record):
         """Verify the whole list, including swaps that leave the aggregate unchanged."""
-        rows = self.items.order_by('pk').values_list('pk', 'file_available', 'audio__file_path')
+        rows = self.owned_items().order_by('pk').values_list('pk', 'file_available', 'audio__file_path')
         members = rows.iterator(chunk_size=COUNT_BATCH_SIZE)
         total = downloaded = 0
         while batch := list(islice(members, COUNT_BATCH_SIZE)):
@@ -146,7 +165,7 @@ class Playlist(models.Model):
         """Apply one file transition while the caller holds the playlist row lock."""
         # Older memberships have no known contribution. Establish a baseline
         # once, without assuming a nonempty path was counted by the last scan.
-        unverified = self.items.filter(file_available__isnull=True)
+        unverified = self.owned_items().filter(file_available__isnull=True)
         if created:
             unverified = unverified.exclude(pk=item.pk)
         if unverified.exists():
@@ -154,7 +173,11 @@ class Playlist(models.Model):
             return
 
         # Publication can repair the path while a delivery waits for the lock.
-        path = Audio.objects.values_list('file_path', flat=True).get(pk=item.audio_id)
+        path = self.owned_items().filter(pk=item.pk, audio_id=item.audio_id).values_list(
+            'audio__file_path', flat=True,
+        ).first()
+        if path is None:
+            return
         available = media_file_present(path)
         if item.file_available == available:
             return
@@ -165,7 +188,7 @@ class Playlist(models.Model):
 
     def detach_for_snapshot(self, video_ids):
         """The locked sync recounts all remaining members in the same transaction."""
-        obsolete = self.items.exclude(audio__youtube_id__in=video_ids)
+        obsolete = self.owned_items().exclude(audio__youtube_id__in=video_ids)
         # Django passes this specific queryset as the deletion signal's origin.
         # Skip per-item adjustments only for this batch, never for concurrent edits.
         obsolete.playlist_recount_pending = True
@@ -205,6 +228,11 @@ class PlaylistItem(models.Model):
                          name='playlist_unverified_members'),
         ]
 
+    def clean(self):
+        super().clean()
+        if self.playlist_id and self.audio_id and self.playlist.owner_id != self.audio.owner_id:
+            raise ValidationError({'audio': 'Choose a track owned by the playlist owner.'})
+
     def __str__(self):
         return f"{self.playlist.title} - {self.audio.title}"
 
@@ -226,8 +254,19 @@ def remove_member_contribution(sender, instance, origin, **kwargs):
         return
     # All pre_delete notifications precede the first SQL deletion. Establish
     # the baseline before the first subtraction, even if only a later row is new.
-    if playlist.items.filter(file_available__isnull=True).exists():
+    if playlist.owned_items().filter(file_available__isnull=True).exists():
         playlist.refresh_local_counts()
-    available = playlist.items.filter(pk=instance.pk).values_list('file_available', flat=True).first()
+    available = playlist.owned_items().filter(pk=instance.pk).values_list('file_available', flat=True).first()
     if available is not None:
         playlist._adjust_local_counts(downloaded=-int(available), members=-1)
+    else:
+        # A legacy mismatch may or may not have been counted. Wait until all
+        # rows in this deletion batch are gone so a recount cannot undo a subtraction.
+        instance._recount_after_delete = playlist
+
+
+@receiver(post_delete, sender=PlaylistItem)
+def recount_after_mismatch_removal(sender, instance, **kwargs):
+    playlist = getattr(instance, '_recount_after_delete', None)
+    if playlist is not None:
+        playlist.refresh_local_counts()

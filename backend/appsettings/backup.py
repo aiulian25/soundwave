@@ -21,6 +21,7 @@ from django.utils.dateparse import parse_datetime
 from kombu.exceptions import OperationalError as BrokerError
 from redis import RedisError
 
+from common.media_files import available_media_path
 from appsettings import backup_format
 from appsettings.backup_format import BackupValidationError
 
@@ -265,6 +266,9 @@ def _serialize_channel(channel):
         'channel_thumbnail': channel.channel_thumbnail,
         'subscribed': channel.subscribed,
         'auto_download': channel.auto_download,
+        'active': channel.active,
+        'auto_disabled': channel.auto_disabled,
+        'auto_disabled_reason': channel.auto_disabled_reason,
         'download_quality': channel.download_quality,
         'sync_depth': channel.sync_depth,
     }
@@ -330,12 +334,31 @@ def _smart_definition(entry):
     return serializer
 
 
+RESTORE_WARNINGS = {
+    'systemPlaylists': 'System smart playlists are managed by the destination and will be skipped.',
+    'invalidChannels': 'Channels with invalid IDs will be skipped.',
+    'playlistType': 'Playlists without a type will use YouTube.',
+    'channelQuality': 'Channels without a download quality will use automatic quality.',
+    'syncDepth': 'Unsupported channel sync depths will be set to 50.',
+    'ratings': 'Invalid ratings will be treated as unrated.',
+    'dates': 'Invalid track dates will use the default values.',
+    'settings': 'Unrecognized or incorrectly typed settings will be skipped.',
+    'existingTracks': 'Existing tracks keep their metadata and ratings. Missing favorites and ratings are added.',
+    'existingChannels': 'Existing channels will keep their settings.',
+    'pauseInfo': 'This backup lacks pause information for some unsubscribed channels. New copies stay off and unlisted but use channel slots. See the backup guide for recovery.',
+    'existingRules': 'Existing smart playlists with matching names will keep their current rules.',
+    'existingPlaylists': 'Existing playlists keep their settings and positions. Only missing tracks are added.',
+    'largeLegacy': 'Keep the original. Large legacy records may exceed the limits for a new export.',
+}
+
+
 def _validate_records(data):
     """Check references and fidelity across all parts, including the legacy merge policies."""
     from audio.models import Audio
     from channel.models import Channel
     from playlist.models import Playlist, PlaylistItem
     from user.models import UserConfig
+    from user.player_settings import player_settings_errors
 
     warnings = set()
     audio = data['audio']
@@ -354,7 +377,7 @@ def _validate_records(data):
         if type(smart.get('is_system', False)) is not bool:
             raise BackupValidationError('Invalid system smart playlist flag.')
         if smart.get('is_system'):
-            warnings.add('System smart playlists are managed by the destination and will be skipped.')
+            warnings.add(RESTORE_WARNINGS['systemPlaylists'])
             continue
         _smart_definition(smart)
         if smart['name'] in names:
@@ -363,25 +386,38 @@ def _validate_records(data):
 
     channels = [row for row in data['channels'] if _valid_natural_key(row.get('channel_id'))]
     if len(channels) != len(data['channels']):
-        warnings.add('Channels with invalid IDs will be skipped.')
+        warnings.add(RESTORE_WARNINGS['invalidChannels'])
     _check_storage(Channel, channels)
     _unique_keys(channels, 'channel_id', 50)
+    for channel in channels:
+        if channel.get('auto_disabled'):
+            # Missing subscription flags default to enabled in older definitions.
+            if channel.get('subscribed', True) or channel.get('auto_download', True) or channel.get('active'):
+                raise BackupValidationError('A paused channel must be inactive with subscription and auto-download off.')
+        elif channel.get('auto_disabled_reason'):
+            raise BackupValidationError('A channel pause reason requires an explicit auto-disabled flag.')
     if any(p.get('playlist_type', 'youtube') == '' for p in data['playlists']):
-        warnings.add('Playlists without a type will use YouTube.')
+        warnings.add(RESTORE_WARNINGS['playlistType'])
     if any(c.get('download_quality', 'auto') == '' for c in channels):
-        warnings.add('Channels without a download quality will use automatic quality.')
+        warnings.add(RESTORE_WARNINGS['channelQuality'])
     if any(_clamp_sync_depth(c.get('sync_depth')) != c.get('sync_depth', 50) for c in channels):
-        warnings.add('Unsupported channel sync depths will be set to 50.')
+        warnings.add(RESTORE_WARNINGS['syncDepth'])
     if any(_as_rating(a.get('rating')) != a.get('rating', 0) for a in audio):
-        warnings.add('Invalid ratings will be treated as unrated.')
+        warnings.add(RESTORE_WARNINGS['ratings'])
     if any(a.get(key) is not None and _as_datetime(a[key]) is None
            for a in audio for key in ('published_date', 'last_played')):
-        warnings.add('Invalid track dates will use the default values.')
+        warnings.add(RESTORE_WARNINGS['dates'])
     config = data.get('user_config', {})
     valid_config = _config_values(config) if isinstance(config, dict) else {}
     _check_storage(UserConfig, [valid_config])
+    # Keep the v1 skip policy for fields of the wrong type. Every value that
+    # could actually be written must pass the same checks as a preference edit.
+    errors = player_settings_errors(valid_config)
+    if errors:
+        field, message = next(iter(errors.items()))
+        raise BackupValidationError(f'Invalid user_config.{field}. {message}')
     if valid_config != config:
-        warnings.add('Unrecognized or incorrectly typed settings will be skipped.')
+        warnings.add(RESTORE_WARNINGS['settings'])
     return sorted(warnings)
 
 
@@ -425,35 +461,75 @@ def _validate_envelope(data, *, recover_legacy=False, raw_size=0):
 def restore_backup(request, data, dry_run=False, *, recover_legacy=False, raw_size=0):
     """Validate every part before previewing or applying one owner-scoped definition."""
     sections, oversized, warnings = _validate_envelope(data, recover_legacy=recover_legacy, raw_size=raw_size)
+    from playlist.identifiers import routable_playlist_id
+    if any(not routable_playlist_id(row['playlist_id']) for row in sections['playlists']):
+        raise BackupValidationError('Reserved playlist ID. Recover the source playlist IDs before restoring.')
     args = (sections['audio'], sections['playlists'], sections['smart_playlists'], sections['channels'])
     if dry_run:
         summary = _preview(request.user, *args)
         if summary['audio_new'] < summary['audio_total']:
-            warnings.append('Existing tracks keep their metadata and ratings. Missing favorites and ratings are added.')
+            warnings.append(RESTORE_WARNINGS['existingTracks'])
         if summary['channels_new'] < summary['channels_total']:
-            warnings.append('Existing channels will keep their settings.')
+            warnings.append(RESTORE_WARNINGS['existingChannels'])
+        # Older v1 and v2 exports cannot distinguish a pause from an ordinary unsubscribe.
+        if any(
+            _valid_natural_key(c.get('channel_id')) and c.get('subscribed') is False and 'auto_disabled' not in c
+            for c in sections['channels']
+        ):
+            warnings.append(
+                RESTORE_WARNINGS['pauseInfo']
+            )
         if summary['smart_playlists_new'] < summary['smart_playlists_total']:
-            warnings.append('Existing smart playlists with matching names will keep their current rules.')
+            warnings.append(RESTORE_WARNINGS['existingRules'])
         if summary['playlists_new'] < summary['playlists_total']:
-            warnings.append('Existing playlists keep their settings and positions. Only missing tracks are added.')
+            warnings.append(RESTORE_WARNINGS['existingPlaylists'])
         if data['schema_version'] == 1 and oversized:
-            warnings.append('Keep the original. Large legacy records may exceed the limits for a new export.')
+            warnings.append(RESTORE_WARNINGS['largeLegacy'])
+        codes = {message: code for code, message in RESTORE_WARNINGS.items()}
+        summary['warning_codes'] = [codes[message] for message in warnings]
         summary.update(warnings=warnings, legacy_recovery=data['schema_version'] == 1 and oversized)
         return summary
     return _apply(request, *args, sections.get('user_config'))
+
+
+def _admit_restore(user, audio_list, playlist_list, channel_list, *, lock=False):
+    """Preview checks current room. Apply repeats the check under the subscription writers' account lock."""
+    from channel.models import Channel
+    from playlist.models import Playlist
+
+    counts = {}
+    for kind, model, entries, limit in (
+        ('channel', Channel, channel_list, user.max_channels),
+        ('playlist', Playlist, playlist_list, user.max_playlists),
+    ):
+        key = f'{kind}_id'
+        incoming = {entry[key] for entry in entries if _valid_natural_key(entry.get(key))}
+        # Account limits count all regular rows, including paused channels and custom playlists.
+        existing = set()
+        if incoming:
+            existing = set(model.objects.filter(owner=user).order_by().values_list(key, flat=True))
+        needed = len(incoming - existing)
+        available = max(0, limit - len(existing))
+        if needed > available:
+            slots = 'slot' if needed == 1 else 'slots'
+            raise BackupValidationError(
+                f'{kind.capitalize()} limit reached. This restore needs {needed} additional {kind} {slots}. '
+                f'The destination has room for {available} more (limit {limit}).',
+                status_code=403,
+            )
+        counts[f'{kind}s_total'] = len(incoming)
+        counts[f'{kind}s_new'] = needed
+    return counts, _admitted_download_plan(user, audio_list, lock=lock)
 
 
 def _preview(user, audio_list, playlist_list, smart_list, channel_list):
     # Apply the SAME validity predicates the restore functions use, so the preview the
     # user confirms matches what apply will actually create.
     from audio.models import Audio
-    from playlist.models import Playlist
     from playlist.models_smart import SmartPlaylist
-    from channel.models import Channel
 
+    subscriptions, plan = _admit_restore(user, audio_list, playlist_list, channel_list)
     backup_audio_ids = {a.get('youtube_id') for a in audio_list if isinstance(a, dict) and _valid_natural_key(a.get('youtube_id'))}
-    valid_playlists = [p for p in playlist_list if isinstance(p, dict) and _valid_natural_key(p.get('playlist_id'))]
-    valid_channels = [c for c in channel_list if isinstance(c, dict) and _valid_natural_key(c.get('channel_id'))]
     valid_smart = [
         s for s in smart_list
         if isinstance(s, dict) and not s.get('is_system')
@@ -461,20 +537,15 @@ def _preview(user, audio_list, playlist_list, smart_list, channel_list):
     ]
 
     existing_audio_ids = set(Audio.objects.filter(owner=user).values_list('youtube_id', flat=True))
-    existing_playlists = set(Playlist.objects.filter(owner=user).values_list('playlist_id', flat=True))
-    existing_channels = set(Channel.objects.filter(owner=user).values_list('channel_id', flat=True))
     existing_smart_names = set(SmartPlaylist.objects.filter(owner=user).values_list('name', flat=True))
 
     return {
         'audio_total': len(backup_audio_ids),
         'audio_new': len(backup_audio_ids - existing_audio_ids),
-        'playlists_total': len(valid_playlists),
-        'playlists_new': len([p for p in valid_playlists if p.get('playlist_id') not in existing_playlists]),
+        **subscriptions,
         'smart_playlists_total': len(valid_smart),
         'smart_playlists_new': len([s for s in valid_smart if s.get('name') not in existing_smart_names]),
-        'channels_total': len(valid_channels),
-        'channels_new': len([c for c in valid_channels if c.get('channel_id') not in existing_channels]),
-        'downloads_to_enqueue': len(_download_plan(user, audio_list)),
+        'downloads_to_enqueue': len(plan),
     }
 
 
@@ -493,12 +564,13 @@ def _apply(request, audio_list, playlist_list, smart_list, channel_list, user_co
         with transaction.atomic():
             # Serialize imports with one another and with publication for this account.
             user = Account.objects.select_for_update(no_key=True).get(pk=request.user.pk)
+            _, plan = _admit_restore(user, audio_list, playlist_list, channel_list, lock=True)
             _restore_user_config(user, user_config)
             _restore_channels(user, channel_list, summary)
             audio_map = _restore_audio(user, audio_list, summary)
             _restore_playlists(user, playlist_list, audio_map, summary)
             _restore_smart_playlists(request, smart_list, summary)
-            queue_ids = _enqueue_downloads(user, _download_plan(user, audio_list, lock=True))
+            queue_ids = _enqueue_downloads(user, plan)
     except (DataError, OverflowError, UnicodeEncodeError) as error:
         raise BackupValidationError(UNSTORABLE_VALUE_MESSAGE) from error
 
@@ -536,6 +608,7 @@ def _restore_channels(user, channel_list, summary):
     for entry in channel_list:
         if not isinstance(entry, dict) or not _valid_natural_key(entry.get('channel_id')):
             continue
+        paused = entry.get('auto_disabled', False)
         _, created = Channel.objects.get_or_create(
             owner=user,
             channel_id=entry['channel_id'],
@@ -545,6 +618,10 @@ def _restore_channels(user, channel_list, summary):
                 'channel_thumbnail': _as_str(entry.get('channel_thumbnail')),
                 'subscribed': bool(entry.get('subscribed', True)),
                 'auto_download': bool(entry.get('auto_download', True)),
+                'active': entry.get('active', not paused),
+                'auto_disabled': paused,
+                'auto_disabled_reason': entry.get('auto_disabled_reason', ''),
+                'sync_status': 'failed' if paused else 'pending',
                 'download_quality': _as_str(entry.get('download_quality')) or 'auto',
                 'sync_depth': _clamp_sync_depth(entry.get('sync_depth')),
             },
@@ -665,7 +742,7 @@ def _download_plan(user, audio_list, *, lock=False, missing_only=False):
     }
     existing = Audio.objects.filter(owner=user, youtube_id__in=candidates)
     for audio in existing.values('youtube_id', 'file_path', 'title'):
-        if audio['file_path'] or is_deleted_or_private_entry(audio):
+        if available_media_path(audio['file_path']) or is_deleted_or_private_entry(audio):
             candidates.pop(audio['youtube_id'])
 
     urls = {f'https://www.youtube.com/watch?v={video}': video for video in candidates}
@@ -684,6 +761,18 @@ def _download_plan(user, audio_list, *, lock=False, missing_only=False):
         else:
             restart[video] = row
     return [(entry, restart.get(video)) for video, entry in candidates.items()][:MAX_DOWNLOAD_ENQUEUE]
+
+
+def _admitted_download_plan(user, audio_list, *, lock=False):
+    """Preview and apply must price exactly the jobs selected by the restore rules."""
+    from download.claims import QueueLimitReached, require_queue_room
+
+    plan = _download_plan(user, audio_list, lock=lock)
+    try:
+        require_queue_room(user, (row for _, row in plan))
+    except QueueLimitReached as refusal:
+        raise BackupValidationError(str(refusal), status_code=403) from refusal
+    return plan
 
 
 def _enqueue_downloads(user, plan):
@@ -709,7 +798,10 @@ def _enqueue_downloads(user, plan):
             row.auto_start = True
             row.started_date = row.completed_date = None
             row.source_channel_id = None
-            row.save(update_fields=['status', 'auto_start', 'started_date', 'completed_date', 'source_channel_id'])
+            row.source_playlist_id = ''
+            row.save(update_fields=[
+                'status', 'auto_start', 'started_date', 'completed_date', 'source_channel_id', 'source_playlist_id',
+            ])
         queue_ids.append(row.pk)
     return queue_ids
 
@@ -740,13 +832,15 @@ def _notify_downloads(owner_id, queue_ids, summary):
         summary['downloads_deferred'] -= 1
 
 
-def reconcile_restore_downloads(owner_id, *, apply=False):
+def reconcile_restore_downloads(owner_id, *, apply=False, include_deferred=False):
     """Fill gaps from interrupted restores. Leave every existing queue decision alone."""
     from audio.models import Audio
+    from download.claims import queue_room
     from user.models import Account
 
     last_pk = 0
     count = 0
+    deferred = 0
     while True:
         with transaction.atomic():
             owners = Account.objects.filter(pk=owner_id)
@@ -754,14 +848,23 @@ def reconcile_restore_downloads(owner_id, *, apply=False):
                 owners = owners.select_for_update(no_key=True)
             owner = owners.first()
             if owner is None:
-                return count
+                break
             tracks = Audio.objects.filter(owner=owner, pk__gt=last_pk, file_path='').order_by('pk')
             if apply:
                 tracks = tracks.select_for_update()
             batch = list(tracks.values('pk', 'youtube_id', 'title', 'channel_name')[:500])
             if not batch:
-                return count
+                break
             plan = _download_plan(owner, batch, lock=apply, missing_only=True)
+            # Every missing job costs one slot. A dry run must also spend the slots
+            # from earlier batches, which only a real run can see in the database.
+            room = queue_room(owner)
+            if not apply:
+                room = max(0, room - count)
+            if len(plan) > room:
+                deferred += len(plan) - room
+                plan = plan[:room]
             # The normal pending sweep delivers these jobs even when the broker is offline now.
             count += len(_enqueue_downloads(owner, plan)) if apply else len(plan)
             last_pk = batch[-1]['pk']
+    return (count, deferred) if include_deferred else count

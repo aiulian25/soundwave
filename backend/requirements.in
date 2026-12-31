@@ -14,8 +14,10 @@ django-cors-headers>=4.7.0
 celery>=5.3.0
 redis>=4.5.0
 # Pinned deliberately (CNT-02). The daily .github/workflows/yt-dlp-update.yml opens a bump
-# PR when a newer release ships; the CI trivy/grype gate flags known-vulnerable pins. Do
-# not rely on runtime auto-update. (Dependabot ignores yt-dlp — see .github/dependabot.yml.)
+# PR when a newer release ships. Trivy filesystem findings are advisory on PRs.
+# Publication blocks fixable HIGH or CRITICAL digest findings before tagging.
+# Grype is a local cross-check. Verify hosted required checks and provider compatibility
+# separately before relying on auto-merge. Do not rely on runtime auto-update. (Dependabot ignores yt-dlp — see .github/dependabot.yml.)
 # The [default] extra installs yt-dlp-ejs, YouTube's challenge solver, at the exact version
 # yt-dlp pins for itself — so a yt-dlp bump moves the solver with it. It needs a JS runtime;
 # the image ships Deno (see Dockerfile). Keep the extra when bumping.

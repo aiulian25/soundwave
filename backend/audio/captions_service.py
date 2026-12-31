@@ -6,7 +6,6 @@ The subtitle track URL comes from yt-dlp's metadata for a video id we control (n
 user input); it is additionally checked against a trusted-host allow-list before fetch.
 """
 
-import logging
 import re
 from urllib.parse import urlparse
 
@@ -14,7 +13,6 @@ import requests
 
 from common.ytdlp_session import youtube_session
 
-logger = logging.getLogger(__name__)
 
 # Subtitle track URLs are always YouTube/Google timedtext endpoints — allow-list them
 # as a defence-in-depth SSRF guard even though the id is server-controlled.
@@ -103,7 +101,7 @@ def fetch_captions_lrc(youtube_id, lang_pref=None):
         lang_pref: ordered language preferences (default ['en']).
 
     Returns:
-        LRC string (``[mm:ss.xx] line``) or None when unavailable/unusable.
+        LRC string or None for no usable match. Provider failures raise LyricsAPIError.
     """
     if not youtube_id:
         return None
@@ -120,8 +118,8 @@ def fetch_captions_lrc(youtube_id, lang_pref=None):
         with youtube_session(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:  # noqa: BLE001
-        logger.info('Captions fetch failed for %s: %s', youtube_id, exc)
-        return None
+        from audio.lyrics_service import LyricsAPIError
+        raise LyricsAPIError('Captions unavailable.') from exc
     if not info:
         return None
 
@@ -145,8 +143,8 @@ def fetch_captions_lrc(youtube_id, lang_pref=None):
         resp.raise_for_status()
         lrc = _json3_to_lrc(resp.json()) if fmt.get('ext') == 'json3' else _vtt_to_lrc(resp.text)
     except Exception as exc:  # noqa: BLE001
-        logger.info('Captions download/parse failed for %s: %s', youtube_id, exc)
-        return None
+        from audio.lyrics_service import LyricsAPIError
+        raise LyricsAPIError('Captions unavailable.') from exc
 
     lrc = (lrc or '').strip()
     return lrc if lrc.count('\n') + 1 >= _MIN_LINES else None

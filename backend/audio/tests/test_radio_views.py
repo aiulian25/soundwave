@@ -14,9 +14,12 @@ The degradation path for a seed with no feature_vector lives in test_radio_sonic
 Run: python manage.py test audio --settings=config.settings_test
 """
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 from unittest import mock, skipUnless
 
-from django.db import connection, connections
+from django.db import connection, connections, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.forms.models import model_to_dict
 from django.test import TestCase, TransactionTestCase
@@ -75,6 +78,32 @@ class RadioSeedOwnershipTests(TestCase):
     def setUp(self):
         self.client = APIClient()
         self.client.force_authenticate(user=self.user)
+
+    def test_long_artist_only_bounds_session_display(self):
+        audio = Audio.objects.get(owner=self.user)
+        for length in (200, 201, 500):
+            artist = 'Ș' * length
+            Audio.objects.filter(pk=audio.pk).update(artist=artist)
+            audio.refresh_from_db()
+            before = model_to_dict(audio)
+            for mode in ('track', 'sonic', 'artist'):
+                with self.subTest(mode=mode, length=length), transaction.atomic():
+                    response = self.client.post('/api/radio/start/', {
+                        'mode': mode, 'seed_youtube_id': audio.youtube_id, 'seed_channel_id': audio.channel_id,
+                    }, format='json')
+                    self.assertEqual(response.status_code, 200)
+                    result = response.json()
+                    session = result['session']
+                    title = f'Radio based on {artist}' if mode == 'artist' else audio.title
+                    self.assertEqual(session['seed_artist'], artist[:200])
+                    self.assertEqual(session['seed_title'], title[:500])
+                    self.assertEqual(session['seed_channel_id'], audio.channel_id)
+                    self.assertEqual(session['seed_youtube_id'], audio.youtube_id)
+                    self.assertEqual(session['current_youtube_id'], audio.youtube_id)
+                    self.assertEqual(result['first_track']['youtube_id'], audio.youtube_id)
+                    self.assertEqual(RadioSession.objects.get(user=self.user).played_youtube_ids, [audio.youtube_id])
+                    audio.refresh_from_db()
+                    self.assertEqual(model_to_dict(audio), before)
 
     def test_track_mode_rejects_another_users_seed(self):
         response = self.client.post(
@@ -309,6 +338,39 @@ class RadioProgressTests(TestCase):
                 self.assertNotIn(ids[1], session.get_excluded_ids())
                 recent = session.skipped_youtube_ids if skipped else session.played_youtube_ids
                 self.assertEqual(recent, [*ids[1:-1], ids[0], ids[-1]])
+
+    def test_settings_require_valid_object_and_explicit_reset(self):
+        session = RadioSession.objects.create(user=self.owner)
+        for path in ('/api/radio/settings/', '/api/v1/radio/settings/'):
+            session.liked_channels = ['a']
+            session.disliked_channels = ['b']
+            session.played_youtube_ids = list(map(str, range(12)))
+            session.skipped_youtube_ids = ['c']
+            session.save()
+            before = RadioSession.objects.values().get(pk=session.pk)
+            for payload in (
+                ['bad'], {'reset_learning': 'false'}, {'reset_learning': 'yes'},
+                {'reset_learning': None}, {'reset_learning': 1}, {'variety_level': 'bad'},
+                {'variety_level': None}, {'variety_level': False}, {'variety_level': -1},
+                {'max_history_size': 9}, {'max_history_size': 201}, {'max_history_size': None},
+                {'reset_learning': True, 'max_history_size': 10, 'variety_level': 101},
+            ):
+                with self.subTest(path=path, payload=payload):
+                    self.assertEqual(self.client.post(path, payload, format='json').status_code, 400)
+                    self.assertEqual(RadioSession.objects.values().get(pk=session.pk), before)
+            for reset, level, size in ((False, 0, 200), (True, 100, 10)):
+                result = self.client.post(path, {
+                    'reset_learning': reset, 'variety_level': str(level), 'max_history_size': str(size),
+                }, format='json')
+                self.assertEqual(result.status_code, 200)
+                session.refresh_from_db()
+                self.assertEqual((session.variety_level, session.max_history_size), (level, size))
+                self.assertEqual(result.json()["variety_level"], level)
+                self.assertEqual(self.client.get(path).json()["variety_level"], level)
+                self.assertEqual(session.liked_channels, [] if reset else ['a'])
+                self.assertEqual(session.disliked_channels, [] if reset else ['b'])
+                self.assertEqual(session.played_youtube_ids, list(map(str, range(12)))[-size:])
+                self.assertEqual(session.skipped_youtube_ids, ['c'])
 
     def test_shrinking_history_and_resetting_learning_preserve_totals(self):
         session = RadioSession.objects.create(user=self.owner)
@@ -657,3 +719,78 @@ class ConcurrentNextTrackTests(TransactionTestCase):
         self.assertEqual(sorted(returned), [('TRACK_A', 1), ('TRACK_B', 2)])
         self.assertEqual(sorted(RadioSession.objects.get(user=user).played_youtube_ids), ['TRACK_A', 'TRACK_B'])
 
+
+
+class RadioLikeTransactionTests(TransactionTestCase):
+    def setUp(self):
+        self.owner = Account.objects.create_user('feedback_order', 'feedback_order@test.local')
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+        make_audio(self.owner, 'first')
+        make_audio(self.owner, 'second', channel_id='UC_other')
+        self.session = RadioSession.objects.create(
+            user=self.owner, mode='recent', current_youtube_id='first', played_youtube_ids=['first'],
+            liked_channels=['prior'], disliked_channels=['UC_radio'],
+        )
+
+    def like(self, client):
+        return client.post('/api/radio/like/', {'youtube_id': 'first', 'feedback_type': 'played'}, format='json')
+
+    def test_insert_failure_rolls_back_learning(self):
+        with mock.patch.object(RadioTrackFeedback.objects, 'create', side_effect=RuntimeError('insert failed')):
+            with self.assertRaisesRegex(RuntimeError, 'insert failed'):
+                self.like(self.client)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.liked_channels, ['prior'])
+        self.assertEqual(self.session.disliked_channels, ['UC_radio'])
+        self.assertFalse(RadioTrackFeedback.objects.exists())
+
+    def like_during(self, action):
+        pids = Queue()
+
+        def submit():
+            try:
+                client = APIClient()
+                client.force_authenticate(self.owner)
+                with connection.cursor() as cursor:
+                    cursor.execute('SELECT pg_backend_pid()')
+                    pids.put(cursor.fetchone()[0])
+                return self.like(client)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(1) as pool:
+            with transaction.atomic(), connection.cursor() as cursor:
+                self.assertEqual(action().status_code, 200)
+                pending = pool.submit(submit)
+                worker = pids.get(timeout=5)
+                deadline = time.monotonic() + 5
+                while True:
+                    cursor.execute('SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))', [worker])
+                    if cursor.fetchone()[0]:
+                        break
+                    if pending.done() or time.monotonic() >= deadline:
+                        self.fail('Feedback did not overlap the uncommitted radio update')
+                    time.sleep(0.01)
+            return pending.result(timeout=5)
+
+    @skipUnless(connection.vendor == 'postgresql', 'Requires row locks')
+    def test_like_after_next_rechecks_current_track(self):
+        response = self.like_during(lambda: self.client.get('/api/radio/next/'))
+        self.assertEqual(response.status_code, 409)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.current_youtube_id, 'second')
+        self.assertEqual(self.session.liked_channels, ['prior'])
+        self.assertFalse(RadioTrackFeedback.objects.exists())
+
+    @skipUnless(connection.vendor == 'postgresql', 'Requires row locks')
+    def test_like_after_reset_cannot_restore_prior_learning(self):
+        response = self.like_during(lambda: self.client.post(
+            '/api/radio/settings/', {'reset_learning': True}, format='json',
+        ))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'message': 'Feedback recorded', 'learning_applied': True})
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.liked_channels, ['UC_radio'])
+        self.assertEqual(self.session.disliked_channels, [])
+        self.assertEqual(RadioTrackFeedback.objects.get().youtube_id, 'first')

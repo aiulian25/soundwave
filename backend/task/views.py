@@ -1,5 +1,6 @@
 """Task API views"""
 
+from celery import states
 from celery.result import AsyncResult
 from rest_framework import status
 from rest_framework.response import Response
@@ -35,8 +36,13 @@ class TaskDetailView(ApiBaseView):
         """Get task status"""
         result = AsyncResult(task_id)
 
-        return Response({
-            'task_id': task_id,
-            'status': result.status,
-            'result': result.result if result.ready() else None
-        })
+        state = result.status
+        payload = None
+        if state == states.SUCCESS:
+            payload = result.result
+        elif state == states.FAILURE:
+            payload = {'code': 'task_failed', 'summary': 'Task failed.'}
+        elif state == states.REVOKED:
+            payload = {'code': 'task_revoked', 'summary': 'Task revoked.'}
+
+        return Response({'task_id': task_id, 'status': state, 'result': payload})

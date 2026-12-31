@@ -4,19 +4,24 @@ Work goes in a dedicated folder on the cache volume rather than /tmp, which is a
 in production, and nothing here ever touches source media.
 """
 
+import errno
 import logging
+from contextlib import ExitStack
+from threading import Lock
+from uuid import uuid4
 import shutil
-import tempfile
 import time
-from contextlib import suppress
 from pathlib import Path
 
 from django.conf import settings
-from django.core.cache import cache
+from django.core.cache import cache, caches
+from django.core.cache.backends.redis import RedisCache
 from django.db import transaction
 from django.http import FileResponse
 
 from audio.models_export import STATUS_CANCELED, STATUS_EXPIRED, STATUS_FAILED, ExportJob
+from common.scratch import EXPORT, create_workspace, discard_workspace, managed_workspaces
+from config.settings import validate_scratch_roots
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +30,7 @@ _FLAC_BYTES_PER_SECOND = 176_400
 _MP3_BYTES_PER_SECOND = {'high': 40_000, 'medium': 24_000, 'low': 16_000}
 _WORST_MP3_BYTES_PER_SECOND = _MP3_BYTES_PER_SECOND['high']
 
+MAX_EXPORT_TRACKS = 50
 SYNC_SLOT = 'sync'
 JOB_SLOT = 'job'
 _SLOT_KEY = 'export_slot:{group}:{index}'
@@ -55,17 +61,29 @@ def estimated_export_bytes(tracks, target_format, quality):
 
 
 def scratch_root():
+    # A previously safe mount can be replaced while a worker is alive.
+    validate_scratch_roots(
+        settings.EXPORT_SCRATCH_DIR, settings.FILE_UPLOAD_TEMP_DIR, settings.MEDIA_ROOT, settings.DATA_DIR,
+    )
     root = Path(settings.EXPORT_SCRATCH_DIR)
     root.mkdir(parents=True, exist_ok=True)
     return root
 
 
-def refuse_if_no_room(estimated_bytes):
+def check_playlist_budget(tracks, options):
+    sizes = [_track_estimate(track, options['format'], options['quality']) for track in tracks]
+    estimated = sum(sizes)
+    # The last converted file can still be on disk while its ZIP entry is written.
+    refuse_if_no_room(estimated, temporary_bytes=max(sizes, default=0))
+    return estimated
+
+
+def refuse_if_no_room(estimated_bytes, *, temporary_bytes=0):
     """Admission from an estimate; refuse_if_over_cap holds the real output to the same cap."""
     if estimated_bytes > settings.EXPORT_MAX_BYTES:
         raise ExportRefused(413, TOO_LARGE_MESSAGE)
     free_bytes = shutil.disk_usage(scratch_root()).free
-    if free_bytes < estimated_bytes + settings.EXPORT_MIN_FREE_BYTES:
+    if free_bytes < estimated_bytes + temporary_bytes + settings.EXPORT_MIN_FREE_BYTES:
         raise ExportRefused(507, 'There is not enough free space for this export right now.')
 
 
@@ -76,26 +94,18 @@ def refuse_if_over_cap(actual_bytes):
 
 
 def new_scratch_dir():
-    return Path(tempfile.mkdtemp(dir=scratch_root()))
+    return create_workspace(scratch_root(), EXPORT)
 
 
-def remove_scratch_dir(path):
+def remove_scratch_dir(path, *, orphan=False):
     """Return True only when the directory is gone. Never remove source media."""
     try:
-        target = Path(path).resolve()
-        if scratch_root().resolve() not in target.parents:
-            logger.error('[Export] Refused to remove %s: outside the scratch folder', target)
-            return False
-        # A previous attempt may have removed the directory, or just one child.
-        with suppress(FileNotFoundError):
-            shutil.rmtree(target)
-        try:
-            target.lstat()
-        except FileNotFoundError:
-            return True
-    except OSError as error:
-        logger.warning('[Export] Could not remove %s: %s', path, error)
-    return False
+        root = scratch_root()
+    except (OSError, ValueError) as error:
+        logger.warning('[Export] Skipping scratch cleanup: %s', error)
+        return False
+    cutoff = time.time() - _ORPHAN_SCRATCH_AGE_SECONDS if orphan else None
+    return discard_workspace(root, Path(path), EXPORT, older_than=cutoff)
 
 
 def cleanup_job_after_commit(job_id, worker_dir=None):
@@ -112,19 +122,54 @@ def cleanup_job_after_commit(job_id, worker_dir=None):
                 return
             if worker_dir and str(worker_dir) != job.scratch_dir:
                 return
+            # Ownership is ambiguous if a second job still references this workspace.
+            if ExportJob.objects.exclude(pk=job_id).filter(scratch_dir=job.scratch_dir).exists():
+                return
             if remove_scratch_dir(job.scratch_dir):
                 ExportJob.objects.filter(pk=job_id, scratch_dir=job.scratch_dir).update(scratch_dir='')
 
     transaction.on_commit(cleanup)
 
 
+_lease_lock = Lock()
+_RELEASE = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
+
+
+def reserve(key, lifetime_seconds):
+    token = uuid4().hex
+    with _lease_lock:
+        if cache.add(key, token, timeout=lifetime_seconds):
+            return key, token
+    return None
+
+
+def release_slot(lease):
+    key, token = lease
+    backend = caches['default']
+    if isinstance(backend, RedisCache):
+        client = backend._cache
+        physical = backend.make_and_validate_key(key)
+        client.get_client(physical, write=True).eval(_RELEASE, 1, physical, client._serializer.dumps(token))
+    else:
+        # The local-memory test backend shares this lock with reserve().
+        with _lease_lock:
+            if backend.get(key) == token:
+                backend.delete(key)
+
+
 def take_slot(group, capacity, lifetime_seconds):
-    """A key to hand back to release_slot, or None when every slot is taken. Slots expire, so a
+    """A lease to hand back to release_slot, or None when every slot is taken. Slots expire, so a
     killed process cannot hold one forever."""
     for index in range(capacity):
         key = _SLOT_KEY.format(group=group, index=index)
-        if cache.add(key, True, timeout=lifetime_seconds):
-            return key
+        lease = reserve(key, lifetime_seconds)
+        if lease:
+            return lease
     return None
 
 
@@ -133,15 +178,36 @@ def slot_taken(group, capacity):
     return any(cache.get(_SLOT_KEY.format(group=group, index=index)) is not None for index in range(capacity))
 
 
-def release_slot(key):
-    cache.delete(key)
-
-
 def take_sync_slot():
     key = take_slot(SYNC_SLOT, settings.EXPORT_MAX_SYNC, settings.EXPORT_SLOT_LIFETIME_SECONDS)
     if key is None:
         raise ExportRefused(429, 'The server is busy with other exports. Please try again shortly.')
     return key
+
+
+def start_export(stack):
+    stack.callback(release_slot, take_sync_slot())
+    scratch = new_scratch_dir()
+    stack.callback(remove_scratch_dir, scratch)
+    return scratch
+
+
+def stream_export(stack, path, content_type, headers):
+    stream = stack.enter_context(open(path, 'rb'))
+    resources = ExitStack()
+    response = ScratchFileResponse(
+        stream, as_attachment=True, filename=path.name, content_type=content_type,
+        headers=headers, cleanup=resources.close,
+    )
+    # Transfer file, scratch and leases only once all response setup has succeeded.
+    resources.enter_context(stack.pop_all())
+    return response
+
+
+def storage_failure(error):
+    if error.errno == errno.ENOSPC:
+        return ExportRefused(507, 'The server ran out of space during this export.')
+    return ExportRefused(500, 'Could not prepare the export file.')
 
 
 class ScratchFileResponse(FileResponse):
@@ -156,18 +222,23 @@ class ScratchFileResponse(FileResponse):
         self._cleanup = cleanup
 
     def close(self):
-        super().close()
-        cleanup, self._cleanup = self._cleanup, None
-        if cleanup:
-            cleanup()
+        try:
+            super().close()
+        finally:
+            cleanup, self._cleanup = self._cleanup, None
+            if cleanup:
+                cleanup()
 
 
 def removable_orphan_dirs(known_dirs, now=None):
     """Scratch folders no job claims that are too old to belong to a running request."""
-    now = now or time.time()
-    return [
-        entry for entry in scratch_root().iterdir()
-        if entry.is_dir()
-        and str(entry) not in known_dirs
-        and now - entry.stat().st_mtime > _ORPHAN_SCRATCH_AGE_SECONDS
-    ]
+    cutoff = (time.time() if now is None else now) - _ORPHAN_SCRATCH_AGE_SECONDS
+    claimed = {Path(path) for path in known_dirs}
+    try:
+        return [
+            path for path in managed_workspaces(scratch_root(), EXPORT, older_than=cutoff)
+            if path not in claimed
+        ]
+    except (OSError, ValueError) as error:
+        logger.warning('[Export] Skipping scratch sweep: %s', error)
+        return []

@@ -6,6 +6,17 @@ from audio.models import Audio
 from audio.radio_features import ENERGY_CURVES
 
 
+class RadioSettingsSerializer(serializers.Serializer):
+    variety_level = serializers.IntegerField(required=False, min_value=0, max_value=100)
+    max_history_size = serializers.IntegerField(required=False, min_value=10, max_value=200)
+    reset_learning = serializers.BooleanField(required=False)
+
+    def validate_reset_learning(self, value):
+        if 'reset_learning' in self.initial_data and not isinstance(self.initial_data['reset_learning'], bool):
+            raise serializers.ValidationError('Expected a JSON boolean.')
+        return value
+
+
 class RadioSessionSerializer(serializers.ModelSerializer):
     """Serializer for radio session data"""
     

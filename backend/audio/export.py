@@ -151,32 +151,24 @@ def _artwork_source(audio, artwork_url):
     return artwork_url or audio.cover_art_url or audio.thumbnail_url
 
 
-def _kept_artwork(audio):
-    from audio.artwork_archive import archive_track_artwork
-    from audio.artwork_images import InvalidArtworkImage, load_artwork_image
-
-    artwork = archive_track_artwork(audio)
-    if artwork is None:
-        return None
-    try:
-        return load_artwork_image(artwork)[0]
-    except InvalidArtworkImage:
-        return None
-
-
-def _fetch_cover_art(audio, artwork_url):
+def _fetch_cover_art(audio, artwork_url, artwork_id=None):
     # Lazy import avoids an import cycle (audio.views imports this module's export core).
     from audio.views import is_safe_artwork_url
     from audio.artwork_images import InvalidArtworkImage, MAX_ARTWORK_BYTES, decoded_mime_type
     from common.safe_http import FetchRefused, fetch_public_url
     import requests
 
-    if not artwork_url:
-        kept = _kept_artwork(audio)
-        if kept is not None:
-            return kept
+    from audio.artwork_archive import TRACK, usable_artwork
+    from audio.models_artwork import Artwork
 
+    selected = usable_artwork(TRACK, audio, artwork_id=artwork_id, url=None if artwork_id else artwork_url)
+    if selected:
+        return selected[1]
+    if artwork_id:
+        return None
     art_url = _artwork_source(audio, artwork_url)
+    if not artwork_url and art_url and Artwork.objects.filter(audio=audio, url=art_url, local_path='').exists():
+        return None
     if not art_url or not is_safe_artwork_url(art_url):
         return None
     try:
@@ -189,7 +181,7 @@ def _fetch_cover_art(audio, artwork_url):
 
 
 def export_track_to_file(audio, target_format, quality, output_dir, *,
-                         embed_lyrics=True, embed_artwork=True, artwork_url='', filename=None):
+                         embed_lyrics=True, embed_artwork=True, artwork_url='', artwork_id=None, filename=None):
     """Convert one Audio into output_dir as target_format with metadata embedded.
 
     Returns the written file with warnings for anything requested that it does not contain.
@@ -205,21 +197,22 @@ def export_track_to_file(audio, target_format, quality, output_dir, *,
     convert_audio(source_path, target_format, quality, output_path)
 
     plain_lyrics, synced_lyrics = _load_lyrics(audio) if embed_lyrics else (None, None)
-    cover_art_data = _fetch_cover_art(audio, artwork_url) if embed_artwork else None
+    cover_art_data = _fetch_cover_art(audio, artwork_url, artwork_id) if embed_artwork else None
 
     warnings = []
-    if embed_artwork and _artwork_source(audio, artwork_url) and not cover_art_data:
+    if embed_artwork and (artwork_id or _artwork_source(audio, artwork_url)) and not cover_art_data:
         warnings.append(WARNING_ARTWORK_UNAVAILABLE)
 
     from audio.tag_writer import write_metadata_to_file
+    # Untouched downloads may already have tags absent from the catalog.
+    fields = {key: getattr(audio, key) for key in ('artist', 'album', 'year', 'genre', 'track_number')}
+    if not audio.metadata_updated:
+        fields['artist'] = audio.artist or audio.channel_name
+        fields = {key: value for key, value in fields.items() if value}
     tags_written = write_metadata_to_file(
         file_path=str(output_path),
         title=audio.title,
-        artist=audio.artist or audio.channel_name,
-        album=audio.album,
-        year=audio.year,
-        genre=audio.genre,
-        track_number=audio.track_number,
+        **fields,
         cover_art_data=cover_art_data,
         lyrics=plain_lyrics,
         synced_lyrics=synced_lyrics,
@@ -237,12 +230,15 @@ class ZipOutcome:
     warnings: list = field(default_factory=list)
 
 
-def exportable_playlist_tracks(playlist):
+def exportable_playlist_tracks(playlist, limit):
     """The playlist's downloaded tracks, in playlist order."""
-    from playlist.models import PlaylistItem
-
-    items = PlaylistItem.objects.filter(playlist=playlist).select_related('audio').order_by('position')
-    return [item.audio for item in items if item.audio and item.audio.file_path]
+    tracks = []
+    for item in playlist.ordered_items().iterator(chunk_size=64):
+        if item.audio.downloaded:
+            tracks.append(item.audio)
+            if len(tracks) > limit:
+                break
+    return tracks
 
 
 def _unique_zip_arcname(audio, target_format, used_names):
@@ -305,15 +301,15 @@ def write_playlist_zip(tracks, options, work_dir, title, *, still_wanted=None, r
                 # Measured after conversion and embedding: estimates only decided whether to start.
                 entry_bytes = _zip_entry_bytes(arcname, exported.path.stat().st_size)
                 if committed_bytes + entry_bytes > settings.EXPORT_MAX_BYTES:
-                    exported.path.unlink(missing_ok=True)
                     outcome.omitted.extend({'title': track.title, 'reason': OMITTED_TOO_LARGE} for track in tracks[done:])
                     break
                 archive.write(exported.path, arcname=arcname)
                 committed_bytes += entry_bytes
-                exported.path.unlink(missing_ok=True)
                 outcome.exported_count += 1
                 if exported.warnings:
                     outcome.warnings.append({'file': arcname, 'warnings': list(exported.warnings)})
+            finally:
+                (tracks_dir / arcname).unlink(missing_ok=True)
             if report_progress:
                 report_progress(done + 1)
 

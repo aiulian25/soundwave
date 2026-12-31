@@ -5,7 +5,9 @@ from rest_framework import serializers, status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from download.broker_room import download_message_room
-from download.claims import QueueLimitReached, queue_requested_downloads, requeue_for_manual_retry
+from download.claims import (
+    QueueLimitReached, dispatch_download_after_commit, queue_requested_downloads, requeue_for_manual_retry,
+)
 from download.cookie_health import cookie_health
 from download.models import DownloadQueue
 from download.serializers import DownloadQueueSerializer, AddToDownloadSerializer
@@ -75,56 +77,54 @@ class DownloadListView(ApiBaseView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+def _failed_download_id(request):
+    """Only an empty body or object selects every failed download."""
+    data = request.data
+    if 'id' in request.query_params or not isinstance(data, dict) or set(data) - {'id'}:
+        raise serializers.ValidationError({'id': 'Send one id in the request body or an empty object for all.'})
+    if 'id' not in data:
+        return None
+
+    # Form fields are strings. Reject repeated or blank fields before any coercion.
+    value = data['id']
+    if hasattr(data, 'getlist') and len(data.getlist('id')) == 1 and isinstance(value, str):
+        if value.isascii() and value.isdecimal() and len(value) <= 19:
+            value = int(value)
+    # The queue primary key is a BigAutoField. JSON booleans are not IDs.
+    if type(value) is not int or not 1 <= value <= 2**63 - 1:
+        raise serializers.ValidationError({'id': 'Expected a positive integer download ID.'})
+    return value
+
+
+def _failed_download_not_found():
+    return Response({'error': 'Download not found or not failed'}, status=status.HTTP_404_NOT_FOUND)
+
+
 class RetryFailedView(ApiBaseView):
     """Retry failed downloads"""
-    
+
     def post(self, request):
-        """Retry all failed downloads or a specific one"""
-        download_id = request.data.get('id')
-        
-        if download_id:
-            # Retry specific download
-            try:
-                download = DownloadQueue.objects.get(
-                    id=download_id,
-                    owner=request.user,
-                    status='failed'
-                )
-                requeue_for_manual_retry(download)
+        """Retry all failed downloads or a specific one."""
+        download_id = _failed_download_id(request)
+        failed = DownloadQueue.objects.filter(owner=request.user, status='failed')
+        if download_id is not None:
+            failed = failed.filter(pk=download_id)
 
-                from task.tasks import download_audio_task
-                download_audio_task.delay(download.id)
+        # Keep per-row progress if publication fails partway through a bulk request.
+        message_room = 1 if download_id is not None else download_message_room()
+        count = 0
+        for download in failed.only('id', 'owner_id'):
+            if not requeue_for_manual_retry(download):
+                continue
+            if count < message_room:
+                dispatch_download_after_commit(download.pk)
+            count += 1
 
-                return Response({
-                    'detail': 'Download queued for retry',
-                    'id': download.id
-                })
-            except DownloadQueue.DoesNotExist:
-                return Response(
-                    {'error': 'Download not found or not failed'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
-        else:
-            # Retry all failed downloads
-            failed = DownloadQueue.objects.filter(
-                owner=request.user,
-                status='failed'
-            )
-            
-            from task.tasks import download_audio_task
-
-            message_room = download_message_room()
-            count = 0
-            for download in failed:
-                requeue_for_manual_retry(download)
-                if count < message_room:
-                    download_audio_task.delay(download.id)
-                count += 1
-            
-            return Response({
-                'detail': f'Queued {count} downloads for retry',
-                'count': count
-            })
+        if download_id is not None:
+            if not count:
+                return _failed_download_not_found()
+            return Response({'detail': 'Download queued for retry', 'id': download_id})
+        return Response({'detail': f'Queued {count} downloads for retry', 'count': count})
 
 
 class IgnoreFailedView(ApiBaseView):
@@ -138,28 +138,14 @@ class IgnoreFailedView(ApiBaseView):
 
     def post(self, request):
         """Ignore all failed downloads, or a specific one by id."""
-        download_id = request.data.get('id')
+        download_id = _failed_download_id(request)
+        failed = DownloadQueue.objects.filter(owner=request.user, status='failed')
+        if download_id is not None:
+            if not failed.filter(pk=download_id).update(status='ignored'):
+                return _failed_download_not_found()
+            return Response({'detail': 'Download dismissed', 'id': download_id})
 
-        if download_id:
-            try:
-                download = DownloadQueue.objects.get(
-                    id=download_id,
-                    owner=request.user,
-                    status='failed',
-                )
-            except DownloadQueue.DoesNotExist:
-                return Response(
-                    {'error': 'Download not found or not failed'},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
-            download.status = 'ignored'
-            download.save(update_fields=['status'])
-            return Response({'detail': 'Download dismissed', 'id': download.id})
-
-        count = DownloadQueue.objects.filter(
-            owner=request.user,
-            status='failed',
-        ).update(status='ignored')
+        count = failed.update(status='ignored')
         return Response({'detail': f'Dismissed {count} downloads', 'count': count})
 
 

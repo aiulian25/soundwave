@@ -3,6 +3,8 @@ Write metadata tags to audio files using mutagen
 Supports MP3 (ID3), M4A/MP4 (MP4Tags), OGG, FLAC, etc.
 """
 
+from io import BytesIO
+from PIL import Image
 import logging
 import os
 import requests
@@ -19,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 try:
     from mutagen.mp3 import MP3
+    from mutagen.wave import WAVE
     from mutagen.mp4 import MP4, MP4Cover
     from mutagen.oggopus import OggOpus
     from mutagen.oggvorbis import OggVorbis
@@ -78,14 +81,34 @@ def parse_lrc_to_synced_lyrics(lrc_text: str) -> list:
     return [(event.text, event.time_ms) for event in parse_lrc(lrc_text)]
 
 
+_OMITTED = object()
+
+
+def _write_fields(tags, keys, values):
+    """An omitted argument preserves a tag. An explicit blank or null removes it."""
+    for key, value in zip(keys, values):
+        if value is _OMITTED:
+            continue
+        if value is None or value == '':
+            if key in tags:
+                del tags[key]
+        elif key == 'trkn':
+            tags[key] = [(value, 0)]
+        else:
+            tags[key] = [str(value)]
+
+
+_COMMENT_KEYS = ('title', 'artist', 'album', 'date', 'genre', 'tracknumber')
+
+
 def write_metadata_to_file(
     file_path: str,
-    title: Optional[str] = None,
-    artist: Optional[str] = None,
-    album: Optional[str] = None,
-    year: Optional[int] = None,
-    genre: Optional[str] = None,
-    track_number: Optional[int] = None,
+    title=_OMITTED,
+    artist=_OMITTED,
+    album=_OMITTED,
+    year=_OMITTED,
+    genre=_OMITTED,
+    track_number=_OMITTED,
     cover_art_url: Optional[str] = None,
     cover_art_data: Optional[bytes] = None,
     lyrics: Optional[str] = None,
@@ -133,8 +156,8 @@ def write_metadata_to_file(
         cover_data = download_cover_art(cover_art_url)
     
     try:
-        if ext == '.mp3':
-            return _write_mp3_tags(full_path, title, artist, album, year, genre, track_number, cover_data, lyrics, synced_lyrics)
+        if ext in ('.mp3', '.wav'):
+            return _write_id3_tags(full_path, title, artist, album, year, genre, track_number, cover_data, lyrics, synced_lyrics)
         elif ext in ['.m4a', '.mp4', '.aac']:
             return _write_mp4_tags(full_path, title, artist, album, year, genre, track_number, cover_data, lyrics)
         elif ext == '.ogg':
@@ -151,7 +174,7 @@ def write_metadata_to_file(
         return False
 
 
-def _write_mp3_tags(
+def _write_id3_tags(
     file_path: Path,
     title: Optional[str],
     artist: Optional[str],
@@ -163,38 +186,22 @@ def _write_mp3_tags(
     lyrics: Optional[str] = None,
     synced_lyrics: Optional[str] = None,
 ) -> bool:
-    """Write ID3 tags to MP3 file"""
-    try:
-        audio = MP3(file_path)
-    except Exception:
-        audio = MP3()
-    
-    # Create ID3 tag if it doesn't exist
-    try:
+    audio = WAVE(file_path) if file_path.suffix.lower() == '.wav' else MP3(file_path)
+    if audio.tags is None:
         audio.add_tags()
-    except Exception:
-        pass  # Tags already exist
-    
-    if title:
-        audio.tags.add(TIT2(encoding=3, text=title))
-    if artist:
-        audio.tags.add(TPE1(encoding=3, text=artist))
-    if album:
-        audio.tags.add(TALB(encoding=3, text=album))
-    if year:
-        audio.tags.add(TDRC(encoding=3, text=str(year)))
-    if genre:
-        audio.tags.add(TCON(encoding=3, text=genre))
-    if track_number:
-        audio.tags.add(TRCK(encoding=3, text=str(track_number)))
-    
-    # Add cover art
+    for frame, value in zip((TIT2, TPE1, TALB, TDRC, TCON, TRCK),
+                            (title, artist, album, year, genre, track_number)):
+        if value is _OMITTED:
+            continue
+        audio.tags.delall(frame.__name__)
+        if value is not None and value != '':
+            audio.tags.add(frame(encoding=3, text=str(value)))
+
     if cover_data:
-        # Detect image type
-        mime_type = 'image/jpeg'
-        if cover_data[:8] == b'\x89PNG\r\n\x1a\n':
-            mime_type = 'image/png'
-        
+        mime_type = decoded_mime_type(cover_data)
+        for old in audio.tags.getall('APIC'):
+            if old.type == 3:
+                del audio.tags[old.HashKey]
         audio.tags.add(APIC(
             encoding=3,
             mime=mime_type,
@@ -244,33 +251,20 @@ def _write_mp4_tags(
     """Write MP4/M4A tags"""
     audio = MP4(file_path)
     
-    if title:
-        audio['\xa9nam'] = [title]  # Title
-    if artist:
-        audio['\xa9ART'] = [artist]  # Artist
-    if album:
-        audio['\xa9alb'] = [album]  # Album
-    if year:
-        audio['\xa9day'] = [str(year)]  # Year
-    if genre:
-        audio['\xa9gen'] = [genre]  # Genre
-    if track_number:
-        audio['trkn'] = [(track_number, 0)]  # Track number
-    
-    # Add lyrics
+    _write_fields(audio, ('©nam', '©ART', '©alb', '©day', '©gen', 'trkn'), (title, artist, album, year, genre, track_number))
     if lyrics:
         audio['\xa9lyr'] = [lyrics]
     
     # Add cover art
     if cover_data:
-        # Determine image format
-        if cover_data[:3] == b'\xff\xd8\xff':
-            img_format = MP4Cover.FORMAT_JPEG
-        elif cover_data[:8] == b'\x89PNG\r\n\x1a\n':
-            img_format = MP4Cover.FORMAT_PNG
-        else:
-            img_format = MP4Cover.FORMAT_JPEG
-        
+        mime = decoded_mime_type(cover_data)
+        if mime == 'image/webp':
+            with Image.open(BytesIO(cover_data)) as image:
+                converted = BytesIO()
+                image.save(converted, format='PNG')
+                cover_data = converted.getvalue()
+            mime = 'image/png'
+        img_format = MP4Cover.FORMAT_PNG if mime == 'image/png' else MP4Cover.FORMAT_JPEG
         audio['covr'] = [MP4Cover(cover_data, imageformat=img_format)]
     
     audio.save()
@@ -289,18 +283,7 @@ def _write_ogg_tags(
     lyrics: Optional[str] = None,
 ) -> bool:
     """Write Vorbis comments to an opened Ogg file; Vorbis and Opus share the comment format"""
-    if title:
-        audio['title'] = [title]
-    if artist:
-        audio['artist'] = [artist]
-    if album:
-        audio['album'] = [album]
-    if year:
-        audio['date'] = [str(year)]
-    if genre:
-        audio['genre'] = [genre]
-    if track_number:
-        audio['tracknumber'] = [str(track_number)]
+    _write_fields(audio, _COMMENT_KEYS, (title, artist, album, year, genre, track_number))
     if lyrics:
         audio['lyrics'] = [lyrics]
     
@@ -324,20 +307,7 @@ def _write_flac_tags(
     """Write tags to FLAC file"""
     audio = FLAC(file_path)
     
-    if title:
-        audio['title'] = [title]
-    if artist:
-        audio['artist'] = [artist]
-    if album:
-        audio['album'] = [album]
-    if year:
-        audio['date'] = [str(year)]
-    if genre:
-        audio['genre'] = [genre]
-    if track_number:
-        audio['tracknumber'] = [str(track_number)]
-    
-    # Add lyrics (Vorbis comment)
+    _write_fields(audio, _COMMENT_KEYS, (title, artist, album, year, genre, track_number))
     if lyrics:
         audio['lyrics'] = [lyrics]
     
@@ -355,12 +325,7 @@ def _write_flac_tags(
         picture.desc = 'Cover'
         picture.data = cover_data
         
-        # Detect image type
-        if cover_data[:8] == b'\x89PNG\r\n\x1a\n':
-            picture.mime = 'image/png'
-        else:
-            picture.mime = 'image/jpeg'
-        
+        picture.mime = decoded_mime_type(cover_data)
         audio.add_picture(picture)
     
     audio.save()

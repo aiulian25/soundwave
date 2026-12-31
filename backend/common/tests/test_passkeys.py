@@ -7,12 +7,15 @@ import hashlib
 import json
 import secrets
 import struct
+from unittest import mock
 
 import cbor2
 import pyotp
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from django.core.cache import cache
+from django.db import DatabaseError
+from django.db.models import QuerySet
 from django.test import Client, TestCase, override_settings
 from rest_framework.authtoken.models import Token
 from webauthn.helpers import bytes_to_base64url
@@ -375,6 +378,24 @@ class RemovalTests(PasskeyTestCase):
         response = admin_session.post(f'/api/user/admin/users/{self.user.pk}/reset_2fa/')
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(self.sign_in(authenticator).status_code, 401)
+
+    def test_failed_passkey_removal_rolls_back_the_entire_admin_reset(self):
+        authenticator = self.enrol()
+        secret = encrypt_secret(generate_totp_secret())
+        Account.objects.filter(pk=self.user.pk).update(
+            two_factor_enabled=True, two_factor_secret=secret, backup_codes=['stored-code'],
+        )
+        admin_session = Client()
+        admin_session.force_login(Account.objects.create_superuser('admin', 'admin@test.local', PASSWORD))
+        with mock.patch.object(QuerySet, 'delete', side_effect=DatabaseError('synthetic')), \
+                self.assertRaises(DatabaseError):
+            admin_session.post(f'/api/v1/user/admin/users/{self.user.pk}/reset_2fa/')
+
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.two_factor_enabled)
+        self.assertEqual(self.user.two_factor_secret, secret)
+        self.assertEqual(self.user.backup_codes, ['stored-code'])
+        self.assertEqual(self.sign_in(authenticator).status_code, 200)
 
 
 class AvailabilityTests(PasskeyTestCase):

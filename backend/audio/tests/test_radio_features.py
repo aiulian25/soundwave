@@ -136,6 +136,20 @@ class RadioModeViewTests(TestCase):
             published_date=timezone.now(), feature_vector=vector, energy=energy,
         )
 
+    def test_mix_openers_choose_marked_and_underplayed_tracks(self):
+        marked = self._audio('marked', [], 0.5)
+        popular = self._audio('popular', [], 0.5)
+        rare = self._audio('rare', [], 0.5)
+        Audio.objects.filter(pk=marked.pk).update(is_favorite=True)
+        Audio.objects.filter(pk=popular.pk).update(play_count=100)
+        Audio.objects.filter(pk=rare.pk).update(play_count=2)
+        for mode, expected in [('favorites', marked), ('discovery', rare)]:
+            result = self.client.post('/api/radio/start/', {'mode': mode}, format='json')
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()['first_track']['youtube_id'], expected.youtube_id)
+            # Leave only the twice-played track eligible for Discovery.
+            Audio.objects.filter(pk=marked.pk).update(play_count=3)
+
     def test_sonic_radio_returns_owner_scoped_neighbor(self):
         self._audio('SEED', [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], 0.5)
         self._audio('NEAR', [0.5, 0.5, 0.5, 0.5, 0.5, 0.55], 0.5, channel='other')

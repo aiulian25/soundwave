@@ -76,8 +76,12 @@ class UserDetailSerializer(serializers.ModelSerializer):
 
 class UserCreateSerializer(serializers.ModelSerializer):
     """Create new user (admin only)"""
-    password = serializers.CharField(write_only=True, required=True, style={'input_type': 'password'})
-    password_confirm = serializers.CharField(write_only=True, required=True, style={'input_type': 'password'})
+    password = serializers.CharField(
+        write_only=True, required=True, trim_whitespace=False, style={'input_type': 'password'},
+    )
+    password_confirm = serializers.CharField(
+        write_only=True, required=True, trim_whitespace=False, style={'input_type': 'password'},
+    )
     
     class Meta:
         model = Account

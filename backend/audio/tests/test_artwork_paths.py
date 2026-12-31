@@ -207,6 +207,8 @@ class EmbedEntryTests(ArtworkBoundaryTestCase):
             'other own track': self.stored_artwork('other.png', audio=other_audio).pk,
             'missing': 999999,
             'not a number': 'abc',
+            'zero': 0,
+            'null': None,
         }
         with patch(EMBED_DELAY) as delay:
             for label, artwork_id in cases.items():
@@ -247,6 +249,7 @@ class EmbedExecutionTests(ArtworkBoundaryTestCase):
         cover = image_bytes()
         artwork = self.stored_artwork(content=cover)
         embed_artwork_in_audio(self.audio.pk, artwork.pk)
+        self.audio.refresh_from_db()
         embedded = ID3TagService().extract_cover_art(str(self.media_root / self.audio.file_path))
         self.assertEqual(embedded, cover)
 
@@ -257,6 +260,32 @@ class EmbedExecutionTests(ArtworkBoundaryTestCase):
                 with patch(TAG_WRITER, return_value=True) as writer:
                     embed_artwork_in_audio(self.audio.pk, artwork.pk)
                 self.assertEqual(writer.call_args.args[2], mime_type)
+
+    def test_automatic_embedding_skips_missing_stale_and_invalid_images(self):
+        marker = self.artwork_row('', priority=20)
+        self.artwork_row('artwork/missing.png', priority=19)
+        invalid = self.stored_artwork('broken.png', content=b'invalid', priority=18)
+        with patch(TAG_WRITER) as writer:
+            embed_artwork_in_audio(self.audio.pk)
+            writer.assert_not_called()
+
+        thumbnail = image_bytes(size=(12, 12))
+        row = self.stored_artwork('thumbnail.png', content=thumbnail, priority=10)
+        row.artwork_type = 'audio_thumbnail'
+        row.save()
+        with patch(TAG_WRITER) as writer:
+            for explicit in (marker.pk, invalid.pk, 0):
+                embed_artwork_in_audio(self.audio.pk, explicit)
+            writer.assert_not_called()
+        with patch('common.safe_http.fetch_public_url') as fetch:
+            embed_artwork_in_audio(self.audio.pk)
+            self.audio.refresh_from_db()
+            path = str(self.media_root / self.audio.file_path)
+            self.assertEqual(ID3TagService().extract_cover_art(path), thumbnail)
+            self.assertEqual(self.client.get(f'/api/audio/{self.audio.youtube_id}/artwork/').content, thumbnail)
+            fetch.assert_not_called()
+        marker.refresh_from_db()
+        self.assertEqual(marker.local_path, '')
 
     def test_best_artwork_selection_still_embeds(self):
         self.stored_artwork('low.png', priority=1)

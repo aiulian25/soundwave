@@ -2,7 +2,7 @@
 
 import random
 
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.db.models import Case, When
 from django.contrib.auth import get_user_model
 from django.utils import timezone
@@ -317,28 +317,39 @@ def create_system_smart_playlists(user):
         },
     ]
     
+    presets = SmartPlaylist.objects.filter(owner=user, is_system=True)
+    expected = {item['preset_type']: len(item['rules']) for item in system_playlists}
+    counts = dict(presets.annotate(size=models.Count('rules')).values_list('preset_type', 'size'))
+    if all(counts.get(key, 0) >= size for key, size in expected.items()):
+        return []
+
     created_playlists = []
-    for playlist_data in system_playlists:
-        rules_data = playlist_data.pop('rules')
-        
-        playlist, created = SmartPlaylist.objects.get_or_create(
-            owner=user,
-            preset_type=playlist_data['preset_type'],
-            defaults={
-                **playlist_data,
-                'is_system': True,
-                'match_mode': 'all',
-            }
-        )
-        
-        if created:
-            # Create rules
-            for i, rule_data in enumerate(rules_data):
-                SmartPlaylistRule.objects.create(
-                    smart_playlist=playlist,
-                    order=i,
-                    **rule_data
-                )
-            created_playlists.append(playlist)
-    
+    with transaction.atomic():
+        # Serialize first reads with each other and with account restores. SQLite
+        # needs a write before reading because it has no SELECT FOR UPDATE.
+        if connection.vendor == 'sqlite':
+            presets.update(cache_updated=models.F('cache_updated'))
+        else:
+            User.objects.select_for_update().get(pk=user.pk)
+
+        existing = {row.preset_type: row for row in presets.prefetch_related('rules')}
+        names = set(SmartPlaylist.objects.filter(owner=user).values_list('name', flat=True))
+        for definition in system_playlists:
+            rules = definition.pop('rules')
+            playlist = existing.get(definition['preset_type'])
+            if playlist is None:
+                base = definition['name']
+                suffix = 1
+                while definition['name'] in names:
+                    suffix += 1
+                    definition['name'] = f'{base} ({suffix})'
+                names.add(definition['name'])
+                playlist = SmartPlaylist.objects.create(owner=user, is_system=True, match_mode='all', **definition)
+                created_playlists.append(playlist)
+            elif len(playlist.rules.all()) >= len(rules):
+                continue
+            # Before atomic seeding, a crash could leave a prefix of the fixed
+            # system rules. Restore only the rules, preserving sort and limit.
+            playlist.replace_rules(rules)
+
     return created_playlists

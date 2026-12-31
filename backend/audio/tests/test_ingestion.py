@@ -5,6 +5,7 @@ yt-dlp reports after conversion is exactly what fakes cannot prove.
 
 Run: python manage.py test audio.tests.test_ingestion --settings=config.settings_test
 """
+import os
 import shutil
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ from unittest import mock, skipUnless
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.conf import settings
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.db import connection, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
@@ -107,6 +108,60 @@ class TemporaryMediaTestCase(TestCase):
         self.owner = Account.objects.create_user('ingest_u', 'ingest_u@test.local', 'Ingestpw_2026!')
         Account.objects.filter(pk=self.owner.pk).update(storage_quota_gb=1)
         self.owner.refresh_from_db()
+
+
+class DownloadOrphanTests(TemporaryMediaTestCase):
+    def attempt(self, pk):
+        path = storage_service.new_download_workspace(self.owner.pk, pk)
+        (path / 'track.wav').write_bytes(wav_bytes())
+        for item in [*path.iterdir(), path]:
+            os.utime(item, (1, 1))
+        return path
+
+    def review(self, *args):
+        out = StringIO()
+        call_command('review_download_orphans', *args, stdout=out)
+        return out.getvalue()
+
+    def test_review_and_remove_only_the_selected_signed_attempt(self):
+        abandoned = self.attempt(100)
+        second = self.attempt(101)
+        legacy = abandoned.parent / 'legacy.wav'
+        legacy.write_bytes(wav_bytes())
+        unmarked = abandoned.parent / 'sw-download-102-foreign'
+        unmarked.mkdir()
+        (unmarked / 'other').write_bytes(b'untouched')
+        os.utime(unmarked, (1, 1))
+        name = storage_service.relative_media_path(abandoned)
+        report = self.review()
+        self.assertIn(name, report)
+        self.assertIn(second.name, report)
+        self.assertNotIn('foreign', report)
+        self.assertTrue(abandoned.is_dir())
+        self.review('--remove', name)
+        self.assertFalse(abandoned.exists())
+        self.assertTrue(second.is_dir())
+        self.assertEqual(legacy.read_bytes(), wav_bytes())
+        self.assertEqual((unmarked / 'other').read_bytes(), b'untouched')
+
+    def test_removal_rechecks_claim_age_links_and_references_after_review(self):
+        job = DownloadQueue.objects.create(owner=self.owner, url=URL, auto_start=True)
+        active = self.attempt(job.pk)
+        shared, recent, linked = [self.attempt(job.pk + i) for i in (1, 2, 3)]
+        report = self.review()
+        self.assertIsNotNone(claim_download(job.pk))
+        other = Account.objects.create_user('other', 'other@example.test')
+        track = make_audio(other, YOUTUBE_ID, 12)
+        Audio.objects.filter(pk=track.pk).update(file_path=storage_service.relative_media_path(shared / 'track.wav'))
+        (recent / 'track.wav').touch()
+        (linked / 'link').symlink_to(shared / 'track.wav')
+        os.utime(linked, (1, 1))
+        for path in (active, shared, recent, linked):
+            name = storage_service.relative_media_path(path)
+            self.assertIn(name, report)
+            with self.assertRaises(CommandError):
+                self.review('--remove', name)
+            self.assertTrue((path / 'track.wav').is_file())
 
 
 class AccountingTests(TemporaryMediaTestCase):
@@ -211,6 +266,7 @@ class FakeDownloader:
 
     def process_ie_result(self, info, download=True):
         FakeDownloader.transfers += 1
+        FakeDownloader.output = Path(self.options['outtmpl'] % {'id': info['id'], 'ext': 'wav'})
         return {**info, **FakeDownloader.result(self.options)}
 
 
@@ -219,6 +275,7 @@ class WorkerTests(TemporaryMediaTestCase):
         super().setUp()
         FakeDownloader.source = {'id': YOUTUBE_ID, 'title': 'T', 'duration': 10, 'channel': 'C'}
         FakeDownloader.transfers = 0
+        FakeDownloader.output = None
         FakeDownloader.result = staticmethod(self._write_real_audio)
         self.row = DownloadQueue.objects.create(owner=self.owner, url=URL, youtube_id=YOUTUBE_ID)
         for active_patch in (
@@ -235,7 +292,7 @@ class WorkerTests(TemporaryMediaTestCase):
             self.addCleanup(active_patch.stop)
 
     def output_path(self):
-        return self.media_root / f'users/{self.owner.pk}/{YOUTUBE_ID}.wav'
+        return FakeDownloader.output or self.media_root / f'users/{self.owner.pk}/{YOUTUBE_ID}.wav'
 
     def _write_real_audio(self, _options):
         path = self.output_path()
@@ -271,6 +328,22 @@ class WorkerTests(TemporaryMediaTestCase):
     def test_estimate_that_would_not_fit_is_refused_before_transfer(self):
         make_audio(self.owner, 'MOST', GIGABYTE - 100)
         self.assert_refused_with(QUOTA_EXCEEDED_MARKER)
+
+    def test_incompatible_metadata_is_refused_before_transfer(self):
+        FakeDownloader.source['channel'] = 'x' * 201
+        self.assert_refused_with(INVALID_OUTPUT_MARKER)
+
+    def test_invalid_date_is_treated_like_a_missing_date(self):
+        FakeDownloader.source['upload_date'] = '20260231'
+        download_audio_task(self.row.pk)
+        self.assertEqual(Audio.objects.get().published_date.date().isoformat(), '2023-01-01')
+
+    def test_reported_output_cannot_reuse_another_attempts_file(self):
+        other = self.media_root / 'other.wav'
+        other.write_bytes(wav_bytes())
+        FakeDownloader.result = staticmethod(lambda options: {'requested_downloads': [{'filepath': str(other)}]})
+        self.assert_refused_with(INVALID_OUTPUT_MARKER, transfers=1)
+        self.assertEqual(other.read_bytes(), wav_bytes())
 
     def test_other_active_reservations_count(self):
         DownloadQueue.objects.create(owner=self.owner, url=f'{URL}x', status='downloading', reserved_bytes=GIGABYTE - 100)
@@ -440,16 +513,15 @@ class WorkerTests(TemporaryMediaTestCase):
                 self.assertFalse(self.output_path().exists())
 
     def test_unrecognised_content_never_appears_completed(self):
-        unknown_format = self.output_path().with_suffix('.bin')
-
         def garbage(_options):
+            unknown_format = self.output_path().with_suffix('.bin')
             unknown_format.parent.mkdir(parents=True, exist_ok=True)
             unknown_format.write_bytes(b'not any audio format')
             return {'requested_downloads': [{'filepath': str(unknown_format)}]}
 
         FakeDownloader.result = staticmethod(garbage)
         self.assert_refused_with(INVALID_OUTPUT_MARKER, transfers=1)
-        self.assertFalse(unknown_format.exists())
+        self.assertFalse(self.output_path().with_suffix('.bin').exists())
 
     def test_audio_with_no_length_never_appears_completed(self):
         def silent_header_only(options):
@@ -492,7 +564,8 @@ class WorkerTests(TemporaryMediaTestCase):
             if manual:
                 client = APIClient()
                 client.force_authenticate(self.owner)
-                response = client.post('/api/download/retry/', {'id': self.row.pk}, format='json')
+                with self.captureOnCommitCallbacks(execute=True):
+                    response = client.post('/api/download/retry/', {'id': self.row.pk}, format='json')
                 self.assertEqual(response.status_code, 200)
             else:
                 retry_failed_downloads()

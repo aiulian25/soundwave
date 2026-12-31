@@ -194,6 +194,17 @@ class CollectionBehaviourTests(TestCase):
         listed = self.rows(self.alice_client.get('/api/audio/lyrics/'))
         self.assertEqual([row['audio_id'] for row in listed], ['ROUTE_ALICE'])
 
+    def test_lyrics_are_deleted_at_the_resource_the_interface_calls(self):
+        Lyrics.objects.create(audio=self.alice_audio, plain_lyrics='mine')
+
+        never_routed = self.alice_client.delete('/api/audio/ROUTE_ALICE/lyrics/delete/')
+        self.assertEqual(never_routed.status_code, 404)
+        self.assertTrue(Lyrics.objects.filter(audio=self.alice_audio).exists())
+
+        deleted = self.alice_client.delete('/api/audio/ROUTE_ALICE/lyrics/')
+        self.assertEqual(deleted.status_code, 204)
+        self.assertFalse(Lyrics.objects.filter(audio=self.alice_audio).exists())
+
     def test_lyrics_cannot_be_created_at_the_collection(self):
         response = self.alice_client.post('/api/audio/lyrics/', {'plain_lyrics': 'x'}, format='json')
         self.assertEqual(response.status_code, 405)

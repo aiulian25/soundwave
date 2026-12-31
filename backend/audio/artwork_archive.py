@@ -13,9 +13,11 @@ import logging
 
 import requests
 from django.core.cache import cache
+from django.db import transaction
 
-from audio.artwork_images import InvalidArtworkImage, MAX_ARTWORK_BYTES, decoded_mime_type, write_artwork_file
-from audio.models_artwork import Artwork
+from audio.artwork_images import InvalidArtworkImage, MAX_ARTWORK_BYTES, decoded_mime_type, load_artwork_image, write_artwork_file
+from audio.models_artwork import Artwork, lock_artwork_publication
+from audio.storage_service import IngestionRefused, lock_storage_owner, refuse_if_added_bytes_exceed_quota
 from common.safe_http import FetchRefused, REFUSED_UPSTREAM_STATUS, fetch_public_url
 
 logger = logging.getLogger(__name__)
@@ -78,13 +80,30 @@ def _artwork_of(owner_field, subject):
     return Artwork.objects.filter(**{owner_field: subject})
 
 
-def stored_artwork(owner_field, subject):
-    """The best artwork kept on disk for this item, or None."""
+def readable_images(owner_field, subject, *, artwork_id=None, url=None):
     kept = _artwork_of(owner_field, subject).exclude(local_path='')
+    if artwork_id is not None:
+        kept = kept.filter(pk=artwork_id)
+    if url:
+        kept = kept.filter(url=url)
     served_types = SERVED_TYPES.get(owner_field)
     if served_types:
         kept = kept.filter(artwork_type__in=served_types)
-    return kept.order_by('-priority', '-fetched_date').first()
+    for row in kept.order_by('-priority', '-fetched_date', '-pk').iterator(chunk_size=16):
+        try:
+            yield row, *load_artwork_image(row)
+        except InvalidArtworkImage:
+            continue
+
+
+def usable_artwork(owner_field, subject, **selection):
+    """Return the first readable row with its validated bytes and MIME type."""
+    return next(readable_images(owner_field, subject, **selection), None)
+
+
+def stored_artwork(owner_field, subject):
+    selected = usable_artwork(owner_field, subject)
+    return selected[0] if selected else None
 
 
 def _already_tried(owner_field, subject, link, artwork_type):
@@ -117,29 +136,48 @@ def _keep(owner_field, subject, link, artwork_type, source, priority):
         logger.info('Artwork for %s not kept this time: %s', label, error)
         return
 
-    try:
-        local_path = _write_image(owner_field, subject, artwork_type, source, fetched.content, mime_type)
-    except OSError as error:
-        logger.warning('Artwork for %s could not be written: %s', label, error)
-        return
-    kept = Artwork.objects.create(
-        **{owner_field: subject},
-        artwork_type=artwork_type,
-        source=source,
-        url=link,
-        local_path=local_path,
-        file_size=len(fetched.content),
-        priority=priority,
-    )
-    # After the new row exists: deleting a row removes its image unless another row keeps the
-    # same file, and a replacement of the same type is written under the same name.
-    _artwork_of(owner_field, subject).filter(artwork_type=artwork_type, source=source).exclude(pk=kept.pk).delete()
+    with transaction.atomic():
+        lock_artwork_publication()
+        account = lock_storage_owner(subject.owner_id)
+        if account is None:
+            return
+        subject = type(subject).objects.select_for_update().filter(pk=subject.pk, owner_id=account.pk).first()
+        if subject is None or (link, artwork_type, source, priority) not in _linked_images(owner_field, subject):
+            return
+        if _already_tried(owner_field, subject, link, artwork_type):
+            return
+        previous = _artwork_of(owner_field, subject).filter(artwork_type=artwork_type, source=source)
+        replaced = sum(size or 0 for size in previous.select_for_update().values_list('file_size', flat=True))
+        try:
+            refuse_if_added_bytes_exceed_quota(account, len(fetched.content) - replaced)
+        except IngestionRefused:
+            logger.info('No quota for new artwork on %s', label)
+            return
+        try:
+            local_path = _write_image(owner_field, subject, artwork_type, source, fetched.content, mime_type)
+        except OSError as error:
+            logger.warning('Artwork for %s could not be written: %s', label, error)
+            return
+        kept = Artwork.objects.create(
+            **{owner_field: subject},
+            artwork_type=artwork_type,
+            source=source,
+            url=link,
+            local_path=local_path,
+            file_size=len(fetched.content),
+            priority=priority,
+        )
+        # Post-commit cleanup retains any image that another row still uses.
+        previous.exclude(pk=kept.pk).delete()
+
+
+def keep_linked_images(owner_field, subject):
+    for link, artwork_type, source, priority in _links_to_keep(owner_field, subject):
+        _keep(owner_field, subject, link, artwork_type, source, priority)
 
 
 def archive_artwork(owner_field, subject):
-    """Keep every image the item links to, then return the best one kept, or None."""
-    for link, artwork_type, source, priority in _links_to_keep(owner_field, subject):
-        _keep(owner_field, subject, link, artwork_type, source, priority)
+    keep_linked_images(owner_field, subject)
     return stored_artwork(owner_field, subject)
 
 

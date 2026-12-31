@@ -38,6 +38,22 @@ class SchemaDocsAccessTests(TestCase):
         resp = client.get('/api/schema/')
         self.assertEqual(resp.status_code, 200)
 
+    def test_both_docs_routes_serve_only_local_scripts_to_admins(self):
+        for prefix in ('/api/', '/api/v1/'):
+            for user, status in ((None, 401), (self.user, 403), (self.admin, 200)):
+                with self.subTest(prefix=prefix, status=status):
+                    client = APIClient()
+                    client.force_authenticate(user=user)
+                    response = client.get(prefix + 'docs/')
+                    self.assertEqual(response.status_code, status)
+                    if user == self.admin:
+                        self.assertContains(response, '/assets/swagger/swagger-ui.css')
+                        self.assertContains(response, '/assets/swagger/swagger-ui-bundle.js')
+                        self.assertContains(response, '/assets/swagger/init.js')
+                        self.assertNotContains(response, 'https://')
+                        self.assertNotContains(response, '<script>')
+                        self.assertIn("script-src 'self'", response['Content-Security-Policy'])
+
     def test_schema_and_docs_views_are_admin_gated(self):
         # SERVE_PERMISSIONS is applied to BOTH the schema and Swagger UI views.
         # Assert via permission introspection (avoids rendering the Swagger HTML
@@ -63,8 +79,7 @@ class SchemaGenerationTests(TestCase):
             call_command('spectacular', '--file', str(schema_file))
 
             schema = schema_file.read_text()
-        self.assertIn('/api/audio/api/artwork/', schema)
-        self.assertIn('/api/playlist/', schema)
+        self.assertIn('/api/audio/{youtube_id}/split/', schema)
 
     def test_artwork_offers_nothing_to_attach_to_when_nobody_is_signed_in(self):
         owner = Account.objects.create_user('schema_owner', 'so@test.local', 'Pw_2026!aA')

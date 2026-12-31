@@ -8,6 +8,19 @@ User = get_user_model()
 
 ARTWORK_PATH_TEMPLATE = '/api/channel/{channel_id}/artwork/'
 
+# What an auto-disabled subscription returns to when it is put back to work.
+REENABLED_SUBSCRIPTION_STATE = {
+    'subscribed': True,
+    'auto_download': True,
+    'active': True,
+    'auto_disabled': False,
+    'auto_disabled_reason': '',
+    'consecutive_sync_failures': 0,
+    'consecutive_invalid_failures': 0,
+    'sync_status': 'pending',
+    'error_message': '',
+}
+
 
 class Channel(models.Model):
     """YouTube channel model"""
@@ -56,6 +69,8 @@ class Channel(models.Model):
         default=0,
         help_text="Consecutive sync failures for this subscription"
     )
+    # Historical failure counts mix provider outages with invalid-channel reports.
+    consecutive_invalid_failures = models.PositiveIntegerField(default=0, editable=False)
     last_failed_sync = models.DateTimeField(
         null=True,
         blank=True,

@@ -8,9 +8,10 @@ from pathlib import Path
 
 from django.conf import settings
 from django.core.management.base import BaseCommand
+from django.db import transaction
 
 from audio.artwork_images import ARTWORK_SUBDIRECTORY, delete_artwork_file
-from audio.models_artwork import Artwork
+from audio.models_artwork import Artwork, lock_artwork_publication
 
 BYTES_PER_MEGABYTE = 1024 * 1024
 PARTIAL_DOWNLOAD_PREFIX = '.'
@@ -28,17 +29,27 @@ class Command(BaseCommand):
             self.stdout.write('No artwork folder; nothing to do.')
             return
 
+        # The snapshot only avoids work. A worker can commit a reference at any time.
         referenced = set(Artwork.objects.exclude(local_path='').values_list('local_path', flat=True))
-        orphans = [
-            image for image in sorted(artwork_folder.iterdir())
-            if image.is_file()
-            and not image.name.startswith(PARTIAL_DOWNLOAD_PREFIX)
-            and str(image.relative_to(settings.MEDIA_ROOT)) not in referenced
-        ]
-        orphan_bytes = sum(image.stat().st_size for image in orphans)
-        if options['apply']:
-            orphans = [image for image in orphans if delete_artwork_file(str(image.relative_to(settings.MEDIA_ROOT)))]
+        count = orphan_bytes = 0
+        for image in artwork_folder.iterdir():
+            local_path = str(image.relative_to(settings.MEDIA_ROOT))
+            if local_path in referenced or image.name.startswith(PARTIAL_DOWNLOAD_PREFIX) or not image.is_file():
+                continue
+            with transaction.atomic():
+                if options['apply']:
+                    lock_artwork_publication()
+                if image.is_symlink() or Artwork.objects.filter(local_path=local_path).exists():
+                    continue
+                try:
+                    size = image.stat().st_size
+                except FileNotFoundError:
+                    continue
+                if options['apply'] and not delete_artwork_file(local_path):
+                    continue
+                count += 1
+                orphan_bytes += size
 
         verb = 'Removed' if options['apply'] else 'Would remove'
         megabytes = orphan_bytes / BYTES_PER_MEGABYTE
-        self.stdout.write(f'{verb} {len(orphans)} file(s), {megabytes:.1f} MB, that nothing references.')
+        self.stdout.write(f'{verb} {count} file(s), {megabytes:.1f} MB ({orphan_bytes} bytes), that nothing references.')

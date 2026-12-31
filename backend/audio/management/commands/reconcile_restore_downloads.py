@@ -18,6 +18,12 @@ class Command(BaseCommand):
         if options['owner'] is not None:
             tracks = tracks.filter(owner__username=options['owner'])
         owners = tracks.order_by('owner_id').values_list('owner_id', flat=True).distinct()
-        count = sum(reconcile_restore_downloads(pk, apply=options['apply']) for pk in owners)
+        count = deferred = 0
+        for pk in owners:
+            admitted, waiting = reconcile_restore_downloads(pk, apply=options['apply'], include_deferred=True)
+            count += admitted
+            deferred += waiting
         action = 'Queued' if options['apply'] else 'Would queue'
         self.stdout.write(f'{action} {count} missing restore download(s).')
+        if deferred:
+            self.stdout.write(f'{deferred} deferred by queue limits. Run again after space becomes available.')

@@ -12,6 +12,7 @@ from audio.models_radio import RadioSession, RadioTrackFeedback
 from audio.serializers import AudioSerializer
 from audio.serializers_radio import (
     RadioSessionSerializer,
+    RadioSettingsSerializer,
     StartRadioSerializer,
     RadioLikeSerializer,
     RadioSkipSerializer,
@@ -108,8 +109,8 @@ class RadioStartView(ApiBaseView):
                 'mode': mode,
                 'seed_youtube_id': seed_youtube_id,
                 'seed_channel_id': seed_channel_id,
-                'seed_title': seed_title,
-                'seed_artist': seed_artist,
+                'seed_title': seed_title[:RadioSession._meta.get_field('seed_title').max_length],
+                'seed_artist': seed_artist[:RadioSession._meta.get_field('seed_artist').max_length],
                 'is_active': True,
                 'current_youtube_id': first_track.youtube_id if first_track else '',
                 'played_youtube_ids': [first_track.youtube_id] if first_track else [],
@@ -632,9 +633,10 @@ class RadioSkipView(ApiBaseView):
 class RadioLikeView(ApiBaseView):
     """Report that user liked a track during radio (favorited or played through)"""
     
+    @transaction.atomic
     def post(self, request):
         try:
-            session = RadioSession.objects.get(user=request.user, is_active=True)
+            session = RadioSession.objects.select_for_update().get(user=request.user, is_active=True)
         except RadioSession.DoesNotExist:
             return Response(
                 {'error': 'No active radio session'},
@@ -715,17 +717,16 @@ class RadioSettingsView(ApiBaseView):
                 status=status.HTTP_404_NOT_FOUND
             )
         
-        variety_level = request.data.get('variety_level')
-        if variety_level is not None:
-            session.variety_level = max(0, min(100, int(variety_level)))
-        
-        max_history = request.data.get('max_history_size')
-        if max_history is not None:
-            session.max_history_size = max(10, min(200, int(max_history)))
+        serializer = RadioSettingsSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        settings = serializer.validated_data
+        if 'variety_level' in settings:
+            session.variety_level = settings['variety_level']
+        if 'max_history_size' in settings:
+            session.max_history_size = settings['max_history_size']
             session.played_youtube_ids = session.played_youtube_ids[-session.max_history_size:]
-        
-        # Option to reset learning
-        if request.data.get('reset_learning'):
+
+        if settings.get('reset_learning') is True:
             session.liked_channels = []
             session.disliked_channels = []
         

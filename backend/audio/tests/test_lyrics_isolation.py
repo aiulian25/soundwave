@@ -11,14 +11,19 @@ Codifies CODE_REVIEW_REPORT findings:
 Run: python manage.py test audio --settings=config.settings_test
 """
 from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
-from celery import current_app
+from celery import Task, current_app
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import DatabaseError
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from user.models import Account
+from audio.lyrics_service import clean_title_for_lyrics
 from audio.models import Audio
 from audio.models_lyrics import Lyrics, LyricsCache
 from audio.serializers_lyrics import MAX_LRC_CHARACTERS, MAX_LYRICS_BATCH_SIZE
@@ -139,6 +144,46 @@ class LyricsIsolationTests(TestCase):
         self.assertIn('coverage_percentage', resp.data)
 
 
+    def test_coverage_counts_each_available_owned_track_once(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(override_settings(MEDIA_ROOT=root))
+
+        def stats():
+            return self.client_for(self.alice).get('/api/audio/lyrics/stats/').data
+
+        self.assertEqual(stats()['coverage_percentage'], 0)
+        Lyrics.objects.filter(audio=self.alice_only).update(synced_lyrics='timed')
+        instrumental = _make_audio(self.alice, 'instrumental', 'Instrumental')
+        Lyrics.objects.create(audio=instrumental, is_instrumental=True)
+        empty = _make_audio(self.alice, 'empty', 'Empty')
+        fileless = _make_audio(self.alice, 'fileless', 'No file')
+        Audio.objects.filter(pk=fileless.pk).update(file_path='')
+        Lyrics.objects.create(audio=fileless, plain_lyrics='plain')
+        for track in (self.alice_only, instrumental, empty, self.bob_shared):
+            path = root / track.file_path
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b'a')
+        result = stats()
+        self.assertEqual(result['total_audio'], 3)
+        self.assertEqual(result['coverage_percentage'], 66.7)
+        for key in ('with_plain_lyrics', 'with_synced_lyrics', 'instrumental', 'total_lyrics_attempted'):
+            self.assertEqual(result[key], 1, key)
+
+    def test_cache_content_counts_positive_rows_once_even_after_repeated_access(self):
+        admin = Account.objects.create_superuser('stats_admin', 'stats@example.test', 'Fixture_128!')
+        client = self.client_for(admin)
+        url = '/api/audio/lyrics-cache/stats/'
+        self.assertEqual(client.get(url).data['hit_rate'], 0)
+        for index, fields in enumerate((
+            dict(plain_lyrics='plain', synced_lyrics='timed', access_count=50),
+            dict(is_instrumental=True), dict(not_found=True), {},
+        )):
+            LyricsCache.objects.create(title=str(index), artist_name='A', duration=1, **fields)
+        result = client.get(url).data
+        self.assertEqual(result['hit_rate'], 50)
+        self.assertEqual(result['content_percentage'], 50)
+
+
 PROVIDER_LYRICS = {
     'synced_lyrics': '',
     'plain_lyrics': 'synthetic provider words',
@@ -225,6 +270,17 @@ class LyricsTaskOwnershipTests(LyricsJobTestCase):
         self.assertFalse(self.lyrics_of(self.alice_audio).has_lyrics)
         self.assertTrue(self.lyrics_of(self.bob_audio).has_lyrics)
 
+    def test_worker_reports_attempt_instead_of_retained_text(self):
+        Lyrics.objects.create(audio=self.alice_audio, plain_lyrics='retained')
+        for response, expected in (({'not_found': True}, 'miss'), ({'error': 'provider unavailable'}, 'error')):
+            with mock.patch(PROVIDER, return_value=response):
+                result = fetch_lyrics_for_audio(self.alice_audio.pk, self.alice.pk, force=True)
+                self.assertEqual(result['status'], expected)
+                self.assertEqual(self.lyrics_of(self.alice_audio).plain_lyrics, 'retained')
+                Lyrics.objects.filter(audio=self.bob_audio).update(fetched_date=timezone.now() - timedelta(days=2))
+                batch = fetch_lyrics_batch([self.bob_audio.pk], self.bob.pk)
+                self.assertEqual((batch['success'], batch['failed'], batch[expected]), (0, 1, 1))
+
     def test_batch_only_touches_the_named_owner(self):
         results = fetch_lyrics_batch([self.alice_audio.pk, self.bob_audio.pk], self.alice.pk)
         self.assertEqual(results, {'success': 1, 'failed': 0, 'skipped': 1})
@@ -303,10 +359,275 @@ class ExistingLyricsPrecedenceTests(LyricsJobTestCase):
         self.assertTrue(self.lyrics_of(waiting).has_lyrics)
 
 
+class LyricsPublicationTests(LyricsJobTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = self.client_for(self.alice)
+        self.url = f'/api/audio/{self.SHARED_YT}/lyrics/'
+
+    def fetch(self):
+        return self.client.post(self.url + 'fetch/', {'force': True}, format='json')
+
+    def test_upload_wins_over_a_late_provider_miss(self):
+        def upload(**kwargs):
+            file = SimpleUploadedFile('owner.lrc', b'[la:ro]\n[00:01.00]Owner text')
+            uploads.append(self.client.post(self.url + 'upload/', {'lrc_file': file}, format='multipart'))
+            return {'not_found': True}
+
+        uploads = []
+        with mock.patch(PROVIDER, side_effect=upload):
+            fetch_lyrics_for_audio(self.alice_audio.pk, self.alice.pk)
+
+        self.assertEqual([response.status_code for response in uploads], [200])
+        self.assertEqual(self.client.get(self.url).json(), uploads[0].json())
+
+    def test_plain_only_edit_survives_even_without_a_timestamp_or_timing_change(self):
+        def edit(**kwargs):
+            Lyrics.objects.filter(audio=self.alice_audio).update(plain_lyrics=MANUAL_WORDS)
+            return PROVIDER_LYRICS
+
+        with mock.patch(PROVIDER, side_effect=edit):
+            response = self.fetch()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['plain_lyrics'], MANUAL_WORDS)
+        self.assertEqual(self.lyrics_of(self.alice_audio).plain_lyrics, MANUAL_WORDS)
+
+    def test_cached_hit_cannot_replace_a_manual_instrumental_mark(self):
+        cached = LyricsCache.objects.create(
+            title=self.alice_audio.title, artist_name=self.alice_audio.channel_name,
+            duration=self.alice_audio.duration, plain_lyrics='cached words',
+        )
+
+        def edit(*args):
+            self.client.put(self.url, {'is_instrumental': True}, format='json')
+            return clean_title_for_lyrics(*args)
+
+        with mock.patch('audio.lyrics_service.clean_title_for_lyrics', side_effect=edit), mock.patch(PROVIDER) as provider:
+            fetch_lyrics_for_audio(self.alice_audio.pk, self.alice.pk)
+        provider.assert_not_called()
+        cached.refresh_from_db()
+        self.assertEqual(cached.access_count, 1)
+        current = self.lyrics_of(self.alice_audio)
+        self.assertEqual((current.source, current.is_instrumental, current.plain_lyrics), ('manual', True, ''))
+
+    def test_provider_exception_after_a_suggestion_cannot_save_the_old_row(self):
+        def fail(**kwargs):
+            choices.append(self.client.post(self.url + 'apply/', {'plain_lyrics': MANUAL_WORDS}, format='json'))
+            raise TimeoutError('synthetic timeout')
+
+        choices = []
+        with mock.patch(PROVIDER, side_effect=fail):
+            response = self.fetch()
+        self.assertEqual(choices[0].status_code, 200)
+        self.assertEqual(response.json(), choices[0].json())
+        self.assertEqual(self.client.get(self.url).json(), choices[0].json())
+
+    def test_cache_write_failure_after_an_edit_cannot_overwrite_it(self):
+        def fail(**kwargs):
+            Lyrics.objects.filter(audio=self.alice_audio).update(plain_lyrics=MANUAL_WORDS, source='manual')
+            raise DatabaseError('synthetic cache failure')
+
+        with mock.patch.object(LyricsCache.objects, 'update_or_create', side_effect=fail):
+            response = self.fetch()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['plain_lyrics'], MANUAL_WORDS)
+        self.assertEqual(self.lyrics_of(self.alice_audio).source, 'manual')
+
+    def test_failed_explicit_replacements_preserve_upload_and_original_timing(self):
+        Lyrics.objects.create(
+            audio=self.alice_audio, synced_lyrics='[00:02.00]Owner', plain_lyrics='Owner',
+            original_synced_lyrics='[00:01.00]Owner', source='upload', uploaded_filename='owner.lrc',
+            language='ro', fetch_attempted=True,
+        )
+        for result in ({'not_found': True}, {'plain_lyrics': '  '}, {'not_found': False}, TimeoutError('synthetic timeout')):
+            with self.subTest(result=result), mock.patch(PROVIDER, side_effect=[result]):
+                response = self.fetch()
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()['synced_lyrics'], '[00:02.00]Owner')
+                row = self.lyrics_of(self.alice_audio)
+                self.assertEqual((row.plain_lyrics, row.language, row.source), ('Owner', 'ro', 'upload'))
+                self.assertEqual((row.uploaded_filename, row.original_synced_lyrics), ('owner.lrc', '[00:01.00]Owner'))
+
+    def test_successful_explicit_replacement_returns_the_new_lyrics(self):
+        Lyrics.objects.create(
+            audio=self.alice_audio, synced_lyrics='[00:02.00]Owner', original_synced_lyrics='[00:01.00]Owner',
+            uploaded_filename='owner.lrc', source='upload', fetch_attempted=True,
+        )
+        response = self.fetch()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), self.client.get(self.url).json())
+        self.assertEqual(response.json()['plain_lyrics'], PROVIDER_LYRICS['plain_lyrics'])
+        self.assertEqual(response.json()['source'], 'lrclib')
+        self.assertEqual(response.json()['original_synced_lyrics'], '')
+        self.assertEqual(response.json()['uploaded_filename'], '')
+
+    def test_recreating_identical_lyrics_does_not_restore_replacement_permission(self):
+        Lyrics.objects.create(audio=self.alice_audio, plain_lyrics=MANUAL_WORDS)
+        Lyrics.objects.update(fetched_date=timezone.now() - timedelta(days=1))
+
+        def recreate(**kwargs):
+            Lyrics.objects.filter(audio=self.alice_audio).delete()
+            Lyrics.objects.create(audio=self.alice_audio, plain_lyrics=MANUAL_WORDS)
+            return PROVIDER_LYRICS
+
+        with mock.patch(PROVIDER, side_effect=recreate):
+            response = self.fetch()
+        self.assertEqual(response.json()['plain_lyrics'], MANUAL_WORDS)
+        self.assertEqual(self.lyrics_of(self.alice_audio).fetch_attempts, 0)
+
+    def test_delete_during_fetch_stays_deleted_and_returns_no_cacheable_lyrics(self):
+        def remove(**kwargs):
+            deletes.append(self.client.delete(self.url).status_code)
+            return PROVIDER_LYRICS
+
+        deletes = []
+        with mock.patch(PROVIDER, side_effect=remove):
+            response = self.fetch()
+        self.assertEqual(deletes, [204])
+        self.assertIsNone(self.lyrics_of(self.alice_audio))
+        self.assertEqual(response.status_code, 404)
+
+    def test_transfer_during_fetch_does_not_disclose_or_modify_the_new_owners_copy(self):
+        self.bob_audio.delete()
+
+        def transfer(**kwargs):
+            Audio.objects.filter(pk=self.alice_audio.pk).update(owner=self.bob)
+            Lyrics.objects.filter(audio=self.alice_audio).update(plain_lyrics='private to Bob')
+            return PROVIDER_LYRICS
+
+        with mock.patch(PROVIDER, side_effect=transfer):
+            response = self.fetch()
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn('private to Bob', response.content.decode())
+        self.assertEqual(self.lyrics_of(self.alice_audio).plain_lyrics, 'private to Bob')
+
+    def test_suspension_during_provider_call_skips_publication(self):
+        def suspend(**kwargs):
+            Account.objects.filter(pk=self.alice.pk).update(is_active=False)
+            return PROVIDER_LYRICS
+
+        with mock.patch(PROVIDER, side_effect=suspend):
+            result = fetch_lyrics_for_audio(self.alice_audio.pk, self.alice.pk)
+        self.assertEqual(result['status'], 'skipped')
+        self.assertFalse(self.lyrics_of(self.alice_audio).fetch_attempted)
+
+    def test_weekly_retry_can_go_beyond_three_attempts_but_cannot_replace_a_later_edit(self):
+        due = timezone.now() - timedelta(days=10)
+        for index, audio in enumerate((self.alice_audio, self.bob_audio)):
+            row = Lyrics.objects.create(audio=audio, fetch_attempted=True, fetch_attempts=4)
+            Lyrics.objects.filter(pk=row.pk).update(fetched_date=due - timedelta(days=index))
+
+        def edit_next_track(**kwargs):
+            Lyrics.objects.filter(audio=self.bob_audio).update(plain_lyrics=MANUAL_WORDS, source='manual')
+            return PROVIDER_LYRICS
+
+        with mock.patch(PROVIDER, side_effect=edit_next_track) as provider:
+            refetch_failed_lyrics()
+
+        self.assertEqual(self.lyrics_of(self.alice_audio).fetch_attempts, 5)
+        self.assertEqual(self.lyrics_of(self.alice_audio).plain_lyrics, PROVIDER_LYRICS['plain_lyrics'])
+        self.assertEqual(self.lyrics_of(self.bob_audio).plain_lyrics, MANUAL_WORDS)
+        provider.assert_called_once()
+
+    def test_scheduled_batches_do_not_recreate_a_deleted_selection(self):
+        for task in (auto_fetch_lyrics, refetch_failed_lyrics):
+            with self.subTest(task=task.name):
+                Lyrics.objects.all().delete()
+                for index, audio in enumerate((self.alice_audio, self.bob_audio)):
+                    row = Lyrics.objects.create(audio=audio, fetch_attempted=True, fetch_attempts=1)
+                    Lyrics.objects.filter(pk=row.pk).update(fetched_date=timezone.now() - timedelta(days=10 + index))
+                Audio.objects.filter(pk=self.bob_audio.pk).update(published_date=timezone.now() - timedelta(days=1))
+
+                def delete_next_track(**kwargs):
+                    Lyrics.objects.filter(audio=self.bob_audio).delete()
+                    return PROVIDER_LYRICS
+
+                with mock.patch(PROVIDER, side_effect=delete_next_track) as provider:
+                    task()
+                self.assertIsNone(self.lyrics_of(self.bob_audio))
+                provider.assert_called_once()
+
+    def test_untried_batch_track_uploaded_then_deleted_while_first_lookup_runs(self):
+        Audio.objects.filter(pk=self.bob_audio.pk).update(published_date=timezone.now() - timedelta(days=1))
+
+        def replace_then_remove(**kwargs):
+            Lyrics.objects.update_or_create(audio=self.bob_audio, defaults={'plain_lyrics': MANUAL_WORDS})
+            Lyrics.objects.filter(audio=self.bob_audio).delete()
+            return PROVIDER_LYRICS
+
+        with mock.patch(PROVIDER, side_effect=replace_then_remove) as provider:
+            auto_fetch_lyrics()
+        self.assertIsNone(self.lyrics_of(self.bob_audio))
+        provider.assert_called_once()
+
+
 class LyricsDispatchTests(LyricsJobTestCase):
+    def setUp(self):
+        super().setUp()
+        root = self.enterContext(TemporaryDirectory())
+        self.enterContext(override_settings(MEDIA_ROOT=root))
+        for track in (self.alice_audio, self.bob_audio):
+            path = Path(root) / track.file_path
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b'present')
+
     BATCH_URL = '/api/audio/lyrics/fetch_batch/'
     MISSING_URL = '/api/audio/lyrics/fetch_all_missing/'
     CLEANUP_URL = '/api/audio/lyrics-cache/cleanup/'
+
+    def test_delivery_after_delete_skips_the_track_but_fresh_player_requests_work(self):
+        client = self.client_for(self.alice)
+        track = f'/api/audio/{self.SHARED_YT}/'
+        with mock.patch('audio.views_lyrics.fetch_lyrics_for_audio.delay') as queued:
+            self.assertEqual(client.get(track + 'lyrics/').status_code, 200)
+        self.assertEqual(client.delete(track + 'lyrics/').status_code, 204)
+        with mock.patch(PROVIDER, return_value=PROVIDER_LYRICS) as provider:
+            outcome = fetch_lyrics_for_audio.apply(args=queued.call_args.args, throw=True).get()
+        self.assertEqual(outcome['status'], 'skipped')
+        provider.assert_not_called()
+        self.assertIsNone(self.lyrics_of(self.alice_audio))
+
+        with mock.patch('audio.tasks_lyrics.fetch_lyrics_for_audio.delay') as fresh:
+            self.assertEqual(client.get(track + 'player/').status_code, 200)
+        outcome = fetch_lyrics_for_audio.apply(args=fresh.call_args.args, throw=True).get()
+        self.assertEqual(outcome['status'], 'success')
+        self.assertTrue(self.lyrics_of(self.alice_audio).has_lyrics)
+
+    def test_delayed_batch_only_fills_rows_that_survived_dispatch(self):
+        other = _make_audio(self.alice, 'SECOND_TRACK', 'Next track')
+        Lyrics.objects.create(audio=self.alice_audio, plain_lyrics=MANUAL_WORDS)
+        client = self.client_for(self.alice)
+        with mock.patch('audio.views_lyrics.fetch_lyrics_batch.delay') as queued:
+            response = client.post(self.BATCH_URL, {'youtube_ids': [self.SHARED_YT, other.youtube_id]}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(client.delete(f'/api/audio/{self.SHARED_YT}/lyrics/').status_code, 204)
+        result = fetch_lyrics_batch.apply(args=queued.call_args.args, throw=True).get()
+        self.assertEqual(result, {'success': 1, 'failed': 0, 'skipped': 1})
+        self.assertIsNone(self.lyrics_of(self.alice_audio))
+        self.assertTrue(self.lyrics_of(other).has_lyrics)
+
+    def test_queued_force_only_replaces_the_version_requested(self):
+        row = Lyrics.objects.create(audio=self.alice_audio, plain_lyrics=MANUAL_WORDS, source='manual')
+        args = (self.alice_audio.pk, self.alice.pk)
+
+        def queue():
+            with mock.patch.object(Task, 'apply_async') as send:
+                fetch_lyrics_for_audio.delay(*args, force=True)
+            headers = send.call_args.kwargs['headers']
+            self.assertNotIn(MANUAL_WORDS, str(headers))
+            return headers
+
+        def deliver(headers):
+            return fetch_lyrics_for_audio.apply(args=args, kwargs={'force': True}, headers=headers, throw=True).get()
+
+        stale = queue()
+        Lyrics.objects.filter(pk=row.pk).update(plain_lyrics='edited')
+        self.assertEqual(deliver(stale)['status'], 'skipped')
+        self.assertEqual(deliver({})['status'], 'skipped')
+        self.assertEqual(self.lyrics_of(self.alice_audio).plain_lyrics, 'edited')
+        self.assertEqual(deliver(queue())['status'], 'success')
+        self.assertEqual(self.lyrics_of(self.alice_audio).plain_lyrics, PROVIDER_LYRICS['plain_lyrics'])
 
     def test_opening_lyrics_queues_the_requesters_own_row(self):
         with mock.patch('audio.views_lyrics.fetch_lyrics_for_audio.delay') as delay:
@@ -419,6 +740,40 @@ class LyricsWriteValidationTests(TestCase):
 
     def _stored(self):
         return Lyrics.objects.get(audio=self.audio)
+
+    def test_manual_routes_share_limits_and_keep_omitted_fields(self):
+        for prefix in ('/api/audio/', '/api/v1/audio/'):
+            for route in (f'{self.TRACK_ID}/lyrics/', f'lyrics/{self.TRACK_ID}/', f'lyrics/{self.TRACK_ID}/update_lyrics/'):
+                with self.subTest(url=prefix + route):
+                    url = prefix + route
+                    Lyrics.objects.filter(audio=self.audio).delete()
+                    for invalid in ({'plain_lyrics': 'x' * (MAX_LRC_CHARACTERS + 1)}, {'source': 'upload'},
+                                    {'language': 'x' * 11}, {'plain_lyrics': 13}):
+                        self.assertEqual(self.client.put(url, invalid, format='json').status_code, 400)
+                        self.assertFalse(Lyrics.objects.filter(audio=self.audio).exists())
+                    self.assertEqual(self.client.put(url, {'is_instrumental': True}, format='json').status_code, 200)
+                    edit = {'language': 'en', 'source': 'upload', 'uploaded_filename': 'fake.lrc'}
+                    result = self.client.patch(url, edit, format='json')
+                    self.assertEqual(result.status_code, 200)
+                    row = self._stored()
+                    self.assertEqual((row.language, row.is_instrumental, row.source, row.uploaded_filename),
+                                     ('en', True, 'manual', ''))
+
+    def test_empty_replacements_and_invalid_uploads_preserve_the_existing_row(self):
+        Lyrics.objects.create(audio=self.audio, plain_lyrics='fixture', synced_lyrics='[00:01]fixture',
+                              uploaded_filename='first.lrc', source='upload', original_synced_lyrics='[00:02]fixture')
+        before = Lyrics.objects.values().get()
+        for data in ({}, {'plain_lyrics': '  ', 'synced_lyrics': None}, {'plain_lyrics': 12}):
+            self.assertEqual(self._apply(**data).status_code, 400)
+        for payload in (b'[00:05.00]  ', b'[lang:abcdefghijk]\n[00:01]a', b'[00:01]a\x00'):
+            upload = SimpleUploadedFile('invalid.lrc', payload)
+            response = self.client.post(f'/api/audio/{self.TRACK_ID}/lyrics/upload/', {'lrc_file': upload})
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(Lyrics.objects.values().get(), before)
+        self.assertEqual(self._apply(instrumental=True, plain_lyrics=None, synced_lyrics=None).status_code, 200)
+        row = self._stored()
+        self.assertTrue(row.is_instrumental)
+        self.assertEqual((row.uploaded_filename, row.original_synced_lyrics, row.plain_lyrics), ('', '', ''))
 
     def test_a_suggestion_with_long_names_is_applied_with_a_source_that_fits(self):
         response = self._apply(plain_lyrics='la la', track_name='T' * 60, artist_name='A' * 60)

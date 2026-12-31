@@ -13,12 +13,14 @@ is not run here; it is exercised manually. Run:
 """
 from unittest import mock
 
+import requests
+from django.core.cache import cache
 from django.test import TestCase
 from django.utils import timezone
 
 from user.models import Account
 from audio.models import Audio
-from audio.models_lyrics import Lyrics
+from audio.models_lyrics import Lyrics, LyricsCache
 from audio import captions_service
 from audio.lyrics_service import LyricsService
 
@@ -149,3 +151,62 @@ class CaptionFallbackWiringTests(TestCase):
 
         self.assertFalse(result.has_lyrics)
         self.assertTrue(result.fetch_attempted)
+
+    def test_force_ignores_a_recent_miss_and_cached_success(self):
+        audio = _make_audio(self.user, 'REFRESH', 'Refresh')
+        svc = LyricsService()
+        cache.clear()
+        self.addCleanup(cache.clear)
+        with mock.patch.object(svc.client, 'get_lyrics', return_value={'not_found': True}) as provider, \
+                mock.patch.object(captions_service, 'fetch_captions_lrc', return_value=None):
+            self.assertFalse(svc.fetch_and_store_lyrics(audio).has_lyrics)
+            provider.reset_mock()
+            self.assertFalse(svc.fetch_and_store_lyrics(audio).has_lyrics)
+            provider.assert_not_called()
+            for text in ('first fixture', 'second fixture'):
+                provider.return_value = {'plain_lyrics': text}
+                self.assertEqual(svc.fetch_and_store_lyrics(audio, force=True).plain_lyrics, text)
+            self.assertEqual(provider.call_count, 2)
+
+    def test_legacy_negative_is_ignored_and_instrumental_stops_fallback(self):
+        audio = _make_audio(self.user, 'INSTR', 'Instrumental')
+        svc = LyricsService()
+        key = svc._make_cache_key(audio.title, audio.channel_name, '', audio.duration)
+        LyricsCache.objects.create(title=audio.title, artist_name=audio.channel_name, duration=audio.duration, not_found=True)
+        cache.set(key, {'not_found': True})
+        self.addCleanup(cache.delete, key)
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {'instrumental': True}
+        with mock.patch.object(svc.client.session, 'get', return_value=response) as provider, \
+                mock.patch.object(captions_service, 'fetch_captions_lrc', return_value=None) as captions:
+            row = svc.fetch_and_store_lyrics(audio)
+        self.assertTrue(row.is_instrumental)
+        self.assertEqual(provider.call_count, 1)
+        captions.assert_not_called()
+
+    def test_transport_error_is_not_an_empty_search(self):
+        audio = _make_audio(self.user, 'OUTAGE', 'Outage')
+        svc = LyricsService()
+        cache.clear()
+        self.addCleanup(cache.clear)
+        with mock.patch.object(svc.client.session, 'get', side_effect=requests.Timeout()) as provider, \
+                mock.patch.object(captions_service, 'fetch_captions_lrc', return_value=None):
+            row = svc.fetch_and_store_lyrics(audio)
+            self.assertTrue(row.last_error)
+            self.assertEqual(provider.call_count, 2)
+            svc.fetch_and_store_lyrics(audio)
+            self.assertEqual(provider.call_count, 2)
+
+    def test_caption_outage_backs_off_and_manual_retry_can_recover(self):
+        audio = _make_audio(self.user, 'CAP_OUTAGE', 'Caption outage')
+        svc = LyricsService()
+        with mock.patch.object(svc, 'fetch_lyrics', return_value={'not_found': True}), \
+                mock.patch.object(captions_service, 'youtube_session', side_effect=requests.Timeout()) as session:
+            first = svc.fetch_and_store_lyrics(audio)
+            self.assertTrue(first.last_error)
+            self.assertEqual(svc.fetch_and_store_lyrics(audio).fetch_attempts, 1)
+            self.assertEqual(session.call_count, 1)
+        with mock.patch.object(svc, 'fetch_lyrics', return_value={'instrumental': True}):
+            fresh = svc.fetch_and_store_lyrics(audio, force=True)
+        self.assertTrue(fresh.is_instrumental)
+        self.assertEqual(fresh.last_error, '')

@@ -3,17 +3,30 @@
 Run: python manage.py test audio.tests.test_artwork_limits --settings=config.settings_test
 """
 import os
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO, StringIO
-from unittest import mock
+from pathlib import Path
+from threading import Barrier
+from unittest import mock, skipUnless
 
 import requests
 from celery.exceptions import SoftTimeLimitExceeded
 from django.core.management import call_command
+from django.db import connection, transaction
+from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient
 
 from audio import tasks_artwork
+from audio.artwork_archive import archive_track_artwork
+from audio.id3_service import ID3TagService
+from audio.models import Audio
+from audio.tests.test_media_lifecycle import write_wav
+from download.models import DownloadQueue
 from audio.models_artwork import Artwork
+from audio.storage_service import publish_tagged_copy
 from audio.tasks_artwork import download_artwork, embed_artwork_in_audio
 from audio.tests.test_artwork_fetch import ArtworkFetchTestCase
 from channel.models import Channel
@@ -66,6 +79,88 @@ class ArtworkLimitTestCase(ArtworkFetchTestCase):
 
 
 class ArtworkQuotaTests(ArtworkLimitTestCase):
+    def archive(self, data):
+        with mock.patch('audio.artwork_archive.fetch_public_url', return_value=FetchedResponse(data, 'image/png')):
+            return archive_track_artwork(self.audio)
+
+    def test_archive_checks_reservations_exact_fit_and_replacement_delta(self):
+        image = noise_image(20)
+        self.leave_free(len(image))
+        job = DownloadQueue.objects.create(owner=self.owner, status='downloading', reserved_bytes=1, url='https://example.test/')
+        self.assertIsNone(self.archive(image))
+        self.assertEqual(self.stored_files(), [])
+        job.delete()
+        kept = self.archive(image)
+        self.assertEqual(self.owner.stored_bytes(), GIGABYTE)
+        original = self.media_root / kept.local_path
+        self.audio.thumbnail_url += '-replacement'
+        self.audio.save(update_fields=['thumbnail_url'])
+        self.assertEqual(self.archive(noise_image(40)).pk, kept.pk)
+        self.assertEqual(original.read_bytes(), image)
+        smaller = noise_image(10)
+        with self.captureOnCommitCallbacks(execute=True):
+            replaced = self.archive(smaller)
+            self.assertEqual(original.read_bytes(), image)
+        self.assertFalse(original.exists())
+        self.assertEqual((self.media_root / replaced.local_path).read_bytes(), smaller)
+        self.assertEqual(self.owner.stored_bytes(), GIGABYTE - len(image) + len(smaller))
+
+    def test_archive_honors_admin_and_preserves_previous_file_on_rollback(self):
+        self.leave_free(-1)
+        image = noise_image(10)
+        self.assertIsNone(self.archive(image))
+        Account.objects.filter(pk=self.owner.pk).update(is_admin=True)
+        saved = self.archive(image)
+        self.audio.thumbnail_url += '-another'
+        self.audio.save(update_fields=['thumbnail_url'])
+        with transaction.atomic():
+            self.archive(noise_image(20))
+            transaction.set_rollback(True)
+        saved.refresh_from_db()
+        self.assertEqual((self.media_root / saved.local_path).read_bytes(), image)
+
+    def test_real_wav_embedding_at_full_quota_preserves_media_then_publishes_after_room_opens(self):
+        self.audio.file_path = 'track.wav'
+        original = self.media_root / self.audio.file_path
+        write_wav(original)
+        before = original.read_bytes()
+        self.audio.file_size = len(before)
+        self.audio.save(update_fields=['file_path', 'file_size'])
+        image = noise_image(10)
+        self.download(self.artwork, image)
+        Account.objects.filter(pk=self.owner.pk).update(storage_quota_gb=1)
+        filler = Audio.objects.create(owner=self.owner, youtube_id='other', title='Other', duration=1,
+                                      file_path='other.mp3', file_size=GIGABYTE - self.owner.stored_bytes(),
+                                      published_date=self.audio.published_date)
+        embed_artwork_in_audio(self.audio.pk, self.artwork.pk)
+        self.audio.refresh_from_db()
+        self.assertEqual(original.read_bytes(), before)
+        self.assertEqual((self.audio.file_path, self.owner.stored_bytes()), ('track.wav', GIGABYTE))
+        filler.delete()
+        with self.captureOnCommitCallbacks(execute=True):
+            embed_artwork_in_audio(self.audio.pk, self.artwork.pk)
+            self.assertEqual(original.read_bytes(), before)
+        self.audio.refresh_from_db()
+        current = self.media_root / self.audio.file_path
+        self.assertEqual(ID3TagService().extract_cover_art(str(current)), image)
+        self.assertEqual(self.owner.stored_bytes(), current.stat().st_size + len(image))
+        self.assertFalse(original.exists())
+
+    def test_failed_writer_only_damages_its_stage(self):
+        original = self.media_root / self.audio.file_path
+        original.write_bytes(b'original')
+        self.download(self.artwork, noise_image(10))
+
+        def damage(path, *_):
+            with open(path, 'wb') as output:
+                output.write(b'partial')
+            return False
+
+        with mock.patch.object(ID3TagService, 'embed_cover_art', side_effect=damage):
+            embed_artwork_in_audio(self.audio.pk, self.artwork.pk)
+        self.assertEqual(original.read_bytes(), b'original')
+        self.assertEqual(list(self.media_root.rglob('*.m4a')), [original])
+
     def test_every_kept_image_counts_to_the_byte(self):
         before = self.owner.stored_bytes()
         same_type_and_source = self.another_artwork()
@@ -111,8 +206,11 @@ class ArtworkQuotaTests(ArtworkLimitTestCase):
         self.leave_free(len(image_data))
 
         self.download(self.artwork, image_data)
-        self.download(self.artwork, image_data)
-
+        original = self.media_root / self.artwork.local_path
+        with self.captureOnCommitCallbacks(execute=True):
+            self.download(self.artwork, image_data)
+            self.assertEqual(original.read_bytes(), image_data)
+        self.assertFalse(original.exists())
         self.assertEqual(self.bytes_on_disk(), len(image_data))
         self.assertEqual(self.owner.stored_bytes(), GIGABYTE)
 
@@ -141,7 +239,7 @@ class ArtworkQuotaTests(ArtworkLimitTestCase):
             embed_artwork_in_audio(self.audio.pk, self.artwork.pk)
 
         self.audio.refresh_from_db()
-        self.assertEqual(self.audio.file_size, track.stat().st_size)
+        self.assertEqual(self.audio.file_size, (self.media_root / self.audio.file_path).stat().st_size)
         self.assertGreater(self.audio.file_size, self.artwork.file_size)
 
     def test_sizes_missing_from_older_downloads_can_be_filled_in(self):
@@ -238,3 +336,37 @@ class ArtworkJobLimitTests(ArtworkLimitTestCase):
         self.assertLess(tasks_artwork.ARTWORK_FETCH_DEADLINE_SECONDS, download_artwork.soft_time_limit)
         self.assertLess(download_artwork.soft_time_limit, download_artwork.time_limit)
         self.assertLess(download_artwork.time_limit, tasks_artwork.PENDING_DOWNLOAD_EXPIRY_SECONDS)
+
+
+@skipUnless(connection.vendor == 'postgresql', 'Requires separate concurrent writer transactions')
+class ConcurrentEmbedTests(TransactionTestCase):
+    def test_only_one_staged_edit_of_the_same_source_can_publish(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(override_settings(MEDIA_ROOT=root))
+        owner = Account.objects.create_user('tag_owner', 'tag_owner@example.test')
+        original = root / 'mix.wav'
+        write_wav(original)
+        audio = Audio.objects.create(owner=owner, youtube_id='mix', title='Mix', duration=1, file_path='mix.wav',
+                                     file_size=original.stat().st_size, published_date=timezone.now())
+        staged = Barrier(2)
+        images = [noise_image(10), noise_image(20)]
+
+        def publish(image):
+            def write(path):
+                success = ID3TagService().embed_cover_art(path, image, 'image/png')
+                staged.wait(timeout=10)
+                return success
+
+            try:
+                return publish_tagged_copy(Audio.objects.get(pk=audio.pk), write)
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(publish, images))
+        self.assertCountEqual(results, [True, False])
+        audio.refresh_from_db()
+        target = root / audio.file_path
+        self.assertEqual(list(root.rglob('*.wav')), [target])
+        self.assertEqual(ID3TagService().extract_cover_art(str(target)), images[results.index(True)])
+        self.assertEqual(owner.stored_bytes(), target.stat().st_size)
