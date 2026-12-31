@@ -4,14 +4,15 @@ name: Update yt-dlp
 # with everything it pulls in, in the generated lock backend/requirements.txt).
 # YouTube changes break extraction between releases, so Dependabot's weekly cadence is too
 # slow. This checks PyPI daily and, when a newer yt-dlp ships, opens a PR that bumps the
-# pin, regenerates the lock and arms auto-merge. Branch protection (e2e image build + Trivy CVE gate + BOLA
-# tests) gates it, so it lands only on green — same trust level as any other dep bump.
+# pin, regenerates the lock and requests auto-merge. PR filesystem findings are advisory.
+# Verify hosted required checks before relying on auto-merge. The image digest gate
+# blocks tagging on fixable HIGH or CRITICAL findings during publication.
 # Dependabot ignores yt-dlp so the two don't double up (see .github/dependabot.yml).
 #
 # TOKEN: a workflow-created PR using the default GITHUB_TOKEN does NOT trigger the
 # pull_request checks (GitHub's loop guard), so with branch protection those checks never
 # run and the PR can't merge. A fine-grained PAT (this repo only; Contents + Pull requests:
-# write) stored as the secret soundwave makes the push/PR run CI and auto-merge complete.
+# write) stored as the secret soundwave allows the PR to trigger CI.
 # Without it the PR still opens as a signal, but you'd merge it by hand.
 
 on:
@@ -103,7 +104,9 @@ jobs:
           From ${current} to ${latest}.
           Release notes: https://github.com/yt-dlp/yt-dlp/releases/tag/${latest}
 
-          The lock (backend/requirements.txt) was regenerated with the pin. CI here verifies the image builds and the pin carries no known CVEs (Trivy); it does NOT exercise a real YouTube download. Smoke-test if downloads are critical before relying on auto-merge."
+          The dependency lock was regenerated. When PR checks run, the image build is cache-only and Trivy filesystem findings are advisory. The PR skips image scanning.
+          On main, filesystem findings at the fixable HIGH or CRITICAL threshold block the security job. On main and version tags, publication independently scans the pushed digest and blocks fixable HIGH or CRITICAL findings before tagging.
+          Verify hosted required checks before relying on auto-merge. CI does not exercise a real YouTube download. Smoke-test provider compatibility separately."
 
           gh pr merge "$branch" --auto --squash \
             || echo "Could not enable auto-merge (needs the soundwave secret so CI runs). PR left open for manual merge."

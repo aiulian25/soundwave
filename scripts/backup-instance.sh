@@ -4,8 +4,8 @@
 #
 # Usage: scripts/backup-instance.sh [-f docker-compose.prod.yml] [--output DIR] [--include-secrets]
 #
-# SoundWave stops while this runs, so the database and the files agree, and starts again afterwards
-# even if the backup fails. Redis is left out on purpose: see the runbook.
+# SoundWave stops while this runs so the database and files agree. Attempt a restart even on
+# failure and report both outcomes. Redis is left out on purpose. See the runbook.
 set -euo pipefail
 
 compose_file=""
@@ -33,7 +33,36 @@ backup_dir="$output_root/soundwave-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$output_root"
 mkdir "$backup_dir"
 
-restart_app() { "${compose[@]}" start soundwave >/dev/null 2>&1 || echo "WARNING: could not start SoundWave again; start it by hand." >&2; }
+finish_backup() {
+  local backup_status=$1 restart_status=0 running
+  trap - EXIT
+  "${compose[@]}" start soundwave >/dev/null 2>&1 || restart_status=$?
+  if [ "$restart_status" -eq 0 ]; then
+    running=$("${compose[@]}" ps --status running -q soundwave 2>/dev/null) || restart_status=$?
+    if [ "$restart_status" -eq 0 ] && [ -z "$running" ]; then
+      restart_status=1
+    fi
+  fi
+
+  if [ "$restart_status" -ne 0 ]; then
+    echo "ERROR: Could not confirm SoundWave restart (exit $restart_status). Check the source and start it manually." >&2
+  fi
+  if [ "$backup_status" -ne 0 ]; then
+    echo "ERROR: Backup failed (exit $backup_status). Do not use the incomplete archive in $backup_dir." >&2
+    exit "$backup_status"
+  fi
+
+  if [ "$restart_status" -ne 0 ]; then
+    echo "Archive complete and retained at $backup_dir" >&2
+  else
+    echo "Backup written to $backup_dir"
+  fi
+  if [ "$include_secrets" -eq 0 ]; then
+    echo "Secrets are not in it. Keep DJANGO_SECRET_KEY (and TOTP_ENC_KEY if set) safe separately:"
+    echo "without them, two-factor secrets in the database cannot be read after a restore."
+  fi
+  exit "$restart_status"
+}
 
 echo "==> Recording the running version"
 {
@@ -45,7 +74,10 @@ echo "==> Recording the running version"
 } > "$backup_dir/VERSION"
 
 echo "==> Stopping SoundWave so the database and files agree"
-trap restart_app EXIT
+trap 'finish_backup "$?"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 "${compose[@]}" stop soundwave >/dev/null
 
 echo "==> Dumping the database"
@@ -67,9 +99,3 @@ if [ "$include_secrets" -eq 1 ]; then
 fi
 
 ( cd "$backup_dir" && sha256sum database.dump files.tar MANIFEST.sha256 > ARCHIVES.sha256 )
-
-echo "Backup written to $backup_dir"
-if [ "$include_secrets" -eq 0 ]; then
-  echo "Secrets are not in it. Keep DJANGO_SECRET_KEY (and TOTP_ENC_KEY if set) safe separately:"
-  echo "without them, two-factor secrets in the database cannot be read after a restore."
-fi

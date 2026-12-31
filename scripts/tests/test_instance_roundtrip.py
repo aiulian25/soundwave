@@ -31,17 +31,20 @@ def fake_docker():
     running = Path('running')
     database = Path('database')
     staging = Path('staging-database')
-    fault = os.environ.get('FAIL')
+    fault = os.environ.get('FAIL', '')
 
     def record(action):
         with Path('calls').open('a') as log:
             print(action, file=log)
-        if fault == action:
-            sys.exit(23)
+        if action in fault.split(','):
+            print(f'Injected {action} failure', file=sys.stderr)
+            sys.exit(42 if action == 'start' else 23)
 
     if args[0] == 'ps':
         if running.exists():
             print('fixture-instance')
+        if '--status' in args and fault == 'status':
+            sys.exit(25)
     elif args[0] == 'up':
         record('up')
     elif args == ['stop', 'soundwave']:
@@ -49,11 +52,12 @@ def fake_docker():
         running.unlink(missing_ok=True)
     elif args == ['start', 'soundwave']:
         record('start')
-        running.touch()
+        if fault != 'start-noop':
+            running.touch()
     elif args[0] == 'run':
         assert args[1:5] == ['--rm', '--no-deps', '-T', '--entrypoint'] and args[6] == 'soundwave'
         tool, command = args[5], args[7:]
-        assert tool in ('python', 'python3', 'tar')
+        assert tool in ('python', 'python3', 'tar') or (tool == 'cat' and command == ['/app/cookies.txt'])
         action = command[2] if tool.startswith('python') else tool
         record(action)
         if action == 'check' and fault == 'late-entry':
@@ -140,6 +144,7 @@ class InstanceRoundtripTests(unittest.TestCase):
             env={'PATH': str(self.bin), 'HOME': str(directory), 'TMPDIR': str(directory), 'FAIL': fail},
         )
         self.assertEqual(result.returncode == 0, success, (result.stdout, result.stderr))
+        return result
 
     def _backup(self):
         self._run(self.source, 'scripts/backup-instance.sh', '--output', 'saved copies')
@@ -237,10 +242,62 @@ class InstanceRoundtripTests(unittest.TestCase):
 
     def test_backup_restarts_source_when_inventory_fails(self):
         (self.source / 'audio/link').symlink_to('missing')
-        self._run(self.source, 'scripts/backup-instance.sh', success=False)
+        result = self._run(self.source, 'scripts/backup-instance.sh', success=False)
+        self.assertIn(b'Backup failed', result.stderr)
+        self.assertNotIn(b'Backup written', result.stdout)
         self.assertTrue((self.source / 'running').exists())
         self.assertEqual((self.source / 'database').read_bytes(), DUMP)
         self.assertFalse(list((self.source / 'backups').glob('*/ARCHIVES.sha256')))
+
+    def test_failed_restart_reports_and_preserves_a_restorable_backup(self):
+        (self.source / 'audio/song').write_bytes(b'original')
+        (self.source / '.env').write_bytes(b'FIXTURE=private-settings')
+        (self.source / 'cookies.txt').write_bytes(b'private-cookie')
+        result = self._run(self.source, 'scripts/backup-instance.sh', '--output', 'saved copies', '--include-secrets',
+                           fail='start', success=False)
+        self.assertEqual(result.returncode, 42)
+        self.assertNotIn(b'Backup written', result.stdout)
+        self.assertIn(b'Archive complete', result.stderr)
+        self.assertIn(b'SoundWave restart', result.stderr)
+        self.assertFalse((self.source / 'running').exists())
+        self.assertEqual((self.source / 'calls').read_text().splitlines().count('start'), 1)
+        self.backup, = (self.source / 'saved copies').iterdir()
+        self.assertIn(os.fsencode(self.backup.relative_to(self.source)), result.stderr)
+        for name in ('.env', 'cookies.txt'):
+            contents = (self.source / name).read_bytes()
+            self.assertEqual((self.backup / 'secrets' / name).read_bytes(), contents)
+            self.assertNotIn(contents, result.stdout + result.stderr)
+        self.assertEqual((self.backup / 'ARCHIVES.sha256').read_text(), self._checksums())
+        self._restore()
+        self.assertEqual((self.target / 'database').read_bytes(), DUMP)
+        self.assertEqual((self.target / 'audio/song').read_bytes(), b'original')
+
+    def test_failed_copy_and_restart_report_both_and_keep_copy_exit_status(self):
+        result = self._run(self.source, 'scripts/backup-instance.sh', fail='tar,start', success=False)
+        self.assertEqual(result.returncode, 23)
+        self.assertIn(b'Injected tar failure', result.stderr)
+        self.assertIn(b'Backup failed (exit 23)', result.stderr)
+        self.assertIn(b'SoundWave restart', result.stderr)
+        self.assertIn(b'exit 42', result.stderr)
+        self.assertNotIn(b'Backup written', result.stdout)
+        self.assertNotIn(b'Archive complete', result.stderr)
+        self.assertFalse((self.source / 'running').exists())
+        self.assertFalse(list((self.source / 'backups').glob('*/ARCHIVES.sha256')))
+        self.assertEqual((self.source / 'calls').read_text().splitlines().count('start'), 1)
+
+    def test_successful_start_without_a_running_source_is_a_failure(self):
+        result = self._run(self.source, 'scripts/backup-instance.sh', fail='start-noop', success=False)
+        self.assertFalse((self.source / 'running').exists())
+        self.assertIn(b'SoundWave restart', result.stderr)
+        self.assertIn(b'Archive complete', result.stderr)
+        self.assertNotIn(b'Backup written', result.stdout)
+
+    def test_failed_status_check_cannot_confirm_restart_even_with_output(self):
+        result = self._run(self.source, 'scripts/backup-instance.sh', fail='status', success=False)
+        self.assertEqual(result.returncode, 25)
+        self.assertTrue((self.source / 'running').exists())
+        self.assertIn(b'Archive complete', result.stderr)
+        self.assertNotIn(b'Backup written', result.stdout)
 
     def test_unexpected_destination_entries_are_never_ignored(self):
         self._backup()

@@ -128,6 +128,11 @@ jobs:
       - name: Types
         run: npx tsc --noEmit -p .
 
+      - name: Install icon generator dependency
+        run: |
+          awk '/^pillow==/ { found=1 } found && !/^pillow==|^    --hash=/ { exit } found { print }' ../backend/requirements.txt |
+            python3 -m pip install --require-hashes -r -
+
       - name: Unit tests
         run: npm test
 
@@ -144,6 +149,10 @@ jobs:
     uses: ./.github/workflows/e2e.yml
 
   build-and-push:
+    # Serialize tag writers across refs, retaining pending backports.
+    concurrency:
+      group: soundwave-publish-${{ github.ref_type == 'tag' && 'versions' || github.ref }}
+      queue: max
     needs: [verify-backend, verify-postgres, verify-frontend, verify-context, verify-e2e]
     runs-on: ubuntu-latest
     permissions:
@@ -174,12 +183,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
           tags: |
             type=ref,event=branch
             type=ref,event=pr
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
             type=raw,value=latest,enable={{is_default_branch}}
 
       # Build the image and push it by digest only. It gets no tag here, so nothing can pull it
@@ -231,20 +239,53 @@ jobs:
           DIGEST: ${{ steps.build-and-push.outputs.digest }}
           SCANNED_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-and-push.outputs.digest }}
         run: |
+          set -o pipefail
           tags=()
           while IFS= read -r tag; do
             if [ -n "$tag" ]; then tags+=("$tag"); fi
           done <<< "$TAGS"
 
-          tag_arguments=()
-          for tag in "${tags[@]}"; do tag_arguments+=(--tag "$tag"); done
-          docker buildx imagetools create "${tag_arguments[@]}" "$SCANNED_IMAGE"
+          test "${#tags[@]}" -gt 0
+          inspect() {
+            docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'
+          }
+          publish() {
+            docker buildx imagetools create --tag "$1" "$SCANNED_IMAGE"
+            test "$(inspect "$1")" = "$DIGEST"
+          }
 
-          for tag in "${tags[@]}"; do
-            tagged_digest="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')"
-            if [ "$tagged_digest" != "$DIGEST" ]; then
-              echo "::error::$tag resolves to $tagged_digest, not the scanned digest $DIGEST"
-              exit 1
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            [[ "$GITHUB_REF_NAME" == main || "$GITHUB_REF_NAME" == master ]] || exit 1
+            for tag in "${tags[@]}"; do publish "$tag"; done
+            exit 0
+          fi
+
+          # Never interpret a registry error as permission to replace an existing tag.
+          test "${#tags[@]}" -eq 1
+          image="${SCANNED_IMAGE%@*}"
+          full="${tags[0]}"
+          version="${full##*:}"
+          test "$full" = "$image:$version"
+          test "$GITHUB_REF_NAME" = "v$version"
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y skopeo
+          fi
+          existing="$(skopeo list-tags "docker://$image" | jq -er '.Tags | arrays | join("\n")')"
+          if grep -Fxq "$version" <<< "$existing"; then
+            test "$(inspect "$full")" = "$DIGEST" || { echo "::error::Immutable version already exists"; exit 1; }
+          else
+            publish "$full"
+          fi
+
+          stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$version" =~ $stable ]] || exit 0
+          for line in "${version%%.*}" "${version%.*}"; do
+            highest="$(printf '%s\n' "$existing" "$version" | grep -E "$stable" |
+              awk -v prefix="$line." 'index($0,prefix)==1' | sort -V | tail -1)"
+            if [[ "$highest" == "$version" ]]; then
+              publish "$image:$line"
+              echo "Updated $image:$line to $version" >> "$GITHUB_STEP_SUMMARY"
             fi
           done
 

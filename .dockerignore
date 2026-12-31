@@ -15,9 +15,9 @@ frontend/dist
 *.pyo
 backend/staticfiles
 
-# Orphaned, never-served legacy build output (Django serves the SPA from frontend/dist;
-# see backend/config/urls.py). Excluded so `COPY backend` never ships it.
-backend/static/assets
+# Retired folder: Django serves the SPA from frontend/dist (see backend/config/urls.py).
+# Excluded so leftovers from an old checkout never reach the image through `COPY backend`.
+backend/static
 
 # VCS metadata
 .git
@@ -65,5 +65,6 @@ docs
 scripts
 "build and push.md"
 **/*AUDIT*.md
+/IMPLEMENTATION_PROGRESS.md
 frontend/test-results
 frontend/playwright-report

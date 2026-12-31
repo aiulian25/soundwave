@@ -1,35 +1,42 @@
 #!/bin/bash
-# SoundWave Directory Setup Script
-# Creates required directories with proper permissions
+set -euo pipefail
+umask 077
 
-echo "🎵 SoundWave - Directory Setup"
-echo "=============================="
+fail() {
+    echo "Directory setup failed: $1" >&2
+    exit 1
+}
 
-# Create directories
-echo "Creating directories..."
-mkdir -p ./audio ./cache ./data
-
-# Create cookies.txt if it doesn't exist, seeded from the template so it has the proper
-# Netscape header. Downloads need real YouTube cookies in it (README: YouTube Cookies).
-# cookies.txt is gitignored (DEP-02).
-if [ ! -f ./cookies.txt ]; then
-    if [ -f ./cookies.txt.example ]; then
-        cp ./cookies.txt.example ./cookies.txt
-    else
-        touch ./cookies.txt
+mounts=(./audio ./cache ./data)
+for dir in "${mounts[@]}"; do
+    if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+        fail "expected a directory at $dir"
     fi
-    echo "Created cookies.txt: add your YouTube cookies before downloading (README: YouTube Cookies)"
+done
+if [[ -L ./cookies.txt || ( -e ./cookies.txt && ! -f ./cookies.txt ) ]]; then
+    fail "expected a regular cookies.txt"
+fi
+if [[ -f ./cookies.txt && $(stat -c %h ./cookies.txt) != 1 ]]; then
+    fail "cookies.txt must not be hard-linked"
 fi
 
-# Set permissions (user 1000:1000 for Docker container). The container writes YouTube's
-# refreshed session back into cookies.txt, and the file is a credential, hence 600.
-echo "Setting permissions..."
-sudo chown -R 1000:1000 ./audio ./cache ./data ./cookies.txt
-sudo chmod 600 ./cookies.txt
+mkdir -p "${mounts[@]}"
+if [[ ! -e ./cookies.txt ]]; then
+    if [[ -f ./cookies.txt.example && ! -L ./cookies.txt.example ]]; then
+        (set -C; cat ./cookies.txt.example > ./cookies.txt)
+    else
+        (set -C; : > ./cookies.txt)
+    fi
+    echo "Created cookies.txt. Add your YouTube cookies before downloading."
+fi
 
-echo ""
-echo "✅ Directories created successfully!"
-echo ""
-echo "You can now start SoundWave with:"
-echo "  docker compose up -d"
-echo ""
+sudo chmod 600 ./cookies.txt
+sudo chown 1000:1000 "${mounts[@]}" ./cookies.txt
+sudo chmod u+rwx "${mounts[@]}"
+for dir in "${mounts[@]}"; do
+    [[ $(stat -c '%u:%g:%A' "$dir") == 1000:1000:drw[xs]* ]] || fail "check permissions on $dir"
+done
+[[ $(stat -c '%u:%g:%a' ./cookies.txt) == 1000:1000:600 ]] || fail "check cookies.txt permissions"
+
+echo "Directories created successfully!"
+echo "You can now start SoundWave with docker compose up -d"

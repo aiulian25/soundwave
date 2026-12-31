@@ -24,8 +24,8 @@ node_modules/
 # Docker image (frontend stage) — do NOT commit it.
 .pnpm-debug.log*
 
-# Orphaned/legacy built assets — never served (Django serves the SPA from frontend/dist)
-backend/static/assets/
+# Retired folder — never served (Django serves the SPA from frontend/dist)
+backend/static/
 
 # Docker
 /audio/
@@ -37,6 +37,7 @@ backend/static/assets/
 # Environment
 .env
 .env.local
+/.env.rotation*/
 
 # IDE
 .vscode/

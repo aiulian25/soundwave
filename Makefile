@@ -67,7 +67,7 @@ scan:
 	printf '%s\n' "$$summary"; \
 	exit "$$failed"
 
-# Full security suite — mirrors SECURITY_ASSESSMENT.md §8 and the CI security-scan workflow.
+# Local runner. For distinct findings and incomplete exit codes invoke the script directly.
 # Reports are written to ./security-reports (gitignored). Pass ARGS for options, e.g.
 #   make security-scan ARGS="--report-only"   or   make security-scan ARGS="--no-image"
 security-scan:

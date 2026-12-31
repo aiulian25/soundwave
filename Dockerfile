@@ -32,6 +32,7 @@ COPY frontend/package*.json frontend/.npmrc ./
 RUN npm ci
 # Build the SPA: `npm run build` == `tsc && vite build` -> /fe/dist
 COPY frontend ./
+COPY backend/config/version.py /backend/config/version.py
 RUN npm run build
 
 # JavaScript runtime for yt-dlp's YouTube challenge solver (yt-dlp-ejs). YouTube now makes

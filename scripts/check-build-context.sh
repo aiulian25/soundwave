@@ -34,7 +34,7 @@ sentinels=(
   backend/dump.sql backend/db.sqlite3 backend/backup.tar.gz backend/old.bak frontend/old.zip
   backend/celerybeat-schedule
   .venv/sentinel backend/.venv/sentinel backend/venv/sentinel
-  SOUNDWAVE_REPOSITORY_AUDIT.md backend/SOUNDWAVE_REPOSITORY_AUDIT.md
+  SOUNDWAVE_REPOSITORY_AUDIT.md backend/SOUNDWAVE_REPOSITORY_AUDIT.md IMPLEMENTATION_PROGRESS.md
 )
 for sentinel in "${sentinels[@]}"; do
   mkdir -p "$context/$(dirname "$sentinel")"
@@ -53,7 +53,7 @@ for sentinel in "${sentinels[@]}"; do
 done
 
 # Tracked source that is excluded on purpose: rebuilt inside the image, or never served.
-deliberately_excluded='^(backend/static/assets/|frontend/dist/|frontend/test-results/|frontend/playwright-report/)'
+deliberately_excluded='^(frontend/dist/|frontend/test-results/|frontend/playwright-report/)'
 while IFS= read -r tracked; do
   if [ ! -e "$work/out/$tracked" ] && ! [[ "$tracked" =~ $deliberately_excluded ]]; then
     echo "MISSING: $tracked is needed but was excluded"

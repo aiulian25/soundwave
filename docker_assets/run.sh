@@ -9,27 +9,20 @@ echo "Starting SoundWave..."
 # ~/.gunicorn and by some libs for caches) must point at a writable tmpfs.
 export HOME=/tmp
 
-# Determine if running in production mode
-IS_PRODUCTION="false"
-if [ "${DJANGO_DEBUG}" = "False" ] || [ "${DJANGO_DEBUG}" = "false" ] || [ -z "${DJANGO_DEBUG}" ]; then
-    IS_PRODUCTION="true"
-fi
+SERVER_MODE=$(python config/settings.py --debug-mode) || exit 1
 
 # Ensure data directories exist and are writable
 echo "Checking data directories..."
 for dir in /app/data /app/audio /app/cache; do
-    if [ ! -d "$dir" ]; then
-        echo "Creating $dir..."
-        mkdir -p "$dir" 2>/dev/null || echo "Warning: Could not create $dir"
-    fi
-    if [ ! -w "$dir" ]; then
-        echo "ERROR: $dir is not writable. Please run: sudo chown -R 1000:1000 $dir"
+    if [ ! -d "$dir" ] || [ ! -r "$dir" ] || [ ! -w "$dir" ] || [ ! -x "$dir" ]; then
+        echo "ERROR: $dir must be a readable, writable and searchable directory. Check the host mounts before restarting." >&2
+        exit 1
     fi
 done
 
-# An upload cut off by a restart leaves its partly written file behind. Nothing is uploading
-# yet, so whatever is here is such a leftover.
-find "${UPLOAD_TEMP_DIR:-/app/cache/upload-tmp}" -type f -delete 2>/dev/null
+# Give this boot a private spool. Only verified spools from earlier boots are disposable.
+UPLOAD_TEMP_DIR=$(python -m common.scratch) || exit 1
+export UPLOAD_TEMP_DIR
 
 # Build Redis URL with optional password
 REDIS_URL="redis://${REDIS_HOST}:6379"
@@ -192,7 +185,7 @@ echo "Celery beat started (PID: $BEAT_PID)"
 
 # Use gunicorn in production for security and performance; runserver in development
 echo "Starting Django application..."
-if [ "$IS_PRODUCTION" = "true" ]; then
+if [ "$SERVER_MODE" = "production" ]; then
     echo "→ Production mode: Gunicorn"
     gunicorn config.wsgi:application \
         --bind 0.0.0.0:8888 \
